@@ -17,6 +17,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <optional>
 #include <thread>
 
 namespace gocue::recorder
@@ -234,6 +235,26 @@ public:
     bool processingDelayed() const noexcept override { return ioHealth.delayed(); }
     std::int64_t availableSamples() const noexcept override
     { const auto failure = sourceFailure.load(); return failure < 0 ? available.load() : std::min(available.load(), failure); }
+    bool applyCaptureGaps(MediaAsset& asset) const override
+    {
+        if (signalGaps.empty() || asset.availableRanges.empty()) return false;
+        auto end = asset.availableRanges.front().length;
+        if (signalGaps.front().start >= end) return false;
+        asset.availableRanges.clear(); asset.gaps.clear();
+        Sample from = 0;
+        for (const auto& gap : signalGaps)
+        {
+            if (gap.start >= end) break;
+            // An open outage or a failed tail is one gap through the take end.
+            if (!gap.end || *gap.end >= end) { end = gap.start; break; }
+            if (gap.start > from) asset.availableRanges.push_back({from, gap.start - from});
+            asset.gaps.push_back({gap.start, *gap.end - gap.start});
+            from = *gap.end;
+        }
+        if (from < end) asset.availableRanges.push_back({from, end - from});
+        if (end < asset.logicalLength) asset.gaps.push_back({end, asset.logicalLength - end});
+        return true;
+    }
     bool thumbnailReady() const noexcept override { return thumbnail.load(); }
     juce::var report() const override
     {
@@ -279,6 +300,8 @@ private:
     std::uint64_t masterEpoch = 0;
     std::atomic<std::uint64_t> clockRevisions{0};
     std::uint64_t observedClockRevision = 0, reanchors = 0; // encoder worker only
+    struct SignalGap { Sample start; std::optional<Sample> end; };
+    std::vector<SignalGap> signalGaps; // written by the encoder, read only after finish()
     ClockMapper timestampReference{qpcFrequency()}; // Readiness only for externally mapped dubbing streams.
     std::unique_ptr<CameraClockMapper> cameraClock;
     std::atomic<bool> clockReady{false};
@@ -386,7 +409,15 @@ private:
         std::unique_ptr<NvencEncoder> encoder;
         int preroll = -1;
         unsigned invalidReanchorFrames = 0;
-        Sample lastInput = 0, lastFrameEnd = 0;
+        Sample lastInput = 0, lastFrameEnd = 0, captureToReceipt = 0;
+        std::int64_t lastCallback = 0;
+        const auto signalLost = [&] { return !signalGaps.empty() && !signalGaps.back().end; };
+        const auto beginGap = [&]
+        {
+            if (signalLost()) return;
+            signalGaps.push_back({lastFrameEnd, std::nullopt});
+            scheduler.noteLoss(CfrReason::captureLoss, 1);
+        };
         const PacketSink sink = [this](const AVPacket& p)
         {
             if (muxFailed.load() || !videoPackets->push(p)) throw std::runtime_error("Take video packet queue/mux failure");
@@ -415,7 +446,10 @@ private:
                     return false;
                 }
                 invalidReanchorFrames = 0;
-                if (revision != observedClockRevision)
+                // The returning frame can reach the pool before the worker
+                // observes the timeout. Its PTS may have restarted as well.
+                if (mapping && lastCallback && stamp.callback - lastCallback > qpcFrequency()) beginGap();
+                if (revision != observedClockRevision || signalLost())
                 {
                     if (!cameraClock->reanchor(stamp)) return false;
                     if (mapping) mapper->reanchor();
@@ -425,6 +459,11 @@ private:
                 else cameraClock->observe(stamp);
                 return true;
             };
+            const auto queuePreroll = [&]
+            {
+                scheduler.push({pool->stamp(preroll).frame, 0, preroll});
+                preroll = -1;
+            };
             const auto accept = [&](int slot)
             {
                 std::int64_t time, availableTime;
@@ -433,11 +472,19 @@ private:
                     if (!observe(slot, true)) { pool->release(slot); return; }
                     const auto& stamp = pool->stamp(slot);
                     time = mapper->map(stamp);
+                    lastCallback = stamp.callback;
                     // Receipt determines whether the source is still live.
                     // Lcam affects the image boundary only, even for preroll.
                     lastInput = std::max<Sample>(0, rescaleRound(mapper->now(stamp.callback), Fs, 10000000));
                     availableTime = mapper->now(qpcNow());
-                    lastFrameEnd = std::max<Sample>(0, rescaleRound(time, Fs, 10000000)
+                    const auto frameStart = rescaleRound(time, Fs, 10000000);
+                    captureToReceipt = std::max<Sample>(0, lastInput - frameStart);
+                    if (signalLost())
+                    {
+                        if (frameStart > signalGaps.back().start) signalGaps.back().end = frameStart;
+                        else signalGaps.pop_back();
+                    }
+                    lastFrameEnd = std::max<Sample>(0, frameStart
                         + rescaleRound(1, std::uint64_t(Fs) * nativeRate.denominator, nativeRate.numerator));
                 }
                 catch (...) { pool->release(slot); throw; }
@@ -445,7 +492,7 @@ private:
                 { if (preroll >= 0) pool->release(preroll); preroll = slot; return; }
                 if (preroll >= 0)
                 {
-                    scheduler.push({pool->stamp(preroll).frame, 0, preroll}); preroll = -1;
+                    queuePreroll();
                     if (time == 0) { pool->release(slot); return; }
                 }
                 scheduler.push({pool->stamp(slot).frame, time, slot}, availableTime);
@@ -466,7 +513,7 @@ private:
                     }
                     if (ending.load() || sourceFailure.load() >= 0) break; waitBriefly(); continue;
                 }
-                if (preroll >= 0 && !scheduler.size())
+                if (preroll >= 0 && !lastCallback)
                 {
                     const auto slot = preroll; preroll = -1; accept(slot);
                 }
@@ -474,14 +521,12 @@ private:
                 while (pool->pop(slot)) accept(slot);
                 const bool stopping = ending.load(std::memory_order_acquire);
                 auto length = stopping ? finalLength.load() : std::max<Sample>(0, acceptedLength());
-                // One image covers one native period, including normal CFR
-                // repeats. Hold further slots until delivery resumes or Stop
-                // confirms a short tail. A full second without input ends only
-                // this camera, even when the capture device stays connected.
-                if (sourceFailure.load() < 0 && length - lastInput >= Fs)
+                // Keep the MP4 grid and AAC moving through a confirmed outage.
+                // Its held pictures are excluded by the asset's source ranges.
+                if (sourceFailure.load() < 0 && length - lastInput > Fs)
                 {
-                    scheduler.noteLoss(CfrReason::captureLoss, 1);
-                    sourceFailed(lastFrameEnd);
+                    beginGap();
+                    if (preroll >= 0) queuePreroll();
                 }
                 const auto failure = sourceFailure.load();
                 const bool drain = stopping || failure >= 0;
@@ -491,7 +536,13 @@ private:
                 // At 8192 samples a single buffer of input latency can exceed
                 // the whole raw surface pool. Keep that delay in the existing
                 // compressed queue. The mux commits only ASIO-confirmed slots.
-                if (!drain) length = std::min(checkedSample(clock_math::add(length, inputDelaySamples)), lastFrameEnd);
+                if (!drain)
+                {
+                    // Leave room for the first returning picture's capture time
+                    // when delivery (including Lcam) trails the camera clock.
+                    if (signalLost()) length = std::max<Sample>(0, length - captureToReceipt);
+                    else length = std::min(checkedSample(clock_math::add(length, inputDelaySamples)), lastFrameEnd);
+                }
                 const auto target = TakeController::frameCount(length, Fs, fps);
                 while (scheduler.nextPts() < target)
                 {
@@ -966,7 +1017,9 @@ struct TakeController::Impl
                     if (available > 0 && length - available < samplesPerFrame) available = length;
                 }
                 // Unrenamed fragments remain recovery inputs, not playable media.
-                setRanges(asset, available); partial = partial || !c.video || c.video->failed() || !asset.gaps.empty();
+                setRanges(asset, available);
+                if (c.video) c.video->applyCaptureGaps(asset);
+                partial = partial || !c.video || c.video->failed() || !asset.gaps.empty();
             }
             const auto durable = std::clamp(std::min(std::int64_t(audioReport["wav"]["writtenSamplesPerMic"]),
                 std::int64_t(audioReport["wav"]["mediaDurableSamplesPerMic"])), std::int64_t(0), length);

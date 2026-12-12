@@ -392,9 +392,10 @@ struct DubbingController::Impl final : IAudioOutputClient
                     try { videos[i]->finish(); videoReports[i] = videos[i]->report(); }
                     catch (const std::exception& e) { videos[i]->sourceFailed(videos[i]->availableSamples()); videoReports[i] = jsonObject(); jsonSet(videoReports[i], "finalizerError", e.what()); }
                     jsonSet(videoReports[i], "clockMapping", "Prepared ASIO/QPC first-frame anchor + absolute MF PTS deltas; fixed O0; native discontinuities stop/mark gap; physical drift unverified");
-                    if (videos[i]->failed()) { cameraFailures[i] = true; cameraPartial = true; }
                     const auto path = folder().getChildFile("cam" + juce::String(i + 1) + ".mp4");
                     ranges(assets[i], path.existsAsFile() ? videos[i]->availableSamples() : 0);
+                    const auto signalLost = videos[i]->applyCaptureGaps(assets[i]);
+                    if (videos[i]->failed() || signalLost) { cameraFailures[i] = true; cameraPartial = true; }
                     if (path.existsAsFile()) assets[i].relativePath = path.getRelativePathFrom(config.projectDirectory).replaceCharacter('\\', '/');
                 }
                 const auto written = Sample(audioReport["wav"]["writtenSamplesPerMic"]);

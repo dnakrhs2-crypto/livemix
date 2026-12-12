@@ -4,6 +4,7 @@
 #include "audio/RecorderAudioEngine.h"
 #include "capture/MfCameraCapture.h"
 #include "capture/PreviewRecovery.h"
+#include "export/FinalVideoExporter.h"
 #include "media/ThumbnailCache.h"
 #include "playback/TimelineTransport.h"
 #include "record/NvencEncoder.h"
@@ -622,6 +623,81 @@ void silentSource()
             "Sustained signal loss must leave a gap instead of a complete camera track");
 }
 
+void resumedSource()
+{
+    Recording f(2);
+    f.begin(); f.recordUntil(f.take.scheduledStart() + 3 * Fs);
+    const auto lostAt = f.sampleAtFrame(f.frame) - f.take.scheduledStart();
+    f.noSignal = true; f.recordUntil(f.position + 30 * Fs);
+    const auto resumedAt = f.sampleAtFrame(f.frame) - f.take.scheduledStart();
+    f.claps[0] = f.frame + 8 * f.fps;
+    f.noSignal = false; f.recordUntil(f.position + 10 * Fs);
+    f.stop();
+
+    const auto length = f.placed().logicalLength;
+    const auto& cam = f.camera(0);
+    require(f.take.state() == State::partialFailure && f.placed().state == TakeState::partial,
+            "A recovered signal must still report the lost interval");
+    require(length >= resumedAt + 9 * Fs && available(f.camera(1)) == length && available(f.mic()) == length,
+            "Cam2 and the microphone must cover the whole take");
+    require(cam.gaps.size() == 1 && cam.availableRanges.size() == 2, "Expected video on both sides of the outage");
+    const auto gap = cam.gaps.front();
+    const auto end = gap.start + gap.length;
+    require(std::abs(gap.start - lostAt) <= 1 && std::abs(end - resumedAt) <= 1
+            && cam.availableRanges[0].start == 0 && cam.availableRanges[0].length == gap.start
+            && cam.availableRanges[1].start == end && cam.availableRanges[1].length == length - end,
+            "Gap must run from the last native frame end to the first returning frame");
+
+    f.session.goToStart(); f.session.play();
+    const auto plan = RecordingPlacementTestAccess::playback(f.session);
+    const auto resumed = std::find_if(plan.begin(), plan.end(), [end](const PlaybackVideoClip& c)
+    { return c.camera == 0 && c.mapping.timelineStartSample == end && c.mapping.sourceIn == end; });
+    require(resumed != plan.end() && resumed->source && resumed->mapping.lengthSamples == length - end
+            && std::none_of(plan.begin(), plan.end(), [&](const PlaybackVideoClip& c)
+            { return c.camera == 0 && c.mapping.timelineStartSample < end
+                && c.mapping.timelineStartSample + c.mapping.lengthSamples > gap.start; }),
+            "Playback must skip the freeze and resume at the original source offset");
+    const auto flash = f.sampleAtFrame(f.claps[0]) - f.placed().N0;
+    require(std::abs(flashSample(*resumed->source, flash) - flash) <= Fs / f.fps,
+            "The recorded MP4 must contain fresh pictures after the outage");
+    const ExportJob job(f.doc.getProject(), f.root);
+    const auto after = FinalVideoExporter::mappingAt(job, TrackKind::cam1, 41 * f.fps);
+    require(FinalVideoExporter::mappingAt(job, TrackKind::cam1, 18 * f.fps).black()
+            && !FinalVideoExporter::mappingAt(job, TrackKind::cam2, 18 * f.fps).black()
+            && after.assetId == cam.assetId && after.sourceSample == after.timelineSample,
+            "Export must black out only the missing camera interval and preserve timing");
+}
+
+void repeatedSignalLoss()
+{
+    Recording f(2);
+    check(f.doc.setTimebase(Fs, {60, 1}));
+    f.timeline(); f.begin();
+    std::array<SampleRange, 3> expected{};
+    Sample start = 0;
+    for (auto& range : expected)
+    {
+        f.noSignal = false; f.recordUntil(f.position + 2 * Fs);
+        range = {start, f.sampleAtFrame(f.frame) - f.take.scheduledStart() - start};
+        f.noSignal = true; f.recordUntil(f.position + 2 * Fs);
+        start = f.sampleAtFrame(f.frame) - f.take.scheduledStart();
+    }
+    f.stop();
+    require(f.placed().state == TakeState::partial && f.camera(0).gaps.size() == 3,
+            "Expected two recovered outages and one missing tail");
+    f.reopen();
+    const auto& cam = f.camera(0);
+    require(cam.gaps.size() == 3 && cam.availableRanges.size() == 3
+            && cam.gaps.back().start + cam.gaps.back().length == f.placed().logicalLength,
+            "Reopening must preserve all signal gaps, including the missing tail");
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+        const auto& range = cam.availableRanges[i];
+        require(std::abs(range.start - expected[i].start) <= 1 && std::abs(range.length - expected[i].length) <= 2,
+                "Each restored picture sequence must keep its original timeline position");
+    }
+}
+
 void rotation()
 {
     Recording f(2);
@@ -657,6 +733,8 @@ int runAudit1213T1vTests()
     tests.test("audit1213 T1v-4: timeline recording at 8192 frames and 48 kHz", [] { largeBuffer(0); });
     tests.test("Listening at 8192 frames with a buffer of input and output latency", [] { largeBuffer(8192); });
     tests.test("audit1213 T1v-5: connected capture board silent for 30 seconds", silentSource);
+    tests.test("audit1213 T1v-5: connected capture board resumes for 10 seconds after a 30 second pause", resumedSource);
+    tests.test("audit1213 T1v-5: repeated outages and a missing tail survive reopen", repeatedSignalLoss);
     tests.test("30 to 60 fps recording survives a brief input pause", briefPause);
     tests.test("audit1213 T1v-6: rotated cam1 playback after partial take reopen", rotation);
     return tests.result("audit1213-t1v");
