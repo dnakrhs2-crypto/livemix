@@ -32,6 +32,7 @@ public:
     void stopPlayback();
     void goToStart();
     void scrub(Sample, bool released);
+    juce::String defaultMarkerName() const;
     void addMarker();
     void addMarker(const juce::String& name, Sample at, const juce::String& colour = "#4c8dff");
     void setMonitoring(std::uint8_t mask);
@@ -45,6 +46,7 @@ public:
     bool configuring() const;
     bool recording() const;
     bool readyToRecord() const;
+    bool playbackDeviceReady() const;
     bool playing() const;
     Sample playhead() const;
     Sample elapsed() const;
@@ -83,11 +85,8 @@ private:
     struct PreparedPlan
     {
         std::vector<PlaybackVideoClip> videos;
-        std::vector<PlaybackAudioTrack> tracks;
-        std::shared_ptr<const CompiledRenderPlan> importedPlan;
+        std::shared_ptr<const CompiledRenderPlan> timeline;
         std::vector<AudioSourceBinding> audioSources;
-        Sample end = 0, revision = 0;
-        Id project;
         std::uint64_t generation = 0;
         juce::String error;
     };
@@ -95,7 +94,7 @@ private:
     void clearPlayback();
     void presentLive();
     void applyCameraRotation();
-    void preparePlayback();
+    void preparePlayback(bool refresh = false);
     void configurePlacement(TakeController::Config&);
     std::unique_ptr<PreparedPlan> collectPreparedPlan();
     void playbackPreparationFailed(const juce::String&);

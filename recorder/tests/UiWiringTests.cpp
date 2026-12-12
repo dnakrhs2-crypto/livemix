@@ -262,6 +262,60 @@ void checkRejectedSelection(bool queued)
 int runUiWiringTests()
 {
     Suite suite;
+    suite.test("Playing mic mix keeps sample position through mute, solo, undo, redo and a later cut", []
+    {
+        juce::ScopedJuceInitialiser_GUI runtime;
+        recorder_audio_fixture::Fixture source;
+        auto p = source.project;
+        p.tracks.erase(p.tracks.begin(), p.tracks.begin() + 2); // two real PCM fixtures, no camera files
+        RecorderDocument doc; require(doc.adopt(p, source.root.getChildFile("mix.recorder"), {}).wasOk(), "Mix fixture");
+        TimelineEditController edits(doc);
+        RecorderSession session(doc); StabilityTestAccess::openAudio(session);
+        session.enterTimeline(true); session.play();
+        constexpr unsigned block = 480;
+        std::array<float, block> left{}, right{};
+        float* output[]{left.data(), right.data()};
+        unsigned sequence = 0;
+        const auto feed = [&]
+        {
+            session.tick();
+            require(session.error.isEmpty() && session.playing(), "Edit stopped playback");
+            BlockStamp s{}; s.flags = samplePositionValid | latenciesValid;
+            s.sampleRate = p.Fs; s.numSamples = block; s.samplePosition = Sample(sequence) * block;
+            s.sequence = sequence++; s.callbackQpc = qpcNow();
+            session.audioEngine().processBlock(s, nullptr, 0, nullptr, output, 2);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return std::any_of(left.begin(), left.end(), [](float x) { return x != 0; });
+        };
+        while (!feed()) require(sequence < 300, "Mic playback never began");
+        Sample at = 0;
+        const auto checkMix = [&](int channel)
+        {
+            for (int i = 0; i < 20; ++i)
+            {
+                require(feed(), "Edit inserted silent output block");
+                at += block;
+            }
+            const auto sample = at + block / 2;
+            const auto expected = channel < 0 ? (source.sample(0, sample) + source.sample(1, sample)) * .5f
+                                               : source.sample(unsigned(channel), sample);
+            require(left[block / 2] == expected && right[block / 2] == expected, "Wrong source, mix gain or sample after edit");
+        };
+        checkMix(-1);
+        const auto change = [&](juce::Result result, int channel)
+        {
+            require(result.wasOk(), result.getErrorMessage().toRawUTF8());
+            session.refreshPlaybackPlan();
+            checkMix(channel);
+        };
+        change(edits.setTrackListening(p.tracks[0].trackId, false), 1);
+        change(edits.execute(TimelineAction::undo), -1);
+        change(edits.execute(TimelineAction::redo), 1);
+        change(edits.execute(TimelineAction::undo), -1);
+        change(edits.setTrackListening(p.tracks[0].trackId, true), 0);
+        edits.setRange(7 * p.Fs, 8 * p.Fs);
+        change(edits.execute(TimelineAction::remove), 0);
+    });
     for (const auto rate : {44100u, 48000u}) for (const auto channels : {1, 2})
     {
         const auto name = "Main import button -> waveform/ASIO PCM/save/reopen/materials/final source: " + std::to_string(rate) + "/" + std::to_string(channels);

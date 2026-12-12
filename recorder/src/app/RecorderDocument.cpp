@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <set>
 
 namespace gocue::recorder
 {
@@ -190,6 +191,17 @@ juce::Result RecorderDocument::performEdit(const juce::String& name, const std::
     auto nextSelection = selection;
     nextSelection.erase(std::remove_if(nextSelection.begin(), nextSelection.end(), [&](const auto& id) { return next.findClip(id) == nullptr; }), nextSelection.end());
     return publishEdit(std::move(next), name, options, true, nextSelection);
+}
+juce::String RecorderDocument::defaultMarkerName(const std::vector<Marker>& pending) const
+{
+    std::set<juce::String> used;
+    for (const auto& marker : project->markers) used.insert(marker.name);
+    for (const auto& marker : pending) used.insert(marker.name);
+    for (auto n = project->markers.size() + pending.size() + 1; ; ++n)
+    {
+        const auto name = juce::String::fromUTF8("마커 ") + juce::String(n);
+        if (!used.count(name)) return name;
+    }
 }
 juce::Result RecorderDocument::addMarker(Marker marker)
 {

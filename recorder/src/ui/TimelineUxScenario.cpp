@@ -142,7 +142,7 @@ private:
         view.setVisible(timeline); view.setBounds(surface.timelineBounds());
         view.setRecordingPreview(recording, placement, elapsed, {{bool(live[0]), bool(live[1])}, {1, 2}}, settings);
         view.refresh(recording, recording ? placement + elapsed : cursor, {});
-        view.transport.setState(!recording, transport && transport->snapshot().state == TransportState::playing, cursor, p.Fs);
+        view.transport.setState(!recording, !transport || transport->snapshot().state != TransportState::playing, cursor, p.Fs);
         for (unsigned i = 0; i < 2; ++i)
         {
             if (recording && pools[i])

@@ -87,6 +87,7 @@ public:
     juce::Result performEdit(const juce::String& name, const juce::String& coalesceKey,
                              const std::function<ClipEditResult(const RecorderProject&)>&,
                              const EditOptions& = {});
+    juce::String defaultMarkerName(const std::vector<Marker>& pending = {}) const;
     // The only user edit allowed during capture; no arbitrary edit callback runs.
     juce::Result addMarker(Marker);
     juce::Result undo();

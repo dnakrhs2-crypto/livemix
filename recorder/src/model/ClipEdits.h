@@ -20,6 +20,8 @@ class ClipEdits
 {
 public:
     enum class Placement { before, after };
+    // Clip edges are exact cut points, even when they fall between project frames.
+    static Sample videoCutPosition(const RecorderProject&, Sample);
     static ClipEditResult split(const RecorderProject&, const std::vector<Id>& clipIds, Sample timelineSample);
     // The requested edge is absolute, relative to clipIds.front(). All linked edges
     // move by the same delta. Requests outside the common handles are rejected, not clamped.
@@ -29,7 +31,7 @@ public:
     static ClipEditResult remove(const RecorderProject&, const std::vector<Id>& clipIds, SampleRange);
     static ClipEditResult remove(const RecorderProject&, SampleRange); // all active targets, preserves time
     // Exact sample overwrite on the named lanes only. Keeps time, inactive take
-    // versions and other linked lanes; surviving fragments retain their links.
+    // versions and other lanes. Each side gets its own links across recorded lanes.
     static ClipEditResult carveOut(const RecorderProject&, const std::vector<Id>& trackIds, SampleRange);
     static ClipEditResult rippleDeleteAll(const RecorderProject&, SampleRange);
     // Audio tracks only; edits active clips, preserves previous versions and global markers.

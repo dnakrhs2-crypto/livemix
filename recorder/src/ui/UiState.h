@@ -10,7 +10,7 @@ namespace gocue::recorder
 struct RecorderUiState
 {
     bool live = false, structureLocked = false, canRecord = false, canStop = false, canTransport = false;
-    bool camera2Off = true, timebaseFixed = false;
+    bool canPlay = false, camera2Off = true, timebaseFixed = false;
     unsigned armedMicrophones = 0;
     juce::String warning, takeStatus;
 };

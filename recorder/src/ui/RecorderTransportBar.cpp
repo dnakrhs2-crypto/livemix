@@ -21,9 +21,9 @@ void RecorderTransportBar::setWaveformScale(unsigned scale)
     waveValue.setText(ko("×") + juce::String(scale), juce::dontSendNotification);
     waveOut.setEnabled(scale > 1); waveIn.setEnabled(scale < 16);
 }
-void RecorderTransportBar::setState(bool enabled, bool playing, Sample at, unsigned Fs)
+void RecorderTransportBar::setState(bool enabled, bool playEnabled, Sample at, unsigned Fs)
 {
-    play.setEnabled(enabled && !playing); stop.setEnabled(enabled); beginning.setEnabled(enabled);
+    play.setEnabled(enabled && playEnabled); stop.setEnabled(enabled); beginning.setEnabled(enabled);
     time.setText(formatRecorderTime(at, Fs), juce::dontSendNotification);
 }
 void RecorderTransportBar::paint(juce::Graphics& g)

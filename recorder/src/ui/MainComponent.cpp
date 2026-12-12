@@ -204,7 +204,7 @@ void MainComponent::stopClicked()
 void MainComponent::latestClicked() { setTimeline(true); session.play(true); timelineView.reveal(session.takeController().placementSample()); refresh(); }
 void MainComponent::refresh()
 {
-    auto ui = mapUiState(document.getProject(), settings.get(), session.takeController().state(), document.isRecordingStructureLocked(), session.configuring() || fileWork.valid() || importBusy(), session.deviceInfo().sampleRate != 0, session.cameraReady(0));
+    auto ui = mapUiState(document.getProject(), settings.get(), session.takeController().state(), document.isRecordingStructureLocked(), session.configuring() || fileWork.valid() || importBusy(), session.playbackDeviceReady(), session.cameraReady(0));
     ui.canRecord = !fileWork.valid() && !importBusy() && session.readyToRecord();
     audioImporter.setRecordingActive(session.recording() || document.isRecordingStructureLocked()
         || (session.lifecycleState()->snapshot() & RecorderLifecycle::finalizing));
@@ -271,7 +271,7 @@ void MainComponent::refresh()
     timelineView.setRecordingPreview(ui.live, take.placementSample(), session.elapsed(),
         {{session.cameraReady(0), session.cameraReady(1)}, ui.live ? session.audioEngine().armedMicrophones() : std::vector<unsigned>{}}, settings.get());
     timelineView.refresh(ui.structureLocked, session.recording() ? session.takeController().placementSample() + session.elapsed() : session.playhead(), takeStatus == ko("대기") ? juce::String() : takeStatus);
-    timelineView.transport.setState(ui.canTransport, session.playing(), session.playhead(), document.getProject().Fs);
+    timelineView.transport.setState(ui.canTransport, ui.canPlay && !session.playing(), session.playhead(), document.getProject().Fs);
     timelineView.setVisible(timeline); resized(); refreshPending = false;
 }
 bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component* origin)

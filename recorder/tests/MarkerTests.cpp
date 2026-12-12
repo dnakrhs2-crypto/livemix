@@ -74,6 +74,14 @@ int runMarkerTests()
         ui.execute(TimelineAction::undo); require(hash(d.getProject()) == hash(p), "Add undo");
         ui.execute(TimelineAction::redo); require(d.getProject().markers[0].markerId == id, "Redo marker identity");
     });
+    suite.test("Empty marker name skips a default number still used after deletion", []
+    {
+        RecorderDocument d; TimelineEditController ui(d);
+        for (int i = 1; i <= 3; ++i) { ui.followPlayhead(i * S); require(ui.addMarker().wasOk(), "Add numbered marker"); }
+        const auto middle = d.getProject().markers[1].markerId;
+        require(ui.deleteMarker(middle).wasOk() && ui.addMarker("  ").wasOk(), "Replace middle marker");
+        require(d.getProject().markers.back().name == juce::String::fromUTF8("마커 4"), "Reused marker 3");
+    });
     suite.test("global ripple transforms marker half-open boundaries and all take versions", []
     {
         RecorderDocument d; auto p = makeTimelineUiFixture();

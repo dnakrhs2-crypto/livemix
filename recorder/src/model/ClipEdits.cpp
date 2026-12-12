@@ -92,7 +92,7 @@ SampleRange range(const RecorderProject& p, SampleRange r, bool frameSnap)
 {
     need(r.start >= 0 && r.length > 0, "삭제 구간이 비었거나 음수입니다.");
     auto end = add(r.start, r.length);
-    if (frameSnap) { r.start = snap(p, r.start); end = snap(p, end); }
+    if (frameSnap) { r.start = ClipEdits::videoCutPosition(p, r.start); end = ClipEdits::videoCutPosition(p, end); }
     need(end > r.start, "프레임 격자에서 삭제 구간이 비었습니다.");
     return {r.start, end - r.start};
 }
@@ -197,7 +197,7 @@ struct FragmentGroups
         return right ? it->second.second : it->second.first;
     }
 };
-void cut(Edit& e, const Ids& ids, SampleRange r, bool ripple, bool retainLinks = false)
+void cut(Edit& e, const Ids& ids, SampleRange r, bool ripple)
 {
     FragmentGroups groups;
     e.rewrite(ids, [&](const Clip& c)
@@ -210,7 +210,7 @@ void cut(Edit& e, const Ids& ids, SampleRange r, bool ripple, bool retainLinks =
             if (start >= finish) return;
             auto part = c; part.clipId = e.id(); part.sourceIn += start - c.timelineStartSample;
             part.timelineStartSample = ripple ? pull(start, r) : start; part.lengthSamples = finish - start;
-            part.linkGroupId = retainLinks ? c.linkGroupId : groups.side(e, c.linkGroupId, right); out.push_back(part);
+            part.linkGroupId = groups.side(e, c.linkGroupId, right); out.push_back(part);
         };
         piece(c.timelineStartSample, (std::min)(end, r.start), false);
         piece((std::max)(c.timelineStartSample, b), end, true);
@@ -292,11 +292,17 @@ ClipEditResult trim(const RecorderProject& p, const std::vector<Id>& requested, 
     });
 }
 }
+Sample ClipEdits::videoCutPosition(const RecorderProject& p, Sample t)
+{
+    for (const auto& track : p.tracks) for (const auto& c : track.clips.items())
+        if ((t == c.timelineStartSample || t == c.timelineEnd()) && p.isActive(c)) return t;
+    return snap(p, t);
+}
 ClipEditResult ClipEdits::split(const RecorderProject& p, const std::vector<Id>& requested, Sample t)
 {
     return apply(p, [&](Edit& e)
     {
-        const auto ids = expand(p, requested); need(t >= 0, "분할 위치는 음수가 될 수 없습니다."); if (hasVideo(p, ids)) t = snap(p, t);
+        const auto ids = expand(p, requested); need(t >= 0, "분할 위치는 음수가 될 수 없습니다."); if (hasVideo(p, ids)) t = videoCutPosition(p, t);
         FragmentGroups groups;
         e.rewrite(ids, [&](const Clip& c)
         {
@@ -328,7 +334,7 @@ ClipEditResult ClipEdits::carveOut(const RecorderProject& p, const std::vector<I
             for (const auto& c : lane->clips.items())
                 if (p.isActive(c) && c.timelineStartSample < r.start + r.length && c.timelineEnd() > r.start) ids.insert(c.clipId);
         }
-        cut(e, ids, r, false, true);
+        cut(e, ids, r, false);
     });
 }
 ClipEditResult ClipEdits::remove(const RecorderProject& p, SampleRange r)
@@ -337,6 +343,7 @@ ClipEditResult ClipEdits::remove(const RecorderProject& p, SampleRange r)
     {
         std::vector<Id> requested; for (const auto& t : p.tracks) for (const auto& c : t.clips.items()) if (p.isActive(c)) requested.push_back(c.clipId);
         const auto ids = requested.empty() ? Ids{} : expand(p, requested); cut(e, ids, range(p, r, hasVideo(p, ids)), false);
+        e.selection.clear(); // A time selection does not select every surviving clip.
     });
 }
 ClipEditResult ClipEdits::rippleDeleteAll(const RecorderProject& p, SampleRange r)
@@ -345,6 +352,7 @@ ClipEditResult ClipEdits::rippleDeleteAll(const RecorderProject& p, SampleRange 
     {
         Ids ids; for (const auto& t : p.tracks) for (const auto& c : t.clips.items()) ids.insert(c.clipId);
         r = range(p, r, hasVideo(p, ids)); cut(e, ids, r, true); rippleStacks(e, r);
+        e.selection.clear();
         e.p.markers.erase(std::remove_if(e.p.markers.begin(), e.p.markers.end(), [&](const Marker& m) { return m.sample >= r.start && m.sample < r.start + r.length; }), e.p.markers.end());
         for (auto& m : e.p.markers) m.sample = pull(m.sample, r);
     });
@@ -361,6 +369,7 @@ ClipEditResult ClipEdits::rippleDeleteTracks(const RecorderProject& p, SampleRan
             for (const auto& c : it->clips.items()) if (p.isActive(c) && c.timelineEnd() > r.start) ids.insert(c.clipId);
         }
         r = range(p, r, false); checkExternalLinks(p, ids, lanes); cut(e, ids, r, true);
+        e.selection.clear();
     });
 }
 ClipEditResult ClipEdits::move(const RecorderProject& p, const std::vector<Id>& requested, Sample delta, bool frameSnap, bool joinNeighbours)
@@ -370,12 +379,15 @@ ClipEditResult ClipEdits::move(const RecorderProject& p, const std::vector<Id>& 
         const auto ids = expand(p, requested); const auto stacks = stackIds(p, ids);
         // Snap one video destination at the project origin, then use exactly that delta
         // for every member. Off-grid dubbing offsets between members are retained.
-        const Clip* anchor = nullptr;
+        const auto& reference = *p.findClip(requested.front());
+        const Clip* anchor = video(p, reference) ? &reference : nullptr;
+        if (!anchor && reference.linkGroupId.isNotEmpty())
+            for (const auto& t : p.tracks) for (const auto& c : t.clips.items())
+                if (!anchor && c.linkGroupId == reference.linkGroupId && video(p, c)) anchor = &c;
         for (const auto& id : requested) { const auto* c = p.findClip(id); if (!anchor && video(p, *c)) anchor = c; }
         for (const auto& t : p.tracks) for (const auto& c : t.clips.items())
-            if (!anchor && ids.count(c.clipId) && video(p, c) && p.isActive(c) == p.isActive(*p.findClip(requested.front()))) anchor = &c;
+            if (!anchor && ids.count(c.clipId) && video(p, c) && p.isActive(c) == p.isActive(reference)) anchor = &c;
         const auto requestedDelta = delta;
-        const auto& reference = anchor ? *anchor : *p.findClip(requested.front());
         auto joined = joinNeighbours && delta != 0 ? neighbourDelta(p, ids, reference, delta, true, false, requestedDelta) : std::nullopt;
         if (joined) delta = *joined;
         else if (frameSnap && anchor && delta != 0)

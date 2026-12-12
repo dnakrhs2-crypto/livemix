@@ -276,7 +276,7 @@ void TimelineView::clearRangeError()
 }
 TimelineView::EditMenuContext TimelineView::captureEditMenuContext() const
 {
-    EditMenuContext context{document.snapshot(), document.getSelection(), {}};
+    EditMenuContext context{document.snapshot(), document.getSelection(), {}, edits.selectedRange().value_or(SampleRange{})};
     for (const auto& t : context.base->tracks) if (t.hidden) context.hiddenTracks.push_back(t.trackId);
     return context;
 }
@@ -320,7 +320,9 @@ void TimelineView::showEditMenu(bool atMouse)
 void TimelineView::handleEditMenuResult(int result, const EditMenuContext& context)
 {
     if (result == 0) return;
-    if (document.snapshot() != context.base || document.getSelection() != context.selection)
+    const auto range = edits.selectedRange().value_or(SampleRange{});
+    if (document.snapshot() != context.base || document.getSelection() != context.selection
+        || range.start != context.range.start || range.length != context.range.length)
     { finish(juce::Result::fail(ko("편집 대상이 바뀌었습니다. 메뉴를 다시 여세요.")), false); return; }
     if (result == showAllTracksMenuId)
     { finish(edits.setTracksHidden(context.hiddenTracks, false), false); return; } // one edit: Ctrl+Z hides them all again
@@ -754,12 +756,34 @@ void TimelineView::Rows::paint(juce::Graphics& g)
     }
     v.paintGuides(g, getHeight(), false);
 }
+const Clip* TimelineView::Rows::clipAt(int row, int x, TimelineAction& action) const
+{
+    const auto& selected = view.document.getSelection();
+    const Clip* hit = nullptr;
+    double best = 7;
+    for (const auto* c : view.visibleIndex.visible(std::size_t(row), view.sampleFor(x - 8), view.sampleFor(x + 8) + 1))
+    {
+        const auto left = view.xFor(c->timelineStartSample), right = view.xFor(c->timelineEnd());
+        const auto distance = std::min(std::abs(x - left), std::abs(x - right));
+        // A neighbouring selected edge may extend into empty space, never into this clip.
+        const bool inside = left <= x && x < right;
+        if (!inside && (distance > best || std::find(selected.begin(), selected.end(), c->clipId) == selected.end())) continue;
+        hit = c; best = distance;
+        action = distance > 7 ? TimelineAction::move
+            : std::abs(x - left) <= std::abs(x - right) ? TimelineAction::trimIn : TimelineAction::trimOut;
+        if (inside) break;
+    }
+    return hit;
+}
 void TimelineView::Rows::mouseDown(const juce::MouseEvent& e)
 {
     auto& v = view; grabKeyboardFocus(); if (e.x < headerWidth) return;
     cancelGesture(false); previousPlayhead = v.playhead; previousRange = v.edits.selectedRange(); previousViewStart = v.viewStart;
     lastPointer = e.position; lastModifiers = e.mods;
     dragging = Drag::none; moved = false; collapseSelection = false; bodyGesture = false; downSample = v.sampleFor(e.x); downClip.clear();
+    if (e.mods.isPopupMenu() && previousRange && downSample >= previousRange->start
+        && downSample - previousRange->start < previousRange->length)
+    { v.showEditMenu(true); return; }
     if (e.eventComponent == &v.ruler)
     {
         if (v.edits.isLocked()) return;
@@ -769,19 +793,8 @@ void TimelineView::Rows::mouseDown(const juce::MouseEvent& e)
     }
     const auto row = e.y / rowHeight; if (row < 0 || row >= int(v.tracks.size())) return;
     downRow = row;
-    // A trim handle can be grabbed on either side of its boundary, including the
-    // half-open right edge where the source clip no longer contains the sample.
-    const auto nearbyClips = v.visibleIndex.visible(std::size_t(row), v.sampleFor(e.x - 8), v.sampleFor(e.x + 8) + 1);
-    for (const auto* item : nearbyClips) { const auto& c = *item; if (
-        std::find(v.document.getSelection().begin(), v.document.getSelection().end(), c.clipId) != v.document.getSelection().end()
-        && (std::abs(e.x - v.xFor(c.timelineStartSample)) <= 7 || std::abs(e.x - v.xFor(c.timelineEnd())) <= 7))
-    { downClip = c.clipId; break; } }
-    for (const auto* item : v.visibleIndex.visible(std::size_t(row), downSample, downSample + 1))
-    {
-        const auto& c = *item;
-        if (downClip.isEmpty()) downClip = c.clipId; break;
-    }
-    if (downClip.isEmpty())
+    const auto* hit = clipAt(row, e.x, pendingAction);
+    if (!hit)
     {
         if (!e.mods.isShiftDown() && !e.mods.isCtrlDown()) v.edits.clearSelection(); v.edits.clearRange();
         if (!v.edits.isLocked()) dragging = Drag::range;
@@ -789,15 +802,19 @@ void TimelineView::Rows::mouseDown(const juce::MouseEvent& e)
     }
     // Clip body (below the title strip, away from the trim edges): a drag selects a time range across all tracks
     // (Delete cuts it out, time preserved); a plain click still selects the clip on mouse up. The title strip moves.
-    if (const auto* hit = v.visibleIndex.find(downClip); hit && !v.edits.isLocked() && !e.mods.isShiftDown() && !e.mods.isCtrlDown() && !e.mods.isPopupMenu())
+    downClip = hit->clipId;
+    if (pendingAction == TimelineAction::move && !v.edits.isLocked() && !e.mods.isShiftDown() && !e.mods.isCtrlDown() && !e.mods.isPopupMenu())
     {
-        const bool nearEdge = std::abs(e.x - v.xFor(hit->timelineStartSample)) <= 7 || std::abs(e.x - v.xFor(hit->timelineEnd())) <= 7;
         const bool body = e.y - (row * rowHeight) > 3 + 24;
-        if (!nearEdge && body) { bodyGesture = true; dragging = Drag::range; return; }
+        if (body) { bodyGesture = true; dragging = Drag::range; return; }
     }
-    const auto& explicitIds = v.edits.explicitSelection();
-    if (!e.mods.isShiftDown() && !e.mods.isCtrlDown() && std::find(explicitIds.begin(), explicitIds.end(), downClip) != explicitIds.end())
-    { v.edits.focusSelection(downClip); collapseSelection = !e.mods.isPopupMenu() && explicitIds.size() > 1; }
+    const auto& selected = e.mods.isPopupMenu() ? v.edits.explicitSelection() : v.document.getSelection();
+    if (e.mods.isPopupMenu()) v.edits.clearRange();
+    if (!e.mods.isShiftDown() && !e.mods.isCtrlDown() && std::find(selected.begin(), selected.end(), downClip) != selected.end())
+    {
+        v.edits.focusSelection(downClip);
+        collapseSelection = !e.mods.isPopupMenu() && (v.edits.explicitSelection().size() != 1 || v.edits.explicitSelection().front() != downClip);
+    }
     else v.edits.clickClip(downClip, e.mods.isShiftDown(), e.mods.isCtrlDown());
     v.selectionChanged();
     downSnapshot = v.document.snapshot(); downRevision = downSnapshot->editRevision;
@@ -807,11 +824,7 @@ void TimelineView::Rows::mouseDown(const juce::MouseEvent& e)
     // publication). A hit from the displayed index is not proof of membership.
     if (!c || !downSnapshot->isActive(*c)) { cancelGesture(false); return; }
     downStart = c->timelineStartSample; downEnd = c->timelineEnd();
-    auto action = TimelineAction::move;
-    if (std::abs(e.x - v.xFor(c->timelineStartSample)) <= 7 && std::abs(e.x - v.xFor(c->timelineStartSample)) <= std::abs(e.x - v.xFor(c->timelineEnd()))) action = TimelineAction::trimIn;
-    else if (std::abs(e.x - v.xFor(c->timelineEnd())) <= 7) action = TimelineAction::trimOut;
-    downEdge = action == TimelineAction::trimOut ? c->timelineEnd() : c->timelineStartSample;
-    pendingAction = action;
+    downEdge = pendingAction == TimelineAction::trimOut ? c->timelineEnd() : c->timelineStartSample;
     if (e.mods.isPopupMenu()) { v.showEditMenu(true); return; }
     if (v.edits.isLocked() || e.mods.isCtrlDown() || e.mods.isShiftDown()) return;
     dragging = Drag::clip;
@@ -923,10 +936,12 @@ void TimelineView::Rows::mouseUp(const juce::MouseEvent& e)
 }
 void TimelineView::Rows::mouseMove(const juce::MouseEvent& e)
 {
-    bool edge = false, clip = false; const auto row = e.y / rowHeight;
+    TimelineAction action = TimelineAction::move;
+    const auto row = e.y / rowHeight;
+    const Clip* clip = nullptr;
     if (!view.edits.isLocked() && e.eventComponent != &view.ruler && e.y >= 0 && e.x >= headerWidth && row >= 0 && row < int(view.tracks.size()))
-        for (const auto* c : view.visibleIndex.visible(std::size_t(row), view.sampleFor(e.x - 8), view.sampleFor(e.x + 8) + 1))
-        { edge |= std::abs(e.x - view.xFor(c->timelineStartSample)) <= 7 || std::abs(e.x - view.xFor(c->timelineEnd())) <= 7; clip |= c->timelineStartSample <= view.sampleFor(e.x) && c->timelineEnd() > view.sampleFor(e.x); }
+        clip = clipAt(row, e.x, action);
+    const bool edge = clip && action != TimelineAction::move;
     const bool titleStrip = row >= 0 && e.y - (row * rowHeight) <= 3 + 24; // the strip moves; the body below selects a range
     setMouseCursor(view.edits.isLocked() ? juce::MouseCursor::NormalCursor : edge ? juce::MouseCursor::LeftRightResizeCursor : clip && titleStrip ? juce::MouseCursor::DraggingHandCursor : e.x >= headerWidth ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
 }

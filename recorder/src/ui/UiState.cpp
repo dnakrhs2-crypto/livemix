@@ -12,6 +12,7 @@ RecorderUiState mapUiState(const RecorderProject& p, const UserSettings& setting
     ui.canStop = state == S::recording || state == S::armed;
     ui.canRecord = !ui.structureLocked && audio && cam;
     ui.canTransport = !ui.live && !devicesBusy && p.activeTimelineEnd() > 0;
+    ui.canPlay = ui.canTransport && audio;
     ui.camera2Off = !settings.cameraEnabled[1]; ui.timebaseFixed = !p.media->assets.empty();
     for (std::size_t i = 0; i < settings.physicalInputs.size(); ++i)
         if (settings.physicalInputs[i] >= 0 && settings.microphoneArmed[i]) ++ui.armedMicrophones;

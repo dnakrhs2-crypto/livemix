@@ -279,8 +279,16 @@ int runShortcutExceptionTests()
         // a timeline with content and the cursor at its start.
         recorder_audio_fixture::Fixture source(8000); auto project = source.project;
         project.tracks.erase(project.tracks.begin(), project.tracks.begin() + 2);
-        MainFixture f; require(f.document.adopt(project, f.folder.root.getChildFile("project.recorder"), {}).wasOk(), "Existing timeline fixture");
+        MainFixture f; require(f.document.adopt(project, source.root.getChildFile("project.recorder"), {}).wasOk(), "Existing timeline fixture");
         f.session.projectChanged(); f.session.scrub(0, true);
+        require(f.main.routeShortcut(space, &f.main) && !f.session.playing(), "Offline Space left playback pending");
+        Access::releaseKey(f.main);
+        Access::openAudio(f.session, 48000);
+        require(f.main.routeShortcut(space, &f.main) && !f.session.playing() && f.session.playhead() == 0,
+                "Mismatched playback rate left Space pending or changed the cursor");
+        Access::releaseKey(f.main);
+        require(f.session.audioEngine().closeDevice().wasOk(), "Close mismatched synthetic device");
+        Access::openAudio(f.session);
         require(f.main.routeShortcut(space, &f.main) && f.session.playing(), "Idle Space did not request playback");
         require(f.main.routeShortcut(space, &f.main) && f.session.playing(), "Held Space toggled playback twice");
         Access::releaseKey(f.main);

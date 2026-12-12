@@ -98,7 +98,7 @@ void MainComponent::promptMarker()
         || (settingsWindow && settingsWindow->isVisible()) || (projectWindow && projectWindow->isVisible())
         || (!session.recording() && document.isRecordingStructureLocked())) return;
     const auto at = session.recording() ? session.takeController().placementSample() + session.elapsed() : session.playhead();
-    const auto defaultName = ko("마커 ") + juce::String(document.getProject().markers.size() + 1);
+    const auto defaultName = session.defaultMarkerName();
     const auto project = document.getProject().projectId;
     auto window = std::make_unique<MarkerPrompt>(at, document.getProject().Fs, this);
     window->addTextEditor("markerName", defaultName, ko("이름"));

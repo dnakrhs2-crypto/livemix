@@ -145,7 +145,27 @@ void TimelineEditController::selectTrack(const Id& id, bool additive)
     else trackIds.push_back(id);
 }
 void TimelineEditController::setRange(Sample a, Sample b)
-{ if (a < 0 || b < 0 || a == b) range.reset(); else range = SampleRange{std::min(a, b), std::max(a, b) - std::min(a, b)}; }
+{
+    if (a < 0 || b < 0 || a == b) { range.reset(); return; }
+    if (a > b) std::swap(a, b);
+    range = SampleRange{a, b - a};
+    const auto& p = document.getProject();
+    const auto ids = targets();
+    for (const auto& t : p.tracks) if (!audio(t))
+    {
+        if (std::none_of(t.clips.items().begin(), t.clips.items().end(), [&](const Clip& c)
+            { return p.isActive(c) && (ids.empty() || contains(ids, c.clipId)); })) continue;
+        // Display the same endpoints that Delete will use. Keep an invalid range
+        // selected so the model rejects it instead of deleting the whole clip.
+        try
+        {
+            const auto start = ClipEdits::videoCutPosition(p, a), end = ClipEdits::videoCutPosition(p, b);
+            if (end > start) range = SampleRange{start, end - start};
+        }
+        catch (const std::overflow_error&) {}
+        break;
+    }
+}
 juce::Result TimelineEditController::seek(Sample at)
 {
     if (isLocked()) return blocked();
@@ -277,7 +297,7 @@ juce::Result TimelineEditController::setTracksHidden(const std::vector<Id>& ids,
 }
 juce::Result TimelineEditController::addMarker(const juce::String& name, const juce::String& colour)
 {
-    Marker marker; marker.sample = cursor; marker.name = name.isEmpty() ? k("마커 ") + juce::String(document.getProject().markers.size() + 1) : name; marker.colour = colour;
+    Marker marker; marker.sample = cursor; marker.name = name.trim().isEmpty() ? document.defaultMarkerName() : name; marker.colour = colour;
     return document.addMarker(std::move(marker));
 }
 juce::Result TimelineEditController::editMarker(const Id& id, Sample at, const juce::String& name, const juce::String& colour)
