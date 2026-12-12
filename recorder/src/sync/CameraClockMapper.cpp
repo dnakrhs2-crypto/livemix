@@ -204,11 +204,27 @@ CameraSampleTimeMapper::CameraSampleTimeMapper(CameraClockMapper& mapper, std::i
     if (const auto master = camera.masterClock().snapshot(); master && master->valid && master->epoch == a && master->nominalSampleRate == fs)
         held = *master;
 }
-// One read of the live ASIO model. A published epoch or rate change ends the lane.
+CameraSampleTimeMapper::CameraSampleTimeMapper(CameraClockMapper& mapper, std::int64_t o0, std::uint32_t fs,
+    ClockSnapshot output, CameraClockSnapshot prepared)
+    : CameraSampleTimeMapper(mapper, o0, fs, output.epoch, prepared)
+{
+    // Keep O0 in samples. It can be several buffers plus Lout in the future,
+    // beyond the reach of the prepared model's inverse QPC conversion.
+    if (!output.valid || output.nominalSampleRate != fs || output.qpcFrequency != prepared.qpcFrequency)
+        throw std::invalid_argument("CFR adapter requires matching output and camera clocks");
+    outputAnchored = true;
+    held = used = output;
+}
 std::optional<ClockSnapshot> CameraSampleTimeMapper::liveMaster() const
 {
     const auto live = camera.masterClock().snapshot();
-    if (live && (live->epoch != audioEpoch || live->nominalSampleRate != rate))
+    if (!live) return {};
+    // The listening callback independently enforces native buffer continuity.
+    // During a new fit the first invalid publication has no rate yet.
+    constexpr auto observations = ClockEpochReason::observationGap | ClockEpochReason::timingSourceChange | ClockEpochReason::timeJump;
+    const bool refitting = outputAnchored && (std::uint32_t(live->reason) & ~std::uint32_t(observations)) == 0;
+    if ((!refitting && live->epoch != audioEpoch)
+        || (live->nominalSampleRate != rate && !(refitting && !live->valid && !live->nominalSampleRate)))
         throw std::runtime_error("CFR clock epoch/rate changed; stop take/mark camera gap");
     return live;
 }
@@ -250,7 +266,8 @@ std::optional<std::int64_t> CameraSampleTimeMapper::masterSample(const std::opti
         if (!sample) return {};
         noteHold(live, qpc);
     }
-    if (used && (usedBridge || bridge))
+    // A whole observation gap and refit can occur between two video frames.
+    if (used && (usedBridge || bridge || used->epoch != model->epoch))
     {
         const auto before = bridgeReach(*used).mapToSample(qpc);
         if (const auto delta = before ? subtract(*before, *sample) : std::nullopt; delta && *delta)
@@ -300,7 +317,7 @@ std::int64_t CameraSampleTimeMapper::map(const FrameStamp& stamp)
         const auto sample = capture ? masterSample(audio, capture->captureQpc) : std::nullopt;
         if (sample)
         {
-            if (capture->masterEpoch != audioEpoch || capture->cameraEpoch != videoEpoch) throw std::runtime_error("CFR clock epoch changed");
+            if (capture->cameraEpoch != videoEpoch) throw std::runtime_error("CFR clock epoch changed");
             const auto delta = subtract(*sample, origin);
             const auto time = delta ? sampleToTime100ns(*delta, rate) : std::nullopt;
             if (!time) throw std::overflow_error("CFR sample time overflow");

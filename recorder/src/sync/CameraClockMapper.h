@@ -86,8 +86,10 @@ private:
 // While the live ASIO model is unreadable (its writer preempted mid-publication),
 // published invalid or late, the newest valid model of the SAME epoch carries on
 // for heldMasterSeconds past its last observation; a published epoch or rate
-// change still ends the lane at once. A same-epoch refit that ends or replaces
-// the hold can map tens of ms away from the held model: that step is carried and
+// change still ends the lane at once. With a reserved output origin, a change
+// confined to fit observations can also be bridged on the same sample axis.
+// A refit that ends or replaces the hold can map tens of ms away from the
+// held model. That step is carried and
 // run out at stepSlew of elapsed time, so camera times and the deadline never go back.
 class CameraSampleTimeMapper final : public CameraTimeMapper
 {
@@ -95,6 +97,8 @@ public:
     static constexpr double heldMasterSeconds = 10, stepSlew = 0.01;
     CameraSampleTimeMapper(CameraClockMapper&, std::int64_t originSample, std::uint32_t sampleRate,
                           std::uint64_t masterEpoch, CameraClockSnapshot preparedCamera);
+    CameraSampleTimeMapper(CameraClockMapper&, std::int64_t outputOrigin, std::uint32_t sampleRate,
+                          ClockSnapshot preparedOutput, CameraClockSnapshot preparedCamera);
     std::int64_t map(const FrameStamp&) override;
     std::int64_t now(std::int64_t qpc) const override;
     void reanchor() noexcept override { reanchorPending = true; }
@@ -111,7 +115,7 @@ private:
     std::uint32_t rate;
     std::uint64_t audioEpoch, videoEpoch;
     std::uint64_t generation;
-    bool reanchorPending = true, mapped = false;
+    bool outputAnchored = false, reanchorPending = true, mapped = false;
     std::int64_t lastTime = 0, timeOffset = 0;
     // CFR worker only: the newest valid live model, the model the last mapping
     // used (and whether as a bridge), and the carried step (samples at stepQpc,

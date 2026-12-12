@@ -137,8 +137,9 @@ using DubbingController = AuditDubbingController;
 
 struct RecorderAudioEngine : ::gocue::recorder::RecorderAudioEngine
 {
+    int ioLatency = 0;
     juce::Result openDevice(const juce::String&, unsigned rate, int frames)
-    { return openSynthetic(rate, unsigned(frames), 1, 2); }
+    { return openSynthetic(rate, unsigned(frames), 1, 2, ioLatency, ioLatency); }
 };
 struct MfCameraCapture : ::gocue::recorder::MfCameraCapture
 {
@@ -226,7 +227,8 @@ struct Recording : ProjectFolder
     Sample observedAtStart = -1;
     juce::var report;
 
-    Recording(unsigned count, unsigned rate = 30, unsigned frames = 1024, bool positionValid = true, int drift = 0)
+    Recording(unsigned count, unsigned rate = 30, unsigned frames = 1024, bool positionValid = true, int drift = 0,
+              int ioLatency = 0)
         : cameras(count), fps(rate), block(frames), nativePosition(positionValid), ppm(drift),
           pcm(block * 3), input(block), left(block), right(block)
     {
@@ -237,6 +239,7 @@ struct Recording : ProjectFolder
         settings.cameraEnabled = {true, count == 2};
         settings.cameraDeviceIds = {"fixture-cam1", "fixture-cam2"};
         settings.cameraModes.fill("NV12 1920x1080 " + juce::String(fps) + "/1");
+        audio.ioLatency = ioLatency;
         check(session.configure(settings));
         until([&] { session.tick(); return !session.configuring(); }, "Connect synthetic devices");
         require(session.error.isEmpty(), session.error.toRawUTF8());
@@ -299,6 +302,7 @@ struct Recording : ProjectFolder
         }
         BlockStamp s{};
         s.flags = latenciesValid | overloadReportingSupported;
+        s.inputLatencySamples = s.outputLatencySamples = audio.ioLatency;
         if (nativePosition)
         {
             s.flags |= timeInfoPresent | samplePositionValid | systemTimeValid;
@@ -475,6 +479,8 @@ void longDisconnect()
     require(available(f.camera(0)) == length && available(f.mic()) == length, "Retry lost healthy media");
     require(finalized && before >= lostAt - Fs / f.fps && available(f.camera(1)) >= lostAt - Fs / f.fps,
             "Cam2 prefix must be playable after Stop and Retry");
+    const auto lastAac = Sample(f.report["cameras"][1]["video"]["mux"]["lastAudioPts"]);
+    require(lastAac < lostAt && lastAac + 1024 >= lostAt, "Cam2 AAC must reach and stop at the disconnect");
 }
 
 // Find the first bright picture in the actual muxed stream, without using
@@ -565,9 +571,9 @@ void afterOverload()
             "Both cameras must follow the next minute of microphone samples");
 }
 
-void largeBuffer()
+void largeBuffer(int ioLatency)
 {
-    Recording f(2, 30, 8192);
+    Recording f(2, 30, 8192, true, 0, ioLatency);
     f.timeline(); f.begin();
     std::cout << "  buffer=" << f.audio.deviceInfo().bufferFrames << " lead=" << f.take.startLeadSamples()
               << " last observed=" << f.observedAtStart << " N0=" << f.take.scheduledStart()
@@ -578,6 +584,22 @@ void largeBuffer()
     const auto length = f.placed().logicalLength;
     require(available(f.camera(0)) == length && available(f.camera(1)) == length,
             "Supported buffer must preserve both camera tracks during listening");
+    for (int i : {0, 1})
+        require(Sample(f.report["cameras"][i]["video"]["mux"]["videoPackets"]) == TakeController::frameCount(length, Fs, {30, 1}),
+                "Input latency must not extend camera files past the confirmed stop");
+}
+
+void briefPause()
+{
+    Recording f(1);
+    check(f.doc.setTimebase(Fs, {60, 1}));
+    f.begin(); f.recordUntil(f.take.scheduledStart() + 2 * Fs);
+    f.noSignal = true; f.recordUntil(f.position + Fs / 5);
+    f.noSignal = false; f.recordUntil(f.position + 2 * Fs);
+    f.stop();
+    require(f.placed().state == TakeState::complete && available(f.camera(0)) == f.placed().logicalLength
+            && Sample(f.report["cameras"][0]["video"]["cfr"]["nativeRateConversion"]["repeated"]) > 0,
+            "A short pause during 30 to 60 fps conversion must keep the camera complete");
 }
 
 void silentSource()
@@ -632,8 +654,10 @@ int runAudit1213T1vTests()
     tests.test("audit1213 T1v-1: cam2 prefix after 24 minutes offline and retry", longDisconnect);
     tests.test("audit1213 T1v-2: timeline claps one hour apart", clockDrift);
     tests.test("audit1213 T1v-3: next take after positionless ASIO overload", afterOverload);
-    tests.test("audit1213 T1v-4: timeline recording at 8192 frames and 48 kHz", largeBuffer);
+    tests.test("audit1213 T1v-4: timeline recording at 8192 frames and 48 kHz", [] { largeBuffer(0); });
+    tests.test("Listening at 8192 frames with a buffer of input and output latency", [] { largeBuffer(8192); });
     tests.test("audit1213 T1v-5: connected capture board silent for 30 seconds", silentSource);
+    tests.test("30 to 60 fps recording survives a brief input pause", briefPause);
     tests.test("audit1213 T1v-6: rotated cam1 playback after partial take reopen", rotation);
     return tests.result("audit1213-t1v");
 }

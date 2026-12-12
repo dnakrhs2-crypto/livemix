@@ -320,8 +320,8 @@ void RecorderSession::configurePlacement(TakeController::Config& config)
             return track.audible && std::any_of(track.spans.begin(), track.spans.end(), [at](const auto& span)
             { return !span.isGap() && span.timeline.start + span.timeline.length > at; });
         });
-        if (audible) config.listeningAudio = [snapshot, folder = config.projectDirectory, at]
-        { return DubbingController::prepareTimelineAudio(*snapshot, folder, at); };
+        if (audible) config.listeningAudio = [this, snapshot, folder = config.projectDirectory, at]
+        { return DubbingController::prepareTimelineAudio(*snapshot, folder, at, importedIndexes); };
     }
     config.editPlacement = [this](EditState& e)
     {
@@ -428,14 +428,8 @@ void RecorderSession::preparePlayback()
                     }
                     else if (asset->kind == AssetKind::importAudio && openedAudio.insert(asset->assetId).second)
                     {
-                        auto found = importedIndexes.find(key);
-                        if (found == importedIndexes.end())
-                        {
-                            const auto info = AudioImport::loadInfo(folder, *asset); CachedImportedAudio cache;
-                            checkResult(ImportedAudioCache::build(folder, *asset, info, snapshot->Fs, *importControl, cache));
-                            found = importedIndexes.emplace(key, std::move(cache)).first;
-                        }
-                        plan->audioSources.push_back({asset->assetId, importedAudioSource(*asset, found->second)});
+                        const auto& cache = importedIndexes.open(folder, *asset, snapshot->Fs, *importControl);
+                        plan->audioSources.push_back({asset->assetId, importedAudioSource(*asset, cache)});
                     }
                 }
                 if (track.kind == TrackKind::mic || track.kind == TrackKind::importAudio) plan->tracks.push_back(std::move(audioTrack));

@@ -128,7 +128,7 @@ private:
     std::vector<Marker> recordedMarkers;
     std::map<juce::String, std::shared_ptr<const VideoIndex>> videoIndexes;
     std::map<juce::String, std::shared_ptr<const WavSource>> wavIndexes;
-    std::map<juce::String, CachedImportedAudio> importedIndexes; // plan worker only; cleared after its join
+    ImportedAudioCache importedIndexes; // playback and take preparation never overlap
     std::set<juce::String> derivedKeys;
     struct Derived
     {

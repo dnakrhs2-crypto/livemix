@@ -157,7 +157,7 @@ class LiveTakeVideo final : public ITakeVideoStream
 {
 public:
     LiveTakeVideo() = default;
-    explicit LiveTakeVideo(bool listening) : anchoredOutputClock(listening) {}
+    LiveTakeVideo(bool listening, Sample inputDelay) : anchoredOutputClock(listening), inputDelaySamples(inputDelay) {}
     explicit LiveTakeVideo(std::unique_ptr<CameraTimeMapper> timeMapper)
         : mapper(std::move(timeMapper)) {}
     void configureClock(const ClockMapper& master, std::int64_t latency) override
@@ -190,7 +190,7 @@ public:
             const auto camera = cameraClock->snapshot();
             if (!master || !master->valid || !camera || !camera->valid)
                 throw std::runtime_error("Recording camera/master clock is not ready");
-            if (anchoredOutputClock) mapper = std::make_unique<AnchoredCameraTimeMapper>(*master, *camera, n0, rate);
+            if (anchoredOutputClock) mapper = std::make_unique<CameraSampleTimeMapper>(*cameraClock, n0, rate, *master, *camera);
             else mapper = std::make_unique<CameraSampleTimeMapper>(*cameraClock, n0, rate, master->epoch, *camera);
             masterEpoch = master->epoch;
         }
@@ -200,12 +200,18 @@ public:
     }
     void offer(const VideoSurface& frame) noexcept override
     {
-        if (ending.load() || videoEnded.load() || sourceFailure.load() >= 0) return;
+        if (ending.load() || videoEnded.load() || failedFlag.load()) return;
         if (pool && !pool->copy(frame, clockRevisions.load())) { overflow.fetch_add(1); sourceFailed(available.load()); }
         else gotFrame = true;
     }
     void audioPacket(const AVPacket& p) override
     {
+        // AAC is shared by the take, but each MP4 has its own end. Allow
+        // delayed packets up to the failed camera's boundary (AAC is 48 kHz).
+        if (audioEnded.load()) return;
+        const auto end = sourceFailure.load();
+        if (end >= 0 && (!end || p.pts >= rescaleRound(end, 48000, Fs)))
+        { audioDone(); return; }
         if (muxFailed.load()) throw std::runtime_error("Take mux failed");
         if (!audioPackets->push(p)) { failedFlag = true; throw std::runtime_error("Take AAC packet queue overflow"); }
     }
@@ -266,6 +272,8 @@ private:
     std::unique_ptr<PacketQueue> videoPackets, audioPackets;
     std::unique_ptr<CameraTimeMapper> mapper;
     bool anchoredOutputClock = false;
+    Sample inputDelaySamples = 0;
+    std::atomic<Sample> confirmedFrames{0};
     const ClockMapper* masterClock = nullptr;
     std::int64_t cameraLatency = 0;
     std::uint64_t masterEpoch = 0;
@@ -318,15 +326,46 @@ private:
         {
             writer = std::make_unique<Mp4TakeWriter>(finalFile, video, audio, &ioHealth, recovery::Hook{}, profile.displayRotation);
             prepared.set_value(); signalled = true;
+            Sample videoThrough = 0; // in AAC ticks
             for (;;)
             {
-                const bool done = videoEnded.load(std::memory_order_acquire) && audioEnded.load(std::memory_order_acquire);
+                const bool ended = videoEnded.load(std::memory_order_acquire);
+                const auto* picture = videoPackets->peek();
+                const bool drained = ended && !picture;
+                const bool done = drained && audioEnded.load(std::memory_order_acquire);
                 bool consumed = false;
-                if (const auto* p = videoPackets->peek()) { writer->video(*p); videoPackets->release(); consumed = true; }
-                if (const auto* p = audioPackets->peek()) { writer->audio(*p); audioPackets->release(); consumed = true; }
+                if (picture)
+                {
+                    const bool confirmed = picture->pts < confirmedFrames.load();
+                    if (confirmed)
+                    {
+                        writer->video(*picture);
+                        videoThrough = av_rescale_q(picture->pts + 1, video.time_base, audio.time_base);
+                    }
+                    if (confirmed || ended) { videoPackets->release(); consumed = true; }
+                }
+                // Keep AAC that runs ahead of the encoder in the bounded queue.
+                // Once the video drain is complete even a packet already queued
+                // before the failure must end inside the playable prefix.
+                if (const auto* p = audioPackets->peek(); p && (drained || (videoThrough && p->pts + p->duration <= videoThrough)))
+                {
+                    const auto failure = sourceFailure.load();
+                    if (failure < 0) writer->audio(*p);
+                    else if (videoThrough > 0)
+                    {
+                        const auto end = std::min(videoThrough, rescaleRound(failure, 48000, Fs));
+                        if (p->pts < end)
+                        {
+                            auto tail = *p;
+                            tail.duration = std::min(tail.duration, end - tail.pts);
+                            writer->audio(tail);
+                        }
+                    }
+                    audioPackets->release(); consumed = true;
+                }
                 if (!consumed) { if (done) break; waitBriefly(); }
             }
-            if (!aborting.load())
+            if (!aborting.load() && (videoThrough > 0 || !failedFlag.load()))
             {
                 ScopedRecorderPriority finalizerPriority(RecorderThreadRole::background);
                 writer->finalize(); inspection = Mp4TakeWriter::inspect(finalFile);
@@ -347,6 +386,12 @@ private:
         std::unique_ptr<NvencEncoder> encoder;
         int preroll = -1;
         unsigned invalidReanchorFrames = 0;
+        Sample lastInput = 0, lastFrameEnd = 0;
+        const PacketSink sink = [this](const AVPacket& p)
+        {
+            if (muxFailed.load() || !videoPackets->push(p)) throw std::runtime_error("Take video packet queue/mux failure");
+            available.store(rescaleRound(p.pts + 1, Fs, unsigned(profile.fps)));
+        };
         try
         {
             encoder = std::make_unique<NvencEncoder>(profile); encoder->open();
@@ -356,11 +401,6 @@ private:
             const auto traceFile = finalFile.getParentDirectory().getChildFile("index/" + finalFile.getFileNameWithoutExtension() + "-source-ids.csv");
             std::ofstream trace(std::filesystem::path(traceFile.getFullPathName().toWideCharPointer()), std::ios::binary);
             trace.exceptions(std::ios::badbit | std::ios::failbit); trace << "pts,sourceId,mfPts100ns,callbackQpc,mapped100ns\n";
-            const PacketSink sink = [this](const AVPacket& p)
-            {
-                if (muxFailed.load() || !videoPackets->push(p)) throw std::runtime_error("Take video packet queue/mux failure");
-                available.store(rescaleRound(p.pts + 1, Fs, unsigned(profile.fps)));
-            };
             const auto observe = [&](int slot, bool mapping)
             {
                 const auto& stamp = pool->stamp(slot);
@@ -391,8 +431,14 @@ private:
                 try
                 {
                     if (!observe(slot, true)) { pool->release(slot); return; }
-                    time = mapper->map(pool->stamp(slot));
+                    const auto& stamp = pool->stamp(slot);
+                    time = mapper->map(stamp);
+                    // Receipt determines whether the source is still live.
+                    // Lcam affects the image boundary only, even for preroll.
+                    lastInput = std::max<Sample>(0, rescaleRound(mapper->now(stamp.callback), Fs, 10000000));
                     availableTime = mapper->now(qpcNow());
+                    lastFrameEnd = std::max<Sample>(0, rescaleRound(time, Fs, 10000000)
+                        + rescaleRound(1, std::uint64_t(Fs) * nativeRate.denominator, nativeRate.numerator));
                 }
                 catch (...) { pool->release(slot); throw; }
                 if (time < 0)
@@ -418,7 +464,7 @@ private:
                         const auto clock = cameraClock->snapshot(); clockReady = clock && clock->valid;
                         if (preroll >= 0) pool->release(preroll); preroll = slot;
                     }
-                    if (ending.load()) break; waitBriefly(); continue;
+                    if (ending.load() || sourceFailure.load() >= 0) break; waitBriefly(); continue;
                 }
                 if (preroll >= 0 && !scheduler.size())
                 {
@@ -426,14 +472,30 @@ private:
                 }
                 int slot = -1;
                 while (pool->pop(slot)) accept(slot);
-                auto length = std::max<std::int64_t>(0, acceptedLength());
-                if (ending.load(std::memory_order_acquire)) length = finalLength.load();
-                if (sourceFailure.load() >= 0) length = std::min(length, sourceFailure.load());
-                const auto target = TakeController::frameCount(length, Fs, {unsigned(profile.fps), 1});
+                const bool stopping = ending.load(std::memory_order_acquire);
+                auto length = stopping ? finalLength.load() : std::max<Sample>(0, acceptedLength());
+                // One image covers one native period, including normal CFR
+                // repeats. Hold further slots until delivery resumes or Stop
+                // confirms a short tail. A full second without input ends only
+                // this camera, even when the capture device stays connected.
+                if (sourceFailure.load() < 0 && length - lastInput >= Fs)
+                {
+                    scheduler.noteLoss(CfrReason::captureLoss, 1);
+                    sourceFailed(lastFrameEnd);
+                }
+                const auto failure = sourceFailure.load();
+                const bool drain = stopping || failure >= 0;
+                if (failure >= 0) length = std::min(length, failure);
+                const FrameRate fps{unsigned(profile.fps), 1};
+                confirmedFrames = TakeController::frameCount(length, Fs, fps);
+                // At 8192 samples a single buffer of input latency can exceed
+                // the whole raw surface pool. Keep that delay in the existing
+                // compressed queue. The mux commits only ASIO-confirmed slots.
+                if (!drain) length = std::min(checkedSample(clock_math::add(length, inputDelaySamples)), lastFrameEnd);
+                const auto target = TakeController::frameCount(length, Fs, fps);
                 while (scheduler.nextPts() < target)
                 {
                     while (pool->pop(slot)) accept(slot);
-                    const bool drain = ending.load();
                     const auto chosen = scheduler.select(drain ? 0 : mapper->now(qpcNow()), drain);
                     if (!chosen) break;
                     for (std::size_t i = 0; i < chosen->releasedCount; ++i) pool->release(chosen->released[i]);
@@ -442,7 +504,7 @@ private:
                     trace << chosen->pts << ',' << stamp.frame << ',' << stamp.pts100ns << ',' << stamp.callback << ',' << chosen->input.time100ns << '\n';
                     encoder->submit(pool->frame(chosen->input.slot), chosen->pts, sink);
                 }
-                if (ending.load())
+                if (drain)
                 {
                     // A stop inside the last frame period leaves that slot only partially covered by the take. When no
                     // candidate arrived for it (delivery delay at the very end), the take is still complete: the tail is
@@ -450,18 +512,26 @@ private:
                     const auto missing = target - scheduler.nextPts();
                     const auto samplesPerFrame = rescaleRound(1, Fs, unsigned(profile.fps));
                     const bool partialLastSlot = missing == 1 && samplesPerFrame > 0 && length % samplesPerFrame != 0;
-                    if (missing > 0 && !partialLastSlot) { failedFlag = true; sourceFailed(available.load()); }
+                    if (missing > 0 && !partialLastSlot) failedFlag = true;
                     break;
                 }
                 waitBriefly();
             }
-            encoder->drain(sink); trace.flush(); trace.close();
+            trace.flush(); trace.close();
         }
         catch (const std::exception& e)
         {
-            encoderError = e.what(); failedFlag = true; sourceFailed(available.load());
+            encoderError = e.what(); failedFlag = true;
             if (!signalled) prepared.set_exception(std::current_exception());
         }
+        // A bad source timestamp must not discard pictures already submitted
+        // to NVENC. Only the packets returned by drain can confirm their end.
+        if (signalled && !muxFailed.load())
+        {
+            try { encoder->drain(sink); }
+            catch (const std::exception& e) { if (encoderError.empty()) encoderError = e.what(); failedFlag = true; }
+        }
+        if (failedFlag.load()) sourceFailed(available.load());
         if (preroll >= 0) pool->release(preroll);
         std::size_t count = 0; const auto slots = scheduler.releaseAll(count);
         for (std::size_t i = 0; i < count; ++i) pool->release(slots[i]);
@@ -541,7 +611,7 @@ struct TakeController::Impl
     Sample inputCorrection = 0, outputCorrection = 0, outputSubmission = -1;
     juce::var listeningReport;
     Impl(RecorderDocument& d, RecorderAudioEngine& a, VideoFactory f) : document(d), audio(a), factory(std::move(f))
-    { if (!factory) factory = [this] { return std::make_unique<LiveTakeVideo>(bool(config.listeningAudio)); }; }
+    { if (!factory) factory = [this] { return std::make_unique<LiveTakeVideo>(bool(config.listeningAudio), inputCorrection); }; }
     ~Impl()
     {
         if (work.valid()) work.wait();
@@ -693,7 +763,7 @@ struct TakeController::Impl
         }
         jsonSet(v, "cameras", cameraReports); jsonSet(v, "camera2Active", cameras[1].active.load());
         jsonSet(v, "clockMapping", config.listeningAudio
-            ? "Prepared ASIO/QPC output origin and camera PTS / Lcam; native failures stop capture; physical timing requires measured profiles"
+            ? "Fixed ASIO output origin with live ASIO and camera fits / Lcam; native failures stop capture; physical timing requires measured profiles"
             : "Independent camera fits / Lcam; shared live robust ASIO clock; physical timing requires measured profiles");
         jsonSet(v, "masterEpoch", jsonInt(masterEpoch));
         if (config.listeningAudio)
@@ -1213,9 +1283,10 @@ void TakeController::tick()
         for (unsigned i = 0; i < s.cameraCount; ++i)
             if (s.cameras[i].capture && (s.cameras[i].capture->failureDetected() || s.cameras[i].capture->finished())) cameraFailed(i);
         const bool primaryReady = s.audio.clockReady() && s.cameras[0].video && s.cameras[0].video->ready();
-        if (primaryReady && s.cameraCount == 2 && !s.cameras[1].video->ready() && elapsedMs(s.prepareQpc) > 10000) cameraFailed(1);
+        const bool timedOut = elapsedMs(s.prepareDoneQpc) > 10000;
+        if (primaryReady && s.cameraCount == 2 && !s.cameras[1].video->ready() && timedOut) cameraFailed(1);
         if (primaryReady && (s.cameraCount == 1 || s.cameras[1].video->ready() || s.cameras[1].video->failed())) { s.armedQpc = qpcNow(); s.transition(State::armed); }
-        else if (elapsedMs(s.prepareQpc) > 10000)
+        else if (timedOut)
         {
             s.failure = juce::String::fromUTF8("10초 안에 ASIO 시계나 카메라가 준비되지 않았습니다."); s.partial = true;
             s.audio.abort(RecorderAudioEngine::Error::cancelled); s.document.setRecordingStructureLock(false);
@@ -1225,9 +1296,8 @@ void TakeController::tick()
     if (s.current == State::armed || s.current == State::recording || s.current == State::stopping)
     {
         s.audio.pollDeviceEvents();
-        // Listening uses the dubbing mapper's prepared O0/PTS anchor. A fit-only
-        // epoch change must not shift it; native reset/rate/xrun checks still stop
-        // the complete take through the input adapter and listening callback.
+        // Listening keeps O0 on the native sample axis across observation gaps.
+        // The input adapter and listening callback still stop on native faults.
         if (s.masterEpoch && !s.listening)
             if (const auto master = s.audio.masterClock().snapshot(); master && master->epoch != s.masterEpoch)
                 s.audio.abort(RecorderAudioEngine::Error::clockDiscontinuity);

@@ -174,7 +174,7 @@ void addTimelineRecordingTests(recorder_test::Suite& suite)
                 frame.deviceTimestamp100ns = std::uint64_t(rescaleRound(frame.callback, 10000000, qpcFrequency())); camera.observe(frame);
             }
             const auto cam = camera.snapshot(); require(cam && cam->valid, "Prepared synthetic camera clock");
-            AnchoredCameraTimeMapper mapper(*master, *cam, f.video->origin, rate);
+            CameraSampleTimeMapper mapper(camera, f.video->origin, rate, *master, *cam);
             const auto placedFrame = P + rescaleRound(mapper.map(frame), rate, 10000000);
             require(std::abs(placedFrame - (P + 777)) <= 1, "Camera image and heard timeline sample differ by at most one sample of rational rounding");
             JournalReplay journal; ok(RecordingJournal::replay(f.config.projectDirectory.getChildFile("journal"), journal));
