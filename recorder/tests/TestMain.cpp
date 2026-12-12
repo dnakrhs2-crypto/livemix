@@ -108,6 +108,8 @@ int runAudit1213T3vTests();
 int runAudit1213T4vTests();
 int runAudit1213T5vTests();
 int runAudit1213T2vTests();
+int runAudit1213T1vTests();
+int runAudit1213T6vTests();
 int runAccessViolationFixture(); // TestCrashGuard.cpp: deliberate fault for the crash-guard subprocess test
 
 namespace
@@ -181,6 +183,8 @@ const Suite suites[] = {
     {"audit1213-t4v", runAudit1213T4vTests},
     {"audit1213-t5v", runAudit1213T5vTests},
     {"audit1213-t2v", runAudit1213T2vTests},
+    {"audit1213-t1v", runAudit1213T1vTests},
+    {"audit1213-t6v", runAudit1213T6vTests},
 };
 int usage()
 {
