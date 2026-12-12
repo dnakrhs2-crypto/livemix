@@ -452,3 +452,8 @@ add_test(NAME RecorderSourceReanchor COMMAND RecorderTests --suite source-reanch
 target_sources(RecorderTests PRIVATE tests/CutEditStabilityTests.cpp)
 add_test(NAME RecorderCutEditStability COMMAND RecorderTests --suite cut-edit-stability)
 target_sources(Recorder PRIVATE tools/CutEditStress.cpp)
+
+target_sources(RecorderTests PRIVATE tests/Audit1213T1vTests.cpp)
+add_test(NAME RecorderAudit1213T1v COMMAND RecorderTests --suite audit1213-t1v)
+target_sources(RecorderTests PRIVATE tests/Audit1213T6vTests.cpp)
+add_test(NAME RecorderAudit1213T6v COMMAND RecorderTests --suite audit1213-t6v)

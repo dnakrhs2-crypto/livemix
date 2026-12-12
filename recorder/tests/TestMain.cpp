@@ -104,6 +104,8 @@ int runSourceReanchorTests();
 int runCutEditStabilityTests();
 int runTimelineUxTests();
 int runShortcutExceptionTests();
+int runAudit1213T1vTests();
+int runAudit1213T6vTests();
 int runAccessViolationFixture(); // TestCrashGuard.cpp: deliberate fault for the crash-guard subprocess test
 
 namespace
@@ -173,6 +175,8 @@ const Suite suites[] = {
     {"dual-playback", runDualPlaybackTests},
     {"seek-generation", runSeekGenerationTests},
     {"lifecycle", runLifecycleTests},
+    {"audit1213-t1v", runAudit1213T1vTests},
+    {"audit1213-t6v", runAudit1213T6vTests},
 };
 int usage()
 {
