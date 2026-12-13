@@ -1,6 +1,5 @@
 #include "MainComponent.h"
 #include "app/RecorderUpdater.h"
-#include "storage/RecoveryScanner.h"
 #include "storage/IoHealth.h"
 #include "ExportDialog.h"
 #include "ShortcutSettingsPanel.h"
@@ -99,6 +98,11 @@ MainComponent::~MainComponent()
     {
         const auto saved = document.saveCheckpoint(document.getFile());
         if (saved.failed()) { juce::Logger::writeToLog(saved.getErrorMessage()); if (auto* app = juce::JUCEApplication::getInstance()) app->setApplicationReturnValue(1); }
+    }
+    if (const auto stopped = stopJournal(); stopped.failed())
+    {
+        juce::Logger::writeToLog(stopped.getErrorMessage());
+        if (auto* app = juce::JUCEApplication::getInstance()) app->setApplicationReturnValue(1);
     }
     if (settingsWork.valid()) try { const auto r = settingsWork.get(); if (r.failed()) juce::Logger::writeToLog(r.getErrorMessage()); }
     catch (const std::exception& e) { juce::Logger::writeToLog(juce::String::fromUTF8(e.what())); }
@@ -355,13 +359,27 @@ bool MainComponent::startFileWork(FileResult context, std::function<FileResult()
     session.lifecycleState()->end(RecorderLifecycle::recovering);
     pendingFile = {}; afterSave = {}; closeCommitRequested = bool(closeAction); publishLifecycle(); return false;
 }
+void MainComponent::attachJournal()
+{
+    if (editJournal || document.getFile() == juce::File()) return;
+    editJournal = std::make_unique<EditJournalWorker>(document.getFile().getParentDirectory(), document.snapshot(), document.checkpointInfo());
+    // A durable edit log can recover a crash. Keep the project's unsaved
+    // indication until the matching checkpoint has also been published.
+    editJournal->attach(document, true);
+}
+juce::Result MainComponent::stopJournal()
+{
+    if (!editJournal) return juce::Result::ok();
+    const auto stopped = editJournal->shutdown();
+    editJournal.reset();
+    return stopped;
+}
 MainComponent::FileResult MainComponent::collectFileWork()
 {
     auto result = std::move(pendingFile); pendingFile = {};
     try { return fileWork.get(); }
     catch (const std::exception& e) { result.result = juce::Result::fail(juce::String::fromUTF8(e.what())); }
     catch (...) { result.result = juce::Result::fail(ko("알 수 없는 파일 작업 오류")); }
-    result.recovered = true; // a failed worker must not start recovery on incomplete metadata
     return result;
 }
 void MainComponent::requestClose(std::function<void()> action)
@@ -382,6 +400,10 @@ void MainComponent::continueClose()
     if (document.isDirty() && document.getFile() != juce::File()) { saveProject(); closeCommitRequested = true; return; }
     if (document.isDirty() && document.getFile() == juce::File() && document.getProject().activeTimelineEnd() > 0)
     { showError(recorderFaultText(RecorderFault::save)); return; }
+    if (const auto stopped = stopJournal(); stopped.failed())
+    {
+        attachJournal(); showError(stopped.getErrorMessage()); closeCommitRequested = true; return;
+    }
     session.releaseForShutdown(); if (!session.shutdownComplete()) return;
     auto action = std::move(closeAction); closeAction = {}; action();
 }
@@ -399,39 +421,25 @@ void MainComponent::timerCallback()
     if (completed(fileWork))
     {
         auto r = collectFileWork();
-        if (r.opening && !r.recovered && !closeAction)
-        {
-            session.lifecycleState()->set(RecorderLifecycle::recovering, true);
-            session.lifecycleState()->invalidate();
-            banner.clear(); // A scan alone does not mean that anything needed recovery.
-            startFileWork(r, [r]() mutable
-            {
-                RecoveryReport recovered; r.result = RecoveryScanner().run(r.file.getParentDirectory(), recovered); r.recovered = true;
-                if (r.result.wasOk())
-                {
-                    r.loaded = std::move(recovered.project); r.info = recovered.checkpointInfo;
-                    const bool repaired = recovered.usedBackup || recovered.replayedEdits || recovered.registryCommits
-                        || recovered.changedTakes || recovered.addedClips || recovered.ignoredEditTail || recovered.ignoredTakeTail
-                        || recovered.checkpoint.isAChildOf(r.file.getParentDirectory().getChildFile("recovery"));
-                    r.info.recoveryMessage = repaired ? recorderFaultText(RecorderFault::recovery) : juce::String();
-                }
-                return r;
-            });
-            publishLifecycle(); return;
-        }
         session.lifecycleState()->end(RecorderLifecycle::recovering);
         if (r.opening && closeAction) { publishLifecycle(); continueClose(); return; }
+        if (r.opening)
+        {
+            if (r.result.wasOk() && document.hasUnsavedWork())
+                r.result = juce::Result::fail(ko("확인되지 않은 편집이 남아 있습니다. 마지막 저장 이력을 확인하세요."));
+            if (r.result.wasOk()) r.result = stopJournal();
+            if (r.result.wasOk()) r.result = document.adopt(std::move(r.loaded), r.file, r.info, r.retry);
+            attachJournal(); // on failure keep recording edits to the existing document
+        }
         if (r.result.wasOk())
         {
             if (r.opening)
             {
-                const auto result = document.adopt(std::move(r.loaded), r.file, r.info);
-                if (result.failed()) showError(result.getErrorMessage());
-                else { timelineView.clearCaches(); session.projectChanged(); banner.clear(); setTimeline(false); }
+                timelineView.clearCaches(); session.projectChanged(); banner.clear(); setTimeline(false);
             }
             else { document.checkpointFinished(r.written, r.file, r.result); closeCommitRequested = false; }
             settings.rememberProject(r.file); persistSettings();
-            if (afterSave) { auto action = std::move(afterSave); afterSave = {}; action(); }
+            if (afterSave) { auto action = std::move(afterSave); afterSave = {}; beforeSwitch(std::move(action)); }
         }
         else
         {
@@ -519,10 +527,6 @@ void MainComponent::checkForUpdates()
 void MainComponent::retryFinalization()
 {
     if (session.busy() || fileWork.valid() || importBusy() || document.getFile() == juce::File() || closeAction) return;
-    session.stopPlayback(); session.lifecycleState()->invalidate();
-    const auto path = document.getFile();
-    FileResult context; context.opening = true; context.file = path;
-    startFileWork(context, [context] { return context; });
-    publishLifecycle();
+    openProjectFile(document.getFile(), true);
 }
 }

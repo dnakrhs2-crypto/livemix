@@ -6,6 +6,7 @@
 #include "AudioImportPanel.h"
 #include "app/RecorderSession.h"
 #include "app/RecorderPowerMonitor.h"
+#include "storage/EditJournal.h"
 #include <optional>
 
 namespace gocue::recorder
@@ -43,7 +44,7 @@ private:
     friend struct ImportUiTestAccess;
     struct FileResult
     {
-        juce::Result result = juce::Result::ok(); bool opening = false, recovered = false;
+        juce::Result result = juce::Result::ok(); bool opening = false, retry = false;
         juce::File file; RecorderProject loaded; CheckpointInfo info; RecorderDocument::Snapshot written;
     };
     struct Demo
@@ -65,6 +66,9 @@ private:
     void projectMenu(); void newProjectDialog(); void chooseOpen(); void saveProject(); void saveTo(const juce::File&);
     void beforeSwitch(std::function<void()>); void showSettings(); void persistSettings(); void continueClose();
     void applyDeviceSettings();
+    void openProjectFile(const juce::File&, bool retry);
+    void attachJournal();
+    juce::Result stopJournal();
     void demoTick(); void finishDemo(const juce::String&, const juce::String&);
     void publishLifecycle();
     void retryFinalization();
@@ -77,6 +81,7 @@ private:
     void settingsFailed(const juce::String&);
     RecorderDocument& document;
     RecorderSettings& settings;
+    std::unique_ptr<EditJournalWorker> editJournal;
     RecordView recordView;
     TimelineView timelineView;
     RecorderSession session; // joins native host users before RecordView destruction

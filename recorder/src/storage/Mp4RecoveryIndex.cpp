@@ -92,6 +92,16 @@ std::vector<Packet> packets(const juce::MemoryBlock& moof, std::uint64_t start, 
 juce::MemoryBlock decodeBlock(const juce::var& v)
 { juce::MemoryBlock out; require(v.isString() && out.fromBase64Encoding(v.toString()), "Invalid index byte encoding"); return out; }
 struct Input { AVFormatContext* p = nullptr; ~Input() { avformat_close_input(&p); } };
+int originalRotation(const juce::File& source, int track)
+{
+    // Older packet indexes omitted the display matrix. A fragmented MP4
+    // already contains it in the initial moov, even before the trailer.
+    Input input;
+    if (avformat_open_input(&input.p, source.getFullPathName().toRawUTF8(), nullptr, nullptr) >= 0)
+        for (unsigned i = 0; i < input.p->nb_streams; ++i)
+            if (input.p->streams[i]->id == track) return displayRotation(*input.p->streams[i]->codecpar);
+    return 0;
+}
 struct Output
 {
     AVFormatContext* p = nullptr; AVIOContext* io = nullptr; DurableFile file; std::uint64_t position = 0;
@@ -144,6 +154,7 @@ void Mp4RecoveryIndex::start(const juce::File& path, const AVFormatContext& form
         const auto& c = *actual; auto x = object();
         require(c.extradata_size > 0 && c.extradata_size < 1024 * 1024, juce::String::fromUTF8("초기 코덱 부가 정보가 없거나 너무 큽니다."));
         set(x, "track", s.id); set(x, "codec", int(c.codec_id)); set(x, "type", int(c.codec_type));
+        if (c.codec_type == AVMEDIA_TYPE_VIDEO) set(x, "rotation", displayRotation(*s.codecpar));
         set(x, "width", c.width); set(x, "height", c.height); set(x, "rate", c.sample_rate); set(x, "channels", c.ch_layout.nb_channels);
         set(x, "timeNum", s.time_base.num); set(x, "timeDen", s.time_base.den); set(x, "fpsNum", s.avg_frame_rate.num); set(x, "fpsDen", s.avg_frame_rate.den);
         set(x, "padding", c.initial_padding); set(x, "frameSize", c.frame_size);
@@ -189,6 +200,8 @@ RecoveredMp4 Mp4RecoveryIndex::recover(const juce::File& source, const juce::Fil
                 auto* s = avformat_new_stream(out.p, nullptr); require(s != nullptr, "Allocate recovery stream");
                 const auto id = int(number(v["track"])); require(id > 0 && tracks.emplace(id, s->index).second, "Duplicate track index");
                 auto* c = s->codecpar; c->codec_id = AVCodecID(codec); c->codec_type = AVMediaType(type);
+                if (type == AVMEDIA_TYPE_VIDEO)
+                    setDisplayRotation(*c, v.hasProperty("rotation") ? int(number(v["rotation"])) : originalRotation(source, id));
                 c->width = int(number(v["width"])); c->height = int(number(v["height"])); c->sample_rate = int(number(v["rate"]));
                 if (type == AVMEDIA_TYPE_AUDIO) { require(number(v["channels"]) == 2 && c->sample_rate == 48000, "Invalid reference audio"); av_channel_layout_default(&c->ch_layout, 2); }
                 c->initial_padding = int(number(v["padding"])); c->frame_size = int(number(v["frameSize"]));

@@ -163,7 +163,8 @@ juce::Result EditJournal::open(const juce::File& projectRoot, const RecorderProj
         require(!lock, juce::String::fromUTF8("편집 기록이 이미 열려 있습니다.")); check(durable.validate()); root = projectRoot;
         lock = std::make_unique<WriterLock>(child(root, "project.writer.lock")); current = durable; cursor = position;
         const auto file = child(root, "project.recorder");
-        if (!file.existsAsFile()) check(RecorderSerializer::writeCheckpoint(file, current, cursor, options.faults, options.hook));
+        if (!file.existsAsFile() && position.sourceFile == juce::File())
+            check(RecorderSerializer::writeCheckpoint(file, current, cursor, options.faults, options.hook));
         else
         {
             // A recovered continuation is selected by RecoveryScanner, not inferred
@@ -272,9 +273,9 @@ EditJournalWorker::EditJournalWorker(const juce::File& r, RecorderDocument::Snap
 EditJournalWorker::EditJournalWorker(const juce::File& r, RecorderDocument::Snapshot p, CheckpointInfo c, Options o)
     : options(std::move(o)), root(r), initial(std::move(p)), cursor(std::move(c)), worker([this] { run(); }) {}
 EditJournalWorker::~EditJournalWorker() { shutdown(); detach(); }
-void EditJournalWorker::attach(RecorderDocument& d)
+void EditJournalWorker::attach(RecorderDocument& d, bool waitForCheckpoint)
 {
-    jassert(owner == std::this_thread::get_id()); detach(); document = &d; document->setJournalSink(this);
+    jassert(owner == std::this_thread::get_id()); detach(); document = &d; document->setJournalSink(this, waitForCheckpoint);
     if (auto* m = juce::MessageManager::getInstanceWithoutCreating(); m && m->isThisTheMessageThread()) startTimer(25);
 }
 void EditJournalWorker::detach()
@@ -286,10 +287,12 @@ juce::Result EditJournalWorker::enqueue(const EditDelta& d, RecorderDocument::Sn
 juce::Result EditJournalWorker::enqueueRegistry(RecorderDocument::Snapshot state)
 { return push({{}, std::move(state), true, false}); }
 juce::Result EditJournalWorker::requestCheckpoint() { return push({{}, {}, false, true}); }
-juce::Result EditJournalWorker::checkpointAndWait()
+juce::Result EditJournalWorker::checkpointAndWait(RecorderDocument::Snapshot expected)
 {
-    const auto queued = requestCheckpoint(); if (queued.failed()) return queued;
-    const auto done = waitUntilIdle(); drain(); return done;
+    const auto queued = push({{}, std::move(expected), false, true}); if (queued.failed()) return queued;
+    const auto done = waitUntilIdle();
+    if (owner == std::this_thread::get_id()) drain();
+    return done;
 }
 juce::Result EditJournalWorker::push(Work w)
 {
@@ -303,14 +306,14 @@ juce::Result EditJournalWorker::waitUntilIdle(std::chrono::milliseconds timeout)
 {
     std::unique_lock<std::mutex> guard(mutex);
     if (!idle.wait_for(guard, timeout, [&] { return finished || (!busy && pending.empty()); })) return juce::Result::fail(juce::String::fromUTF8("편집 기록 저장 대기 시간이 초과되었습니다."));
-    return error;
+    return error.failed() ? error : checkpointError;
 }
 juce::Result EditJournalWorker::shutdown()
 {
     { const std::lock_guard<std::mutex> guard(mutex); stopping = true; wake.notify_one(); }
     if (worker.joinable()) worker.join();
     if (owner == std::this_thread::get_id()) drain();
-    const std::lock_guard<std::mutex> guard(mutex); return error;
+    const std::lock_guard<std::mutex> guard(mutex); return error.failed() ? error : checkpointError;
 }
 void EditJournalWorker::drain()
 {
@@ -319,7 +322,7 @@ void EditJournalWorker::drain()
     if (!document) return;
     for (const auto& c : done)
     {
-        if (c.work.checkpoint) document->checkpointFinished(c.work.state, root.getChildFile("project.recorder"), c.result);
+        if (c.work.checkpoint) document->checkpointFinished(c.work.state, root.getChildFile("project.recorder"), c.result, &c.info);
         else
         {
             if (!c.work.registry) document->acknowledgeJournal(c.work.delta, c.result);
@@ -330,6 +333,7 @@ void EditJournalWorker::drain()
 void EditJournalWorker::run()
 {
     EditJournal journal(options.journal); auto result = initial ? journal.open(root, *initial, cursor) : juce::Result::fail(juce::String::fromUTF8("초기 프로젝트가 없습니다."));
+    auto durable = initial;
     auto nextCheckpoint = std::chrono::steady_clock::now() + options.checkpointInterval;
     bool dirty = false;
     for (;;)
@@ -347,18 +351,31 @@ void EditJournalWorker::run()
             else { nextCheckpoint = std::chrono::steady_clock::now() + options.checkpointInterval; continue; }
             busy = true;
         }
+        auto completed = result;
         if (work.checkpoint)
         {
-            work.state = std::make_shared<const RecorderProject>(journal.durableProject());
-            if (result.wasOk()) result = journal.checkpoint();
+            // Keep the exact document snapshot associated with the flushed
+            // registry. Never acknowledge a snapshot rejected by the queue.
+            if (result.wasOk() && work.state && work.state != durable)
+                completed = juce::Result::fail(juce::String::fromUTF8("확인되지 않은 편집이 남아 있습니다. 마지막 저장 이력을 확인하세요."));
+            else if (result.wasOk()) completed = journal.checkpoint();
+            work.state = durable;
             dirty = false; nextCheckpoint = std::chrono::steady_clock::now() + options.checkpointInterval;
         }
         else if (result.wasOk())
         {
             result = work.registry ? journal.appendRegistry(*work.state) : journal.append(work.delta, *work.state);
+            completed = result;
+            if (result.wasOk()) durable = work.state;
             dirty = result.wasOk();
         }
-        { const std::lock_guard<std::mutex> guard(mutex); completions.push_back({std::move(work), result}); }
+        {
+            const std::lock_guard<std::mutex> guard(mutex);
+            // A failed checkpoint replacement can be retried on the same
+            // durable journal. A failed append still stops the edit chain.
+            if (work.checkpoint) checkpointError = completed;
+            completions.push_back({std::move(work), completed, journal.checkpointInfo()});
+        }
         if (stop) break;
     }
     const auto closed = journal.close(); if (result.wasOk()) result = closed;

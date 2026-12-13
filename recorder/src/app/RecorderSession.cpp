@@ -572,7 +572,11 @@ void RecorderSession::addMarker()
 void RecorderSession::addMarker(const juce::String& name, Sample at, const juce::String& colour)
 {
     Marker m; m.name = name.trim().isEmpty() ? defaultMarkerName() : name; m.sample = at; m.colour = colour;
-    if (recording()) recordedMarkers.push_back(m);
+    if (recording())
+    {
+        recordedMarkers.push_back(m);
+        if (take.state() != TakeController::State::preparing) audio.queueMarker(m);
+    }
     else document.addMarker(std::move(m));
 }
 void RecorderSession::refreshPlaybackPlan()
@@ -682,7 +686,10 @@ void RecorderSession::tick()
     if (configuring()) return;
     if (recordAfterExport && !(lifecycle->snapshot() & RecorderLifecycle::exporting))
     { recordAfterExport = false; const auto result = record(); if (result.failed()) error = result.getErrorMessage(); }
+    const bool preparing = take.state() == TakeController::State::preparing;
     take.tick();
+    if (preparing && take.state() == TakeController::State::armed)
+        for (const auto& marker : recordedMarkers) audio.queueMarker(marker);
     lifecycle->set(RecorderLifecycle::recording, recording());
     lifecycle->set(RecorderLifecycle::finalizing, take.state() == TakeController::State::finalizing);
     if (shuttingDown)

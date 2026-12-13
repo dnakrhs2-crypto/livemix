@@ -35,6 +35,7 @@ public:
     void scrub(Sample, bool released);
     juce::String defaultMarkerName() const;
     void addMarker();
+    std::size_t markerCount() const { return document.getProject().markers.size() + (recording() ? recordedMarkers.size() : 0); }
     void addMarker(const juce::String& name, Sample at, const juce::String& colour = "#4c8dff");
     void setMonitoring(std::uint8_t mask);
     void updateMicrophoneSettings(const UserSettings&);
