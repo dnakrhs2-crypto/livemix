@@ -247,6 +247,7 @@ public:
         if (overflow.load()) failedFlag = true;
     }
     bool failed() const noexcept override { return failedFlag.load(); }
+    bool signalLost() const noexcept override { return gapOpen.load(); }
     bool storageFailed() const noexcept override { return muxFailed.load(); }
     bool processingDelayed() const noexcept override { return ioHealth.delayed(); }
     std::int64_t availableSamples() const noexcept override
@@ -320,6 +321,7 @@ private:
     std::uint64_t observedClockRevision = 0, reanchors = 0; // encoder worker only
     struct SignalGap { Sample start; std::optional<Sample> end; };
     std::vector<SignalGap> signalGaps; // written by the encoder, read only after finish()
+    std::atomic<bool> gapOpen{false}; // only the current state is shared with the owner
     ClockMapper timestampReference{qpcFrequency()}; // Readiness only for externally mapped dubbing streams.
     std::unique_ptr<CameraClockMapper> cameraClock;
     std::atomic<bool> clockReady{false};
@@ -429,11 +431,11 @@ private:
         unsigned invalidReanchorFrames = 0;
         Sample lastInput = 0, lastFrameEnd = 0, captureToReceipt = 0;
         std::int64_t lastCallback = 0;
-        const auto signalLost = [&] { return !signalGaps.empty() && !signalGaps.back().end; };
         const auto beginGap = [&]
         {
             if (signalLost()) return;
             signalGaps.push_back({lastFrameEnd, std::nullopt});
+            gapOpen = true;
             scheduler.noteLoss(CfrReason::captureLoss, 1);
         };
         const PacketSink sink = [this](const AVPacket& p)
@@ -501,6 +503,7 @@ private:
                     {
                         if (frameStart > signalGaps.back().start) signalGaps.back().end = frameStart;
                         else signalGaps.pop_back();
+                        gapOpen = false;
                     }
                     lastFrameEnd = std::max<Sample>(0, frameStart
                         + rescaleRound(1, std::uint64_t(Fs) * nativeRate.denominator, nativeRate.numerator));
@@ -660,6 +663,8 @@ struct TakeController::Impl
     std::future<juce::Result> work;
     RecorderDocument::Snapshot savedSnapshot;
     bool saving = false, partial = false, preparedAudio = false;
+    unsigned inputLossMask = 0; // confirmed gaps, separate from failures through the final save
+    bool incomplete() const noexcept { return partial || inputLossMask != 0; }
     std::int64_t requestedN0 = -1, length = 0, placement = 0, stopQpc = 0, prepareQpc = 0, finalizationQpc = 0;
     std::int64_t armedQpc = 0, recordingQpc = 0, prepareDoneQpc = 0; // press-to-recording breakdown for the take report
     double audioPrepareMs = 0; std::array<double, 2> videoPrepareMs{};
@@ -1045,8 +1050,10 @@ struct TakeController::Impl
                 }
                 // Unrenamed fragments remain recovery inputs, not playable media.
                 setRanges(asset, available);
-                if (c.video) c.video->applyCaptureGaps(asset);
+                // Check the durable prefix before removing any held frames. A
+                // failed MP4 and an input outage can occur in the same take.
                 partial = partial || !c.video || c.video->failed() || !asset.gaps.empty();
+                if (c.video && c.video->applyCaptureGaps(asset)) inputLossMask |= 1u << i;
             }
             const auto durable = std::clamp(std::min(std::int64_t(audioReport["wav"]["writtenSamplesPerMic"]),
                 std::int64_t(audioReport["wav"]["mediaDurableSamplesPerMic"])), std::int64_t(0), length);
@@ -1056,7 +1063,7 @@ struct TakeController::Impl
                 partial = partial || !asset.gaps.empty();
             }
             for (auto& asset : assets) ++asset.mediaGeneration;
-            take.state = partial ? TakeState::partial : TakeState::complete;
+            take.state = incomplete() ? TakeState::partial : TakeState::complete;
             if (!document.getProject().media->findTake(take.takeId))
             {
                 const auto result = document.placeRecordedTake(take, assets, logicalIndices, config.editPlacement);
@@ -1194,7 +1201,7 @@ juce::Result TakeController::prepare(Config config)
         const auto saved = s.document.saveCheckpoint(config.projectDirectory.getChildFile("project.recorder"));
         if (saved.failed()) return juce::Result::fail(juce::String::fromUTF8("프로젝트를 저장할 수 없어 녹화를 시작하지 않습니다. ") + saved.getErrorMessage());
     }
-    s.config = std::move(config); s.failure.clear(); s.warning.clear(); s.partial = false; s.saving = false; s.preparedAudio = false;
+    s.config = std::move(config); s.failure.clear(); s.warning.clear(); s.partial = false; s.inputLossMask = 0; s.saving = false; s.preparedAudio = false;
     s.inputCorrection = inputCorrection; s.outputCorrection = outputCorrection;
     s.ownerProject = s.document.getProject().projectId; ++s.lifecycleGeneration;
     s.audioReport = juce::var(); s.assets.clear(); s.take = Take{}; s.logicalMics.clear(); s.logicalIndices.clear();
@@ -1311,7 +1318,7 @@ void TakeController::tick()
                 if (result.failed() && s.length > 0 && s.document.getProject().media->findTake(s.take.takeId)) s.document.updateTakeState(s.take.takeId, TakeState::partial);
                 s.document.checkpointFinished(s.savedSnapshot, s.config.projectDirectory.getChildFile("project.recorder"), result);
                 s.finalizationMs = elapsedMs(s.finalizationQpc); s.stopToDoneMs = elapsedMs(s.stopQpc);
-                s.preparedAudio = false; s.transition(s.partial ? State::partialFailure : State::done); return;
+                s.preparedAudio = false; s.transition(s.incomplete() ? State::partialFailure : State::done); return;
             }
             s.placementMetadata.peaks = s.peakSnapshot; s.placementMetadata.peaksComplete = true;
             if (s.cameras[0].video && s.cameras[0].video->thumbnailReady()) s.placementMetadata.firstThumbnail = s.takeFolder().getChildFile("index/first-thumbnail.bmp");
@@ -1328,9 +1335,9 @@ void TakeController::tick()
                     // Derived cache is disposable; its failure cannot change original durability.
                     if (const auto peaks = s.audio.peakCache())
                         PeakCache::write(s.config.projectDirectory.getChildFile("cache/" + s.take.takeId + ".peaks.json"), peaks->snapshot());
-                    writeJsonDurable(s.takeFolder().getChildFile("take.json"), s.manifest(s.partial ? "partialFailure" : "done"));
+                    writeJsonDurable(s.takeFolder().getChildFile("take.json"), s.manifest(s.incomplete() ? "partialFailure" : "done"));
                     requireResult(save());
-                    requireResult(s.audio.finishJournal(!s.partial)); return juce::Result::ok();
+                    requireResult(s.audio.finishJournal(!s.incomplete())); return juce::Result::ok();
                 }
                 catch (...) { throw; } // get() owns cleanup and checkpoint failure publication
             });
@@ -1432,7 +1439,24 @@ juce::String TakeController::statusText() const
     }
     return {};
 }
-juce::String TakeController::warning() const { return impl->warning; }
+bool TakeController::inputLossOnly() const noexcept
+{ return state() == State::partialFailure && impl->inputLossMask != 0 && !impl->partial; }
+juce::String TakeController::warning() const
+{
+    const bool live = state() == State::recording;
+    unsigned lost = inputLossOnly() ? impl->inputLossMask : 0;
+    if (live)
+    {
+        for (unsigned i = 0; i < impl->cameraCount; ++i)
+        {
+            const auto& video = impl->cameras[i].video;
+            if (video && !video->failed() && video->signalLost()) lost |= 1u << i;
+        }
+    }
+    if (!lost) return impl->warning;
+    return juce::String::fromUTF8(lost == 3 ? "두 카메라의" : lost == 2 ? "캠2" : "캠1")
+        + juce::String::fromUTF8(live ? " 영상 입력이 끊겼습니다." : " 영상 입력이 끊긴 구간이 있습니다.");
+}
 juce::String TakeController::error() const { return impl->failure; }
 std::int64_t TakeController::scheduledStart() const noexcept { return impl->requestedN0; }
 std::int64_t TakeController::logicalLength() const noexcept { return impl->length; }
@@ -1458,7 +1482,7 @@ bool TakeController::cameraRecording(unsigned camera) const noexcept
     // An allocated lane can still have failed to prepare, start or keep encoding.
     if (state() != State::recording || !cameraActive(camera) || cameraDisconnected(camera)) return false;
     const auto* stream = impl->cameras[camera].sink.load();
-    return stream && !stream->failed();
+    return stream && !stream->failed() && !stream->signalLost();
 }
 bool TakeController::cameraDisconnected(unsigned camera) const noexcept
 { return camera < 2 && impl->cameras[camera].disconnected.load(); }
@@ -1477,7 +1501,7 @@ juce::var TakeController::report() const
     if (s.current != State::done && s.current != State::partialFailure) throw std::logic_error("Take report is only available after finalization");
     auto v = s.manifest(stateName(s.current)); juce::Array<juce::var> states;
     for (auto state : s.transitions) states.add(stateName(state));
-    jsonSet(v, "states", states); jsonSet(v, "error", s.failure); jsonSet(v, "warning", s.warning);
+    jsonSet(v, "states", states); jsonSet(v, "error", s.failure); jsonSet(v, "warning", warning());
     jsonSet(v, "stopToPlacementMs", s.placementMs); jsonSet(v, "finalizationMs", s.finalizationMs);
     jsonSet(v, "mediaFinalizationMs", s.mediaFinalizationMs); jsonSet(v, "stopToDoneMs", s.stopToDoneMs);
     jsonSet(v, "timingDefinition", "QPC wall time: stopToPlacement includes reserved Nstop wait; finalization is placement through media/project/journal flush acknowledgement; mediaFinalization is worker drain only");

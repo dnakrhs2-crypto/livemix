@@ -227,7 +227,8 @@ struct Recording : ProjectFolder
     std::vector<std::uint8_t> pcm;
     std::vector<float> input, left, right;
     VideoSurface card;
-    bool listening = false, heard = false, noSignal = false;
+    bool listening = false, heard = false;
+    std::array<bool, 2> noSignal{};
     bool freeRunning = false;
     std::array<Sample, 2> claps{-1, -1}; // camera frame numbers
     Sample observedAtStart = -1;
@@ -285,7 +286,7 @@ struct Recording : ProjectFolder
         ++frame;
         for (unsigned i = 0; i < cameras; ++i)
         {
-            if (!session.cameraReady(i) || (noSignal && i == 0)) continue;
+            if (!session.cameraReady(i) || noSignal[i]) continue;
             // Pace the accelerated source against the production queues. Do
             // not turn a slow CI worker into a simulated USB or disk failure.
             if (!freeRunning) until([&]
@@ -398,6 +399,24 @@ struct Recording : ProjectFolder
                 until([&] { return Sample(peaks->snapshot().samples) + Fs >= elapsed; }, "WAV writer fell behind");
             }
         }
+    }
+    void checkLiveInputs(bool cam1, bool cam2, const char* warning)
+    {
+        until([&]
+        {
+            session.tick();
+            return take.cameraRecording(0) == cam1 && take.cameraRecording(1) == cam2;
+        }, "REC indicators did not follow camera input");
+        require(take.state() == State::recording && session.cameraReady(0) && session.cameraReady(1)
+                && session.error.isEmpty() && take.warning() == juce::String::fromUTF8(warning),
+                "Live signal warning must follow only the silent inputs");
+    }
+    void checkInputLoss(const char* message) const
+    {
+        require(take.state() == State::partialFailure && take.inputLossOnly()
+                && take.statusText() == juce::String::fromUTF8("일부 자료 저장 · 확인 필요")
+                && session.error == juce::String::fromUTF8(message) && !session.error.contains(juce::String::fromUTF8("재시도")),
+                "Missing input cannot be recovered by retrying MP4 finalization");
     }
     Sample unplugSecond()
     {
@@ -616,6 +635,7 @@ void delayedEncoder()
     f.freeRunning = true;
     f.recordUntil(f.position + 3 * Fs / 2);
     resume.set_value();
+    require(f.take.cameraRecording(0) && f.take.warning().isEmpty(), "An encoder stall is not a camera outage");
     f.freeRunning = false;
     f.claps[0] = f.frame + 2 * f.fps;
     f.recordUntil(f.position + 4 * Fs);
@@ -639,8 +659,9 @@ void briefPause()
     Recording f(1);
     check(f.doc.setTimebase(Fs, {60, 1}));
     f.begin(); f.recordUntil(f.take.scheduledStart() + 2 * Fs);
-    f.noSignal = true; f.recordUntil(f.position + Fs / 5);
-    f.noSignal = false; f.recordUntil(f.position + 2 * Fs);
+    f.noSignal[0] = true; f.recordUntil(f.position + Fs / 5);
+    require(f.take.cameraRecording(0) && f.take.warning().isEmpty(), "A brief pause must keep REC without a warning");
+    f.noSignal[0] = false; f.recordUntil(f.position + 2 * Fs);
     f.stop();
     require(f.placed().state == TakeState::complete && available(f.camera(0)) == f.placed().logicalLength
             && Sample(f.report["cameras"][0]["video"]["cfr"]["nativeRateConversion"]["repeated"]) > 0,
@@ -652,10 +673,12 @@ void silentSource()
     Recording f(2);
     f.begin(); f.recordUntil(f.take.scheduledStart() + 3 * Fs);
     const auto lostAt = f.position - f.take.scheduledStart();
-    f.noSignal = true;
+    f.noSignal[0] = true;
     f.recordUntil(f.position + 30 * Fs);
     require(f.session.cameraReady(0), "Capture board unexpectedly disconnected");
+    f.checkLiveInputs(false, true, "캠1 영상 입력이 끊겼습니다.");
     f.stop();
+    f.checkInputLoss("캠1 영상 입력이 끊긴 구간이 있습니다.");
     f.session.goToStart(); f.session.play();
     const auto plan = RecordingPlacementTestAccess::playback(f.session);
     const auto frozen = std::any_of(plan.begin(), plan.end(), [lostAt](const PlaybackVideoClip& clip)
@@ -672,11 +695,14 @@ void resumedSource()
     Recording f(2);
     f.begin(); f.recordUntil(f.take.scheduledStart() + 3 * Fs);
     const auto lostAt = f.sampleAtFrame(f.frame) - f.take.scheduledStart();
-    f.noSignal = true; f.recordUntil(f.position + 30 * Fs);
+    f.noSignal[0] = true; f.recordUntil(f.position + 30 * Fs);
+    f.checkLiveInputs(false, true, "캠1 영상 입력이 끊겼습니다.");
     const auto resumedAt = f.sampleAtFrame(f.frame) - f.take.scheduledStart();
     f.claps[0] = f.frame + 8 * f.fps;
-    f.noSignal = false; f.recordUntil(f.position + 10 * Fs);
+    f.noSignal[0] = false; f.recordUntil(f.position + 10 * Fs);
+    f.checkLiveInputs(true, true, "");
     f.stop();
+    f.checkInputLoss("캠1 영상 입력이 끊긴 구간이 있습니다.");
 
     const auto length = f.placed().logicalLength;
     const auto& cam = f.camera(0);
@@ -721,12 +747,15 @@ void repeatedSignalLoss()
     Sample start = 0;
     for (auto& range : expected)
     {
-        f.noSignal = false; f.recordUntil(f.position + 2 * Fs);
+        f.noSignal[0] = false; f.recordUntil(f.position + 2 * Fs);
+        f.checkLiveInputs(true, true, "");
         range = {start, f.sampleAtFrame(f.frame) - f.take.scheduledStart() - start};
-        f.noSignal = true; f.recordUntil(f.position + 2 * Fs);
+        f.noSignal[0] = true; f.recordUntil(f.position + 2 * Fs);
+        f.checkLiveInputs(false, true, "캠1 영상 입력이 끊겼습니다.");
         start = f.sampleAtFrame(f.frame) - f.take.scheduledStart();
     }
     f.stop();
+    f.checkInputLoss("캠1 영상 입력이 끊긴 구간이 있습니다.");
     require(f.placed().state == TakeState::partial && f.camera(0).gaps.size() == 3,
             "Expected two recovered outages and one missing tail");
     f.reopen();
@@ -740,6 +769,37 @@ void repeatedSignalLoss()
         require(std::abs(range.start - expected[i].start) <= 1 && std::abs(range.length - expected[i].length) <= 2,
                 "Each restored picture sequence must keep its original timeline position");
     }
+}
+
+void silentSecondCamera()
+{
+    Recording f(2);
+    f.begin(); f.recordUntil(f.take.scheduledStart() + 3 * Fs);
+    f.checkLiveInputs(true, true, "");
+    f.noSignal[1] = true; f.recordUntil(f.position + 30 * Fs);
+    f.checkLiveInputs(true, false, "캠2 영상 입력이 끊겼습니다.");
+    f.stop();
+    f.checkInputLoss("캠2 영상 입력이 끊긴 구간이 있습니다.");
+    require(available(f.camera(0)) == f.placed().logicalLength && f.camera(1).gaps.size() == 1
+            && bool(f.report["cameras"][1]["video"]["mux"]["finalized"]),
+            "Cam2 input loss must keep cam1 intact and finalize cam2");
+}
+
+void bothInputsResume()
+{
+    Recording f(2);
+    f.begin(); f.recordUntil(f.take.scheduledStart() + 3 * Fs);
+    f.noSignal = {true, true}; f.recordUntil(f.position + 3 * Fs);
+    f.checkLiveInputs(false, false, "두 카메라의 영상 입력이 끊겼습니다.");
+    f.noSignal[0] = false; f.recordUntil(f.position + 3 * Fs);
+    f.checkLiveInputs(true, false, "캠2 영상 입력이 끊겼습니다.");
+    f.noSignal[1] = false; f.recordUntil(f.position + 3 * Fs);
+    f.checkLiveInputs(true, true, "");
+    f.stop();
+    f.checkInputLoss("두 카메라의 영상 입력이 끊긴 구간이 있습니다.");
+    for (unsigned i = 0; i < 2; ++i)
+        require(f.camera(i).gaps.size() == 1 && f.camera(i).availableRanges.size() == 2,
+                "Each camera must resume independently");
 }
 
 void rotation()
@@ -780,6 +840,8 @@ int runAudit1213T1vTests()
     tests.test("audit1213 T1v-5: connected capture board silent for 30 seconds", silentSource);
     tests.test("audit1213 T1v-5: connected capture board resumes for 10 seconds after a 30 second pause", resumedSource);
     tests.test("audit1213 T1v-5: repeated outages and a missing tail survive reopen", repeatedSignalLoss);
+    tests.test("audit1213 T1v-5: cam2 silent for 30 seconds with a finalized MP4", silentSecondCamera);
+    tests.test("audit1213 T1v-5: both inputs lost and restored independently", bothInputsResume);
     tests.test("30 to 60 fps recording survives a brief input pause", briefPause);
     tests.test("audit1213 T1v-6: rotated cam1 playback after partial take reopen", rotation);
     return tests.result("audit1213-t1v");

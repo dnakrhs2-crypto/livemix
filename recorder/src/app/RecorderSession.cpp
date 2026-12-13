@@ -411,7 +411,7 @@ void RecorderSession::clearPlayback()
 bool RecorderSession::audioNeedsReopen() const
 { return !configuring() && device.sampleRate && audio.requiresDeviceReopen(); }
 bool RecorderSession::playbackDeviceReady() const
-{ return !configuring() && device.sampleRate && !audio.requiresDeviceReopen() && device.sampleRate == document.getProject().Fs; }
+{ return !configuring() && device.sampleRate && device.bufferFrames && !audio.requiresDeviceReopen() && device.sampleRate == document.getProject().Fs; }
 void RecorderSession::preparePlayback(bool refresh)
 {
     if (!lifecycle->acceptsCommands()) return;
@@ -765,7 +765,8 @@ void RecorderSession::tick()
     if (take.state() == TakeController::State::partialFailure && error.isEmpty())
     {
         error = audio.error() == RecorderAudioEngine::Error::writeFailed ? k("저장 장치에 쓸 수 없어 녹화를 멈췄습니다.")
-            : audio.error() != RecorderAudioEngine::Error::none ? k("오디오 장치 오류로 녹화를 멈췄습니다.") : k("일반 MP4 마무리 실패 · 재시도");
+            : audio.error() != RecorderAudioEngine::Error::none ? k("오디오 장치 오류로 녹화를 멈췄습니다.")
+            : take.inputLossOnly() ? take.warning() : recorderFaultText(RecorderFault::finalize);
         if (take.error().isNotEmpty()) error += " " + take.error();
     }
     if (ready(planWork))

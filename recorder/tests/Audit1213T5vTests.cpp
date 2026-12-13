@@ -640,6 +640,52 @@ void previewFromRecordTab()
     until([&] { return !app.dialog.previewActive(); });
     require(listen.isEnabled() && listen.getButtonText() == initial, "Cancel must restore the listen button");
 }
+
+void previewAfterReconnect()
+{
+    App app;
+    app.record(3);
+    click(app.controls.recordTab);
+    app.feed.reset(); // no more output callbacks, but the last device format is still published
+    app.audio.deviceDiscontinuity();
+    require(app.session.audioNeedsReopen() && app.session.deviceInfo().sampleRate == rate
+            && app.session.deviceInfo().bufferFrames == block, "Expected stale ASIO format after unplug");
+    app.openExport(false);
+    auto& listen = listenButton(app.dialog);
+    require(!listen.isEnabled() && !app.dialog.previewActive(), "Disconnected ASIO must disable materials preview");
+    const auto result = app.exportNow();
+    require(result.state == ExportController::State::completed && result.outputDirectory.getChildFile("mic01.wav").existsAsFile(),
+            "Materials export must work without ASIO");
+
+    check(app.audio.openSynthetic(rate, block, 1, 2));
+    app.feed = std::make_unique<AudioFeed>(app.audio);
+    until([&] { return listen.isEnabled(); });
+    click(listen);
+    until([&] { return app.feed->audible >= 100; });
+    require(app.dialog.previewActive(), "Reconnected ASIO must play the microphone preview");
+
+    app.feed.reset();
+    app.audio.deviceDiscontinuity();
+    until([&] { return !app.dialog.previewActive(); });
+    require(!listen.isEnabled() && listen.getButtonText() == ko("선택 소스 미리 듣기"),
+            "Unplugging must stop preview without a final output callback");
+}
+
+void finalPreviewAfterReset()
+{
+    recorder_audio_fixture::Fixture source;
+    App app;
+    check(app.doc.adopt(source.project, source.root.getChildFile("project.recorder"), {}));
+    app.openExport(true);
+    auto& listen = listenButton(app.dialog);
+    click(listen);
+    until([&] { return app.feed->audible >= 100; });
+    app.audio.deviceDiscontinuity(RecorderAudioEngine::Error::asioReset);
+    app.waitBlocks(100); // callback activity alone does not mean the device has been reapplied
+    require(app.session.audioNeedsReopen() && !app.dialog.previewActive() && !listen.isEnabled()
+            && listen.getButtonText() == ko("선택 소스 미리 듣기") && button(app.dialog, "내보내기").isEnabled(),
+            "Final preview must stop and stay disabled after reset until Apply");
+}
 }
 
 int runAudit1213T5vTests()
@@ -652,6 +698,8 @@ int runAudit1213T5vTests()
     suite.test("audit1213 T5v-5: keep cam2 when hiding a microphone", keepSelectedCamera);
     suite.test("Keep the individual microphone, completed mix and manual seconds across edits", keepAudioAndRange);
     suite.test("audit1213 T5v-8: stop and restart preview on recording tab", previewFromRecordTab);
+    suite.test("Materials export while ASIO is offline, then preview after reconnect", previewAfterReconnect);
+    suite.test("Final preview stops on ASIO reset even if callbacks resume", finalPreviewAfterReset);
     std::cout << "audit1213-t5v: " << suite.passed << " passed, " << suite.failed << " failed (synthetic inputs, NVENC)\n";
     return suite.failed ? 1 : 0;
 }

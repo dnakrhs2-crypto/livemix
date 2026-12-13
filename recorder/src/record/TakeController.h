@@ -30,6 +30,7 @@ public:
     virtual void audioDone() noexcept = 0;
     virtual void finish() = 0; // finalization worker only
     virtual bool failed() const noexcept = 0;
+    virtual bool signalLost() const noexcept { return false; } // temporary, clears on the next valid image
     virtual std::int64_t availableSamples() const noexcept = 0;
     // After finish(), return true if signal outages removed any of the durable video prefix.
     virtual bool applyCaptureGaps(MediaAsset&) const { return false; }
@@ -104,6 +105,7 @@ public:
     juce::String statusText() const;
     juce::String warning() const;
     juce::String error() const;
+    bool inputLossOnly() const noexcept;
     std::int64_t scheduledStart() const noexcept;
     std::int64_t startLeadSamples() const; // default N0 distance from the current sample (startLeadFor with this take's measured durable write); after prepare
     static std::int64_t startLeadFor(unsigned sampleRate, unsigned bufferFrames, double durableWriteMs) noexcept; // max(2 buffers, clamp(4 x write, 100 ms, 250 ms))

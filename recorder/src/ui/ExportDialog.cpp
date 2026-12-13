@@ -331,8 +331,7 @@ void ExportDialog::refreshSelection()
 void ExportDialog::refreshPreviewButtons()
 {
     const bool canStop = previewActive() && !(previewControl && previewControl->cancelled.load());
-    const bool canStart = !previewActive() && exportNow.isEnabled() && !session.busy()
-        && session.deviceInfo().sampleRate == document.getProject().Fs;
+    const bool canStart = !previewActive() && exportNow.isEnabled() && !session.busy() && session.playbackDeviceReady();
     listen.setButtonText(canStop ? ko("미리 듣기 정지") : ko("선택 소스 미리 듣기"));
     listen.setEnabled(canStop || canStart);
     cancel.setEnabled(controller.busy() || canStop);
@@ -368,9 +367,9 @@ void ExportDialog::startPreview()
 {
     try
     {
+        exportRequire(session.playbackDeviceReady(), "미리 들으려면 프로젝트 샘플레이트에 맞는 ASIO 출력을 연결하세요.");
         const auto r = request(); auto job = std::make_shared<ExportJob>(ExportJob::fromDocument(document, {}, r.range));
         const auto mask = selectedAudio(*job, !finalMode); const auto device = session.deviceInfo();
-        exportRequire(device.sampleRate == job->snapshot.Fs && device.bufferFrames > 0, "미리 들으려면 프로젝트 샘플레이트에 맞는 ASIO 출력을 연결하세요.");
         restoreTimeline = session.showingPlayback(); session.enterTimeline(false);
         previewControl = std::make_shared<ExportControl>(previewActivity);
         previewWork = std::async(std::launch::async, [job, mask, device, c = previewControl]
@@ -410,7 +409,8 @@ void ExportDialog::timerCallback()
         catch (...) { sourceStatus.setText(ko("알 수 없는 미리 듣기 준비 오류"), juce::dontSendNotification); stopPreview(); }
         if (!preview) stopPreview();
     }
-    if (preview)
+    if (previewActive() && !session.playbackDeviceReady()) stopPreview();
+    else if (preview)
     {
         if (preview->ended.load() || preview->underrun.load() || preview->renderer.status().failed())
         {

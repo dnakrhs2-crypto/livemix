@@ -264,7 +264,8 @@ void MainComponent::refresh()
     timelineView.setShortcuts(shortcuts);
     timelineView.transport.play.setTooltip(ko("재생 / 정지 · ") + shortcuts[RecorderCommand::playStop]);
     retryButton.setButtonText(closeAction ? ko("저장 재시도") : ko("마무리 재시도"));
-    retryButton.setVisible((message.contains(ko("MP4 마무리 실패")) || take.state() == TakeController::State::partialFailure || (closeAction && closeCommitRequested)) && !session.busy() && !fileWork.valid());
+    const bool retryTake = take.state() == TakeController::State::partialFailure && !take.inputLossOnly();
+    retryButton.setVisible((message.contains(ko("MP4 마무리 실패")) || retryTake || (closeAction && closeCommitRequested)) && !session.busy() && !fileWork.valid());
     if (closeAction) { recordView.setEnabled(false); timelineView.setEnabled(false); }
     if (settingsWindow) settingsWindow->getContentComponent()->setEnabled(!session.recording()); // edits made while applying are queued
     if (audioPanel) audioPanel->setBusy(session.configuring(), needsReopen);
