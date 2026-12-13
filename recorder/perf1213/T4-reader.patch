@@ -1,0 +1,24 @@
+diff --git a/recorder/src/playback/TimelineAudioRenderer.cpp b/recorder/src/playback/TimelineAudioRenderer.cpp
+index d74260c5..a6b6b8fc 100644
+--- a/recorder/src/playback/TimelineAudioRenderer.cpp
++++ b/recorder/src/playback/TimelineAudioRenderer.cpp
+@@ -63,6 +63,8 @@ struct WavReader final : PlaybackAudioSource
+ {
+     WavSource wav;
+     bool allowGaps;
++    // Measurement prototype. The synthetic plan has a single serial render worker.
++    mutable std::unique_ptr<juce::FileInputStream> stream;
+     WavReader(const WavSource& s, bool gaps) : wav(s), allowGaps(gaps)
+     { epoch = s.epoch; generation = s.generation; sampleRate = s.sampleRate; channels = int(s.channels); length = s.length; }
+     void read(Sample first, unsigned frames, float* l, float* r) const override
+@@ -77,7 +79,9 @@ struct WavReader final : PlaybackAudioSource
+             const auto a = (std::max)(first, c.firstSample), b = (std::min)(first + frames, c.firstSample + c.validSamples);
+             if (a >= b) continue;
+             const auto count = static_cast<int>((b - a) * align);
+-            juce::FileInputStream input(c.file);
++            if (!stream || stream->getFile() != c.file)
++                stream = std::make_unique<juce::FileInputStream>(c.file);
++            auto& input = *stream;
+             need(c.dataOffset + static_cast<std::uint64_t>(b - c.firstSample) * align <= c.validBytes
+                 && input.openedOk() && input.setPosition(static_cast<juce::int64>(c.dataOffset) + (a - c.firstSample) * align)
+                 && input.read(bytes.data(), count) == count, "저장된 WAV 구간을 끝까지 읽지 못했습니다.");
