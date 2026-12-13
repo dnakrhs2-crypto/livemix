@@ -20,12 +20,6 @@ Sample add(Sample a, Sample b)
     return a + b;
 }
 bool video(const RecorderProject& p, const Clip& c) { return p.media->findAsset(c.assetId)->kind == AssetKind::camera; }
-bool sameClip(const Clip& a, const Clip& b)
-{
-    return a.clipId == b.clipId && a.trackId == b.trackId && a.assetId == b.assetId
-        && a.sourceIn == b.sourceIn && a.lengthSamples == b.lengthSamples && a.timelineStartSample == b.timelineStartSample
-        && a.linkGroupId == b.linkGroupId && a.takeStackId == b.takeStackId && a.versionId == b.versionId;
-}
 Sample snap(const RecorderProject& p, Sample t) { return frameToSample(sampleToFrame(t, p.Fs, p.fps), p.Fs, p.fps); }
 std::optional<Sample> neighbourDelta(const RecorderProject& p, const Ids& ids, const Clip& reference,
     Sample delta, bool move, bool in, Sample requestedDelta)
@@ -127,6 +121,7 @@ struct Edit
     template<class F> void rewrite(const Ids& targets, F transform)
     {
         std::map<Id, std::vector<Id>> replacements;
+        std::map<Id, Id> newGroups;
         for (auto& t : p.tracks)
         {
             if (std::none_of(t.clips.items().begin(), t.clips.items().end(), [&](const Clip& c) { return targets.count(c.clipId) != 0; })) continue;
@@ -135,14 +130,19 @@ struct Edit
             {
                 if (!targets.count(c.clipId)) { clips.push_back(c); continue; }
                 auto parts = transform(c); std::vector<Id> ids;
-                for (const auto& part : parts) { ids.push_back(part.clipId); selection.push_back(part.clipId); clips.push_back(part); }
+                for (const auto& part : parts)
+                {
+                    ids.push_back(part.clipId); selection.push_back(part.clipId); clips.push_back(part);
+                    newGroups.emplace(part.clipId, part.linkGroupId);
+                }
                 replacements[c.clipId] = std::move(ids);
             }
-            if (clips.size() != t.clips.items().size() || !std::equal(clips.begin(), clips.end(), t.clips.items().begin(), sameClip))
+            if (clips != t.clips.items())
                 t.clips.edit() = std::move(clips);
         }
         const auto remap = [&](std::vector<Id>& ids)
         {
+            if (std::none_of(ids.begin(), ids.end(), [&](const auto& id) { return replacements.count(id); })) return;
             std::vector<Id> out;
             for (const auto& old : ids) { const auto it = replacements.find(old); if (it == replacements.end()) out.push_back(old); else out.insert(out.end(), it->second.begin(), it->second.end()); }
             ids = std::move(out);
@@ -152,16 +152,23 @@ struct Edit
         for (auto& g : p.linkGroups)
         {
             remap(g.clipIds);
-            g.clipIds.erase(std::remove_if(g.clipIds.begin(), g.clipIds.end(), [&](const Id& value) { const auto* c = p.findClip(value); return !c || c->linkGroupId != g.linkGroupId; }), g.clipIds.end());
+            g.clipIds.erase(std::remove_if(g.clipIds.begin(), g.clipIds.end(), [&](const Id& value)
+            {
+                const auto it = newGroups.find(value);
+                return it != newGroups.end() && it->second != g.linkGroupId;
+            }), g.clipIds.end());
         }
     }
     void tidy()
     {
+        std::map<Id, size_t> groups;
+        for (size_t i = 0; i < p.linkGroups.size(); ++i) groups.emplace(p.linkGroups[i].linkGroupId, i);
         for (const auto& t : p.tracks) for (const auto& c : t.clips.items()) if (c.linkGroupId.isNotEmpty())
         {
-            auto it = std::find_if(p.linkGroups.begin(), p.linkGroups.end(), [&](const LinkGroup& g) { return g.linkGroupId == c.linkGroupId; });
-            if (it == p.linkGroups.end()) { p.linkGroups.push_back({c.linkGroupId, {}}); it = std::prev(p.linkGroups.end()); }
-            if (std::find(it->clipIds.begin(), it->clipIds.end(), c.clipId) == it->clipIds.end()) it->clipIds.push_back(c.clipId);
+            const auto [it, inserted] = groups.emplace(c.linkGroupId, p.linkGroups.size());
+            if (inserted) p.linkGroups.push_back({c.linkGroupId, {}});
+            auto& members = p.linkGroups[it->second].clipIds;
+            if (std::find(members.begin(), members.end(), c.clipId) == members.end()) members.push_back(c.clipId);
         }
         Ids singletons;
         for (const auto& g : p.linkGroups) if (g.clipIds.size() < 2) singletons.insert(g.linkGroupId);
@@ -235,61 +242,147 @@ void rippleStacks(Edit& e, SampleRange r)
         if (last > first) { s.anchorSample = first; s.spanSamples = last - first; }
     }
 }
+// Geometry edits preserve IDs, order, group membership and active versions.
+// Resolve the link/stack closure once against the immutable mouse-down state.
+struct Geometry
+{
+    const RecorderProject& p;
+    const bool moving, in;
+    Ids ids, stacks;
+    const Clip& reference;
+    const Clip* anchor = nullptr;
+    bool snapTrim = false;
+    std::vector<std::pair<size_t, size_t>> positions;
+
+    Geometry(const RecorderProject& source, const std::vector<Id>& requested, bool move, bool trimIn)
+        : p(source), moving(move), in(trimIn), ids(expand(p, requested, move)), stacks(stackIds(p, ids)),
+          reference(*p.findClip(requested.front()))
+    {
+        if (moving)
+        {
+            // Snap one video destination at the project origin, then use exactly that delta
+            // for every member. Off-grid dubbing offsets between members are retained.
+            anchor = video(p, reference) ? &reference : nullptr;
+            if (!anchor && reference.linkGroupId.isNotEmpty())
+                for (const auto& t : p.tracks) for (const auto& c : t.clips.items())
+                    if (!anchor && c.linkGroupId == reference.linkGroupId && video(p, c)) anchor = &c;
+            for (const auto& id : requested) { const auto* c = p.findClip(id); if (!anchor && video(p, *c)) anchor = c; }
+            for (const auto& t : p.tracks) for (const auto& c : t.clips.items())
+                if (!anchor && ids.count(c.clipId) && video(p, c) && p.isActive(c) == p.isActive(reference)) anchor = &c;
+        }
+        else
+        {
+            snapTrim = hasVideo(p, ids);
+            // Match the edited edge across versions. For an outer stack edge each version's
+            // outermost piece participates, including a shorter previous take.
+            const auto seeds = ids;
+            for (const auto& seed : seeds)
+            {
+                const auto& original = *p.findClip(seed);
+                if (!stacks.count(original.takeStackId)) continue;
+                const auto oldEdge = in ? original.timelineStartSample : original.timelineEnd();
+                const auto& stack = *std::find_if(p.takeStacks.begin(), p.takeStacks.end(), [&](const TakeStack& s) { return s.stackId == original.takeStackId; });
+                const bool outer = oldEdge == (in ? stack.anchorSample : stack.anchorSample + stack.spanSamples);
+                for (const auto& track : p.tracks) for (const auto& c : track.clips.items())
+                {
+                    if (c.takeStackId != original.takeStackId) continue;
+                    const auto candidateEdge = in ? c.timelineStartSample : c.timelineEnd();
+                    bool outermost = outer;
+                    for (const auto& other : track.clips.items()) if (other.takeStackId == c.takeStackId && other.versionId == c.versionId)
+                        if (in ? other.timelineStartSample < candidateEdge : other.timelineEnd() > candidateEdge) outermost = false;
+                    if (candidateEdge == oldEdge || outermost) ids.insert(c.clipId);
+                }
+            }
+            ids = linked(p, std::move(ids));
+        }
+        for (size_t i = 0; i < p.tracks.size(); ++i)
+        {
+            const auto& clips = p.tracks[i].clips.items();
+            for (size_t j = 0; j < clips.size(); ++j)
+                if (ids.count(clips[j].clipId)) positions.emplace_back(i, j);
+        }
+    }
+    Sample shift(Sample value, bool frameSnap, bool joinNeighbours) const
+    {
+        const auto edge = moving || in ? reference.timelineStartSample : reference.timelineEnd();
+        need(moving || value >= 0, "트림 위치는 음수가 될 수 없습니다.");
+        const auto original = moving ? value : value - edge;
+        auto delta = original;
+        if (joinNeighbours && delta != 0)
+            if (const auto joined = neighbourDelta(p, ids, reference, delta, moving, in, original)) return *joined;
+        if (frameSnap && delta != 0 && (moving ? anchor != nullptr : snapTrim))
+        {
+            const auto origin = moving ? anchor->timelineStartSample : edge;
+            delta = add(snap(p, add(origin, delta)), -origin);
+            if (joinNeighbours)
+                if (const auto joined = neighbourDelta(p, ids, reference, delta, moving, in, original)) return *joined;
+        }
+        return delta;
+    }
+    void validatePreview(const RecorderProject& next) const
+    {
+        // Only time coordinates changed. Test each changed piece against its
+        // active lane and (for retakes) the other pieces in the same version.
+        for (const auto [i, j] : positions)
+        {
+            const auto& clips = next.tracks[i].clips.items();
+            const auto& c = clips[j];
+            const auto end = c.timelineEnd();
+            need(c.timelineStartSample >= 0 && c.lengthSamples > 0, "클립이 비었거나 원본 또는 시간 범위를 벗어납니다.");
+            const auto active = next.isActive(c);
+            for (const auto& other : clips)
+                if (&other != &c && ((active && next.isActive(other)) || (c.versionId.isNotEmpty() && c.versionId == other.versionId)))
+                    need(end <= other.timelineStartSample || other.timelineEnd() <= c.timelineStartSample, "원본 범위가 비었거나 겹칩니다.");
+        }
+        for (const auto& stack : next.takeStacks) if (stacks.count(stack.stackId))
+        {
+            need(stack.anchorSample >= 0 && stack.spanSamples > 0 && stack.anchorSample <= maximum - stack.spanSamples,
+                 "테이크 스택 범위 또는 버전이 잘못되었습니다.");
+            for (const auto& track : next.tracks) if (track.kind == TrackKind::cam1 || track.kind == TrackKind::cam2)
+                for (const auto& c : track.clips.items()) if (c.takeStackId == stack.stackId)
+                    need(c.timelineStartSample >= stack.anchorSample && c.timelineEnd() <= stack.anchorSample + stack.spanSamples,
+                         "영상 클립이 테이크 스택 범위를 벗어납니다.");
+        }
+    }
+    ClipEditResult evaluate(Sample value, bool frameSnap, bool joinNeighbours, bool preview) const
+    {
+        const auto delta = shift(value, frameSnap, joinNeighbours);
+        ClipEditResult result(p);
+        result.selection.emplace();
+        for (const auto [i, j] : positions)
+        {
+            auto& c = result.project.tracks[i].clips.edit()[j];
+            if (moving || in) c.timelineStartSample = add(c.timelineStartSample, delta);
+            if (!moving)
+            {
+                if (in) c.sourceIn = add(c.sourceIn, delta);
+                c.lengthSamples = add(c.lengthSamples, in ? -delta : delta);
+                const auto length = p.media->findAsset(c.assetId)->logicalLength;
+                need(c.sourceIn >= 0 && c.timelineStartSample >= 0 && c.lengthSamples > 0
+                    && c.sourceIn <= length && c.lengthSamples <= length - c.sourceIn, "링크 구성원의 공통 원본 핸들을 벗어났습니다.");
+            }
+            if (p.isActive(c)) result.selection->push_back(c.clipId);
+        }
+        for (auto& s : result.project.takeStacks) if (stacks.count(s.stackId))
+        {
+            if (moving) s.anchorSample = add(s.anchorSample, delta);
+            else if (in && reference.timelineStartSample == s.anchorSample)
+            { s.anchorSample = add(s.anchorSample, delta); s.spanSamples = add(s.spanSamples, -delta); }
+            else if (!in && reference.timelineEnd() == s.anchorSample + s.spanSamples) s.spanSamples = add(s.spanSamples, delta);
+        }
+        if (preview) validatePreview(result.project);
+        else valid(result.project);
+        return result;
+    }
+};
+template<class F> ClipEditResult geometryResult(const RecorderProject& p, F evaluate)
+{
+    try { return evaluate(); }
+    catch (const std::exception& e) { ClipEditResult out(p); out.status = juce::Result::fail(juce::String::fromUTF8(e.what())); return out; }
+}
 ClipEditResult trim(const RecorderProject& p, const std::vector<Id>& requested, Sample t, bool in, bool frameSnap, bool joinNeighbours)
 {
-    return apply(p, [&](Edit& e)
-    {
-        auto ids = expand(p, requested, false); const auto& reference = *p.findClip(requested.front());
-        const auto edge = in ? reference.timelineStartSample : reference.timelineEnd();
-        need(t >= 0, "트림 위치는 음수가 될 수 없습니다.");
-        const auto requestedDelta = t - edge;
-        auto joined = joinNeighbours && t != edge ? neighbourDelta(p, ids, reference, requestedDelta, false, in, requestedDelta) : std::nullopt;
-        if (joined) t = add(edge, *joined);
-        else if (frameSnap && hasVideo(p, ids) && t != edge)
-        {
-            t = snap(p, t);
-            if (joinNeighbours) joined = neighbourDelta(p, ids, reference, t - edge, false, in, requestedDelta);
-            if (joined) t = add(edge, *joined);
-        }
-        const auto delta = t - edge;
-        const auto stacks = stackIds(p, ids);
-        // Match the edited edge across versions. For an outer stack edge each version's
-        // outermost piece participates, including a shorter previous take.
-        const auto seeds = ids;
-        for (const auto& seed : seeds)
-        {
-            const auto& original = *p.findClip(seed);
-            if (!stacks.count(original.takeStackId)) continue;
-            const auto oldEdge = in ? original.timelineStartSample : original.timelineEnd();
-            const auto& stack = *std::find_if(p.takeStacks.begin(), p.takeStacks.end(), [&](const TakeStack& s) { return s.stackId == original.takeStackId; });
-            const bool outer = oldEdge == (in ? stack.anchorSample : stack.anchorSample + stack.spanSamples);
-            for (const auto& track : p.tracks) for (const auto& c : track.clips.items())
-            {
-                if (c.takeStackId != original.takeStackId) continue;
-                const auto candidateEdge = in ? c.timelineStartSample : c.timelineEnd();
-                bool outermost = outer;
-                for (const auto& other : track.clips.items()) if (other.takeStackId == c.takeStackId && other.versionId == c.versionId)
-                    if (in ? other.timelineStartSample < candidateEdge : other.timelineEnd() > candidateEdge) outermost = false;
-                if (candidateEdge == oldEdge || outermost) ids.insert(c.clipId);
-            }
-        }
-        ids = linked(p, std::move(ids));
-        e.rewrite(ids, [&](const Clip& c)
-        {
-            auto out = c;
-            if (in) { out.sourceIn = add(c.sourceIn, delta); out.timelineStartSample = add(c.timelineStartSample, delta); out.lengthSamples = add(c.lengthSamples, -delta); }
-            else out.lengthSamples = add(c.lengthSamples, delta);
-            need(out.sourceIn >= 0 && out.timelineStartSample >= 0 && out.lengthSamples > 0
-                && out.sourceIn <= p.media->findAsset(out.assetId)->logicalLength
-                && out.lengthSamples <= p.media->findAsset(out.assetId)->logicalLength - out.sourceIn, "링크 구성원의 공통 원본 핸들을 벗어났습니다.");
-            return std::vector<Clip>{out};
-        });
-        for (auto& s : e.p.takeStacks) if (stacks.count(s.stackId))
-        {
-            if (in && edge == s.anchorSample) { s.anchorSample = add(s.anchorSample, delta); s.spanSamples = add(s.spanSamples, -delta); }
-            else if (!in && edge == s.anchorSample + s.spanSamples) s.spanSamples = add(s.spanSamples, delta);
-        }
-    });
+    return geometryResult(p, [&] { valid(p); return Geometry(p, requested, false, in).evaluate(t, frameSnap, joinNeighbours, false); });
 }
 }
 Sample ClipEdits::videoCutPosition(const RecorderProject& p, Sample t)
@@ -374,31 +467,20 @@ ClipEditResult ClipEdits::rippleDeleteTracks(const RecorderProject& p, SampleRan
 }
 ClipEditResult ClipEdits::move(const RecorderProject& p, const std::vector<Id>& requested, Sample delta, bool frameSnap, bool joinNeighbours)
 {
-    return apply(p, [&](Edit& e)
+    return geometryResult(p, [&] { valid(p); return Geometry(p, requested, true, false).evaluate(delta, frameSnap, joinNeighbours, false); });
+}
+ClipEdits::Preview ClipEdits::startPreview(std::shared_ptr<const RecorderProject> p, const std::vector<Id>& requested, Drag action)
+{
+    Geometry geometry(*p, requested, action == Drag::move, action == Drag::trimIn);
+    return [p, geometry = std::move(geometry)](Sample at, bool exact)
     {
-        const auto ids = expand(p, requested); const auto stacks = stackIds(p, ids);
-        // Snap one video destination at the project origin, then use exactly that delta
-        // for every member. Off-grid dubbing offsets between members are retained.
-        const auto& reference = *p.findClip(requested.front());
-        const Clip* anchor = video(p, reference) ? &reference : nullptr;
-        if (!anchor && reference.linkGroupId.isNotEmpty())
-            for (const auto& t : p.tracks) for (const auto& c : t.clips.items())
-                if (!anchor && c.linkGroupId == reference.linkGroupId && video(p, c)) anchor = &c;
-        for (const auto& id : requested) { const auto* c = p.findClip(id); if (!anchor && video(p, *c)) anchor = c; }
-        for (const auto& t : p.tracks) for (const auto& c : t.clips.items())
-            if (!anchor && ids.count(c.clipId) && video(p, c) && p.isActive(c) == p.isActive(reference)) anchor = &c;
-        const auto requestedDelta = delta;
-        auto joined = joinNeighbours && delta != 0 ? neighbourDelta(p, ids, reference, delta, true, false, requestedDelta) : std::nullopt;
-        if (joined) delta = *joined;
-        else if (frameSnap && anchor && delta != 0)
+        return geometryResult(*p, [&]
         {
-            delta = add(snap(p, add(anchor->timelineStartSample, delta)), -anchor->timelineStartSample);
-            if (joinNeighbours) joined = neighbourDelta(p, ids, reference, delta, true, false, requestedDelta);
-            if (joined) delta = *joined;
-        }
-        e.rewrite(ids, [&](const Clip& c) { auto out = c; out.timelineStartSample = add(c.timelineStartSample, delta); return std::vector<Clip>{out}; });
-        for (auto& s : e.p.takeStacks) if (stacks.count(s.stackId)) s.anchorSample = add(s.anchorSample, delta);
-    });
+            need(!geometry.moving || at >= 0, "편집할 클립이나 구간을 선택하세요.");
+            const auto value = geometry.moving ? at - geometry.reference.timelineStartSample : at;
+            return geometry.evaluate(value, !exact, !exact, true);
+        });
+    };
 }
 ClipEditResult ClipEdits::link(const RecorderProject& p, const std::vector<Id>& requested)
 {

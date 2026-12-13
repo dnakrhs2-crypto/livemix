@@ -199,6 +199,7 @@ target_link_libraries(RecorderCore PUBLIC RecorderModel)
 target_sources(RecorderTests PRIVATE tests/RecorderAudioTests.cpp tests/TakeControllerTests.cpp)
 add_test(NAME RecorderAudio COMMAND RecorderTests --suite recorder-audio)
 add_test(NAME RecorderTakeController COMMAND RecorderTests --suite take-lifecycle)
+add_test(NAME RecorderTakePublication COMMAND RecorderTests --suite take-publication)
 # Round 07 / spike 4B. Append-only target integration; one shared test main.
 target_sources(RecorderCore PRIVATE src/storage/RecoverySupport.cpp src/storage/Mp4RecoveryIndex.cpp src/storage/RecoveryScanner.cpp)
 target_link_libraries(RecorderCore PUBLIC RecorderModel PRIVATE bcrypt)
@@ -233,6 +234,8 @@ target_sources(RecorderModel PRIVATE src/model/ClipEdits.cpp src/model/RenderPla
 target_sources(RecorderTests PRIVATE
     tests/ClipEditTests.cpp tests/LinkEditTests.cpp tests/EditHistoryTests.cpp tests/EditPropertyTests.cpp)
 add_test(NAME RecorderCutLinkHistory COMMAND RecorderTests --suite cut-link-history)
+add_test(NAME RecorderSplitDelta COMMAND RecorderTests --suite split-delta)
+add_test(NAME RecorderTimelinePixelCache COMMAND RecorderTests --suite timeline-pixel-cache)
 add_test(NAME RecorderEditProperty COMMAND RecorderTests --suite edit-property --seed 909 --iterations 1000)
 # Round 16 / spike 6A: independent audio import and derived PCM (append-only).
 add_library(RecorderImport STATIC
@@ -309,6 +312,7 @@ target_sources(RecorderModel PRIVATE src/playback/RenderPlanCompiler.cpp src/aud
 target_sources(RecorderTests PRIVATE tests/AudioRenderFixtures.cpp tests/AudioCutRenderTests.cpp tests/PlaybackQueueTests.cpp)
 add_test(NAME RecorderAudioCutRender COMMAND RecorderTests --suite audio-cut-render)
 add_test(NAME RecorderAudioPrefetchUnderrun COMMAND RecorderTests --suite audio-prefetch-underrun)
+add_test(NAME RecorderPlaybackLiveRevision COMMAND RecorderTests --suite playback-live-revision)
 
 # Round 15: shared headless interaction logic; GUI and probe use the same commands.
 add_library(RecorderTimelineLogic STATIC src/ui/TimelineView.logic.cpp src/ui/TimelineView.automation.cpp)
@@ -386,6 +390,7 @@ add_test(NAME RecorderExportAudioRange COMMAND RecorderTests --suite export-audi
 add_test(NAME RecorderWavExport COMMAND RecorderTests --suite wav-export)
 add_test(NAME RecorderFinalExportSources COMMAND RecorderTests --suite final-export-sources)
 add_test(NAME RecorderSmartExport COMMAND RecorderTests --suite smart-export)
+add_test(NAME RecorderRecordedIndex COMMAND RecorderTests --suite recorded-index)
 # Rounds 25+27: append-only registration, single shared test runner.
 target_sources(RecorderTests PRIVATE tests/MixedFpsTests.cpp tests/DualTakeIntegrationTests.cpp)
 add_test(NAME RecorderMixedFps COMMAND RecorderTests --suite mixed-fps)
@@ -465,3 +470,6 @@ target_sources(RecorderTests PRIVATE tests/Audit1213T1vTests.cpp)
 add_test(NAME RecorderAudit1213T1v COMMAND RecorderTests --suite audit1213-t1v)
 target_sources(RecorderTests PRIVATE tests/Audit1213T6vTests.cpp)
 add_test(NAME RecorderAudit1213T6v COMMAND RecorderTests --suite audit1213-t6v)
+if(RECORDER_PERF1213)
+    include(perf1213/target.cmake)
+endif()

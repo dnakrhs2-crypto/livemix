@@ -34,11 +34,13 @@ public:
     std::int64_t submittedEnd() const noexcept;
     // Join producer before begin/reset; reset also requires callback quiescence.
     // Replacement runs during playback at an explicit future callback boundary.
-    // Missed prefill returns false at that boundary -> transport buffering.
+    // Fixed boundaries reject unprepared revisions. For live edits the callback
+    // can defer the fade and cutover while valid old PCM is still available.
     void reset();
     std::uint64_t begin(std::int64_t first, std::uint64_t generation, std::int64_t revision,
                         std::int64_t end, std::uint64_t minimumFrames, unsigned rampFrames = 0, bool replacement = false,
-                        std::vector<PlaybackGenerationGuard> guards = {});
+                        std::vector<PlaybackGenerationGuard> guards = {}, bool deferUntilReady = false);
+    std::int64_t activeStart() const noexcept;
     void cancelProducer() noexcept;
     bool pushPrepared(std::uint64_t ticket, std::int64_t first, const float*, const float*, unsigned frames) noexcept;
     void fail(std::uint64_t ticket) noexcept;

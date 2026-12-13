@@ -21,7 +21,11 @@ bool ThumbnailCache::enqueue(const juce::String& key, Job job)
     if (stopping || keys.count(key) || queue.size() >= maximumPending) return false;
     keys.insert(key); queue.push_back({key, std::move(job)}); wake.notify_one(); return true;
 }
-void ThumbnailCache::setRecording(bool on) { { const std::lock_guard<std::mutex> lock(mutex); recording = on; } wake.notify_all(); }
+void ThumbnailCache::setRecording(bool on)
+{
+    { const std::lock_guard<std::mutex> lock(mutex); if (recording == on) return; recording = on; }
+    wake.notify_all();
+}
 bool ThumbnailCache::mayRun() const { const std::lock_guard<std::mutex> lock(mutex); return !recording && !stopping; }
 std::size_t ThumbnailCache::pending() const { const std::lock_guard<std::mutex> lock(mutex); return queue.size(); }
 bool ThumbnailCache::request(const juce::String& key, const juce::File& file, unsigned Fs, std::int64_t sample, bool priority)

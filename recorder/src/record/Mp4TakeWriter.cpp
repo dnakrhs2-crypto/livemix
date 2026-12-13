@@ -1,4 +1,5 @@
 #include "Mp4TakeWriter.h"
+#include "media/MediaIndex.h"
 #include "storage/Mp4RecoveryIndex.h"
 #include <algorithm>
 #include <array>
@@ -165,7 +166,7 @@ struct Mp4TakeWriter::State
     }
 };
 Mp4TakeWriter::Mp4TakeWriter(const juce::File& file, const AVCodecContext& video, const AVCodecContext& audio,
-                           FileIoFaultAdapter* faults, recovery::Hook hook, int clockwiseRotation)
+                           FileIoFaultAdapter* faults, recovery::Hook hook, int clockwiseRotation, bool keepVideo)
     : state(std::make_unique<State>(file, faults, std::move(hook)))
 {
     auto& s = *state;
@@ -199,7 +200,7 @@ Mp4TakeWriter::Mp4TakeWriter(const juce::File& file, const AVCodecContext& video
     if (av_dict_count(options.value)) throw std::runtime_error("MP4에 적용하지 못한 설정이 있습니다.");
     s.observeFragments();
     if (!FlushFileBuffers(s.file)) checkHr(HRESULT_FROM_WIN32(GetLastError()), "초기 MP4 코덱 헤더를 저장 장치에 반영할 수 없습니다.");
-    s.index.start(Mp4RecoveryIndex::pathFor(s.recording), *s.format, s.recording); s.indexing = true;
+    s.index.start(Mp4RecoveryIndex::pathFor(s.recording), *s.format, s.recording, keepVideo); s.indexing = true;
 }
 Mp4TakeWriter::~Mp4TakeWriter() = default;
 void Mp4TakeWriter::video(const AVPacket& p) { state->append(p, 0); }
@@ -222,6 +223,21 @@ void Mp4TakeWriter::finalize()
     if (!MoveFileExW(s.recording.getFullPathName().toWideCharPointer(), s.finalFile.getFullPathName().toWideCharPointer(), MOVEFILE_WRITE_THROUGH))
         checkHr(HRESULT_FROM_WIN32(GetLastError()), "Rename finalized MP4 without replacement");
     s.renameMs = 1000.0 * (qpcNow() - start) / qpcFrequency(); s.finalized = true;
+}
+std::shared_ptr<const RecordedVideoPackets> Mp4TakeWriter::takeVideo() noexcept
+{
+    if (!state->finalized) return {};
+    auto video = state->index.takeVideo();
+    if (!video || video->packets.size() != state->packetCounts[0]) return {};
+    try
+    {
+        video->file = state->finalFile;
+        video->size = video->file.getSize();
+        video->fileId = video->file.getFileIdentifier();
+        video->modified = video->file.getLastModificationTime();
+        return video;
+    }
+    catch (...) { return {}; }
 }
 juce::var Mp4TakeWriter::toJson() const
 {

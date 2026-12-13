@@ -14,13 +14,13 @@ using recorder_test::require;
 namespace
 {
 constexpr int takeFrames = 68, frameSamples = 1600;
-void writeTake(const juce::File& file, unsigned patternId, const char* profile)
+std::shared_ptr<const RecordedVideoPackets> writeTake(const juce::File& file, unsigned patternId, const char* profile, bool keep = false)
 {
     auto encoder = NvencEncoder::configuredContext({30, "p5"});
     ffCheck(av_opt_set(encoder->priv_data, "profile", profile, 0), "Select fixture H.264 profile");
     ffCheck(avcodec_open2(encoder.get(), encoder->codec, nullptr), "Open real NVENC take encoder");
     ReferenceMixWriter audio(48000);
-    Mp4TakeWriter writer(file, *encoder, audio.context(), nullptr, {}, 90);
+    Mp4TakeWriter writer(file, *encoder, audio.context(), nullptr, {}, 90, keep);
     auto packet = ffPacket();
     const auto encode = [&](const AVFrame* frame)
     {
@@ -52,6 +52,7 @@ void writeTake(const juce::File& file, unsigned patternId, const char* profile)
         audio.append(silence.data(), frameSamples, audioSink);
     }
     encode(nullptr); audio.finishInput(audioSink); writer.finalize();
+    return writer.takeVideo();
 }
 
 struct ExpectedFrame { int take, source; bool copied; };
@@ -188,6 +189,46 @@ void checkExport(const Fixture& f, bool materials, std::optional<SampleRange> ra
             "Different-profile take records the SPS mismatch");
     }
 }
+}
+
+int runRecordedIndexTests()
+{
+    recorder_test::Suite s;
+    s.test("Only the exact complete mux table bypasses the MP4 scan", []
+    {
+        juce::TemporaryFile scratch;
+        const auto file = scratch.getFile().getChildFile("cam1.mp4");
+        const auto saved = writeTake(file, 1, "high", true);
+        require(saved && saved->packets.size() == takeFrames, "Complete fragments did not reach playback");
+        MediaIndex index;
+        const auto scanned = index.openVideo(file, 48000);
+        constexpr Sample length = takeFrames * frameSamples;
+        const auto verify = [&](const RecordedVideoPackets& table, Sample confirmed, bool reused)
+        {
+            const auto opened = index.openVideo(file, 48000, &table, confirmed);
+            require(opened->reusedPackets == reused, "Wrong scan/reuse path");
+            require(opened->length == length && opened->rotation == 90 && opened->idrs == scanned->idrs
+                && opened->packets.size() == scanned->packets.size(), "Final MP4 header or GOP mismatch");
+            for (size_t i = 0; i < opened->packets.size(); ++i)
+            {
+                const auto& a = opened->packets[i]; const auto& b = scanned->packets[i];
+                require(a.pts == b.pts && a.dts == b.dts && a.duration == b.duration && a.offset == b.offset
+                    && a.bytes == b.bytes && a.keyframe == b.keyframe && a.idr == b.idr
+                    && a.sample == b.sample && a.endSample == b.endSample, "Wrong recorded packet");
+            }
+        };
+        verify(*saved, length, true);
+        verify(*saved, length - 300, true);
+        verify(*saved, length - frameSamples, false);
+        verify(*saved, length + 1, false);
+        auto bad = *saved;
+        ++bad.packets[35].offset; verify(bad, length, false);
+        bad = *saved; ++bad.packets[12].pts; verify(bad, length, false);
+        bad = *saved; ++bad.timeBaseDen; verify(bad, length, false);
+        bad = *saved; bad.packets.pop_back(); verify(bad, length, false);
+        bad = *saved; ++bad.fileId; verify(bad, length, false);
+    });
+    return s.result("recorded-index");
 }
 
 int runSmartExportTests()

@@ -32,8 +32,9 @@ struct PlaybackBlockQueue::Impl
         std::vector<PlaybackGenerationGuard> guards; // released only on producer reuse/destruction
         alignas(64) std::atomic<std::uint64_t> written{0}, read{0}, queued{0};
         std::atomic<bool> occupied{false}, prepared{false}, failed{false};
-        // Immutable after publication, except producerEnd (worker) and offset (RT).
-        std::int64_t first = 0, end = -1, revision = 0, producerEnd = 0;
+        // Immutable after publication, except producerEnd (worker), first and offset (RT).
+        bool defer = false;
+        std::int64_t first = 0, prefetchStart = 0, end = -1, revision = 0, producerEnd = 0;
         std::uint64_t generation = 0, ticket = 0, minimum = 0;
         unsigned ramp = 0, offset = 0;
         void clear() noexcept
@@ -49,7 +50,7 @@ struct PlaybackBlockQueue::Impl
     std::atomic<Bank*> active{nullptr}, pending{nullptr};
     Bank* producer = nullptr; // non-RT producer owner
     std::atomic<std::uint64_t> ticket{0}, missing{0};
-    std::atomic<std::int64_t> revision{0}, cursor{0};
+    std::atomic<std::int64_t> revision{0}, start{0}, cursor{0};
     std::atomic<PlaybackQueueState> state{PlaybackQueueState::idle};
     Impl(unsigned frames, unsigned count) : maximum(frames), capacity(count)
     {
@@ -63,7 +64,7 @@ struct PlaybackBlockQueue::Impl
         pending = nullptr;
         for (auto& b : banks) { b.clear(); b.occupied = false; b.end = -1; b.first = b.producerEnd = 0; b.generation = 0; b.ramp = 0; b.ticket = 0; }
         producer = &banks[0]; producer->occupied = true; active = producer;
-        revision = 0; cursor = 0; state = PlaybackQueueState::idle;
+        revision = 0; start = 0; cursor = 0; state = PlaybackQueueState::idle;
     }
     bool push(Bank& b, std::int64_t first, std::uint64_t gen, const float* l, const float* r, const float* interleaved, unsigned frames) noexcept
     {
@@ -110,15 +111,52 @@ struct PlaybackBlockQueue::Impl
         auto* next = pending.exchange(nullptr, std::memory_order_acq_rel);
         if (first < 0 || first > (std::numeric_limits<std::int64_t>::max)() - frames) return miss(l, r, frames, next);
         if (next && next->ticket != ticket.load(std::memory_order_acquire))
-        { next->occupied.store(false, std::memory_order_release); return miss(l, r, frames, nullptr); }
+        { next->occupied.store(false, std::memory_order_release); next = nullptr; }
+        if (next && next->defer && next->generation == gen && current->generation == gen
+            && next->first - (first + frames) < next->ramp && !next->failed.load(std::memory_order_acquire))
+        {
+            // Do not start fading out until the replacement can take over.
+            // Only the callback changes the cut point, never the producer's
+            // contiguous sample coordinates or the amount required for prefill.
+            // After a long stall the original prefill can consist entirely of
+            // samples already played. Require PCM through the first new block.
+            const auto required = next->first - next->prefetchStart
+                + (std::min)(std::int64_t(frames), next->end - next->first);
+            if (!next->prepared.load(std::memory_order_acquire) || next->first < first
+                || next->queued.load(std::memory_order_acquire) < static_cast<std::uint64_t>(required))
+            {
+                const auto after = first + frames;
+                const auto lead = ((std::int64_t(next->ramp) + frames - 1) / frames) * frames;
+                if (after <= next->end - lead && after <= current->end - lead)
+                    next->first = after + lead;
+            }
+        }
         if (next && first + frames > next->first)
         {
             if (automatic) gen = next->generation;
             if (!next->current()) { next->failed.store(true); state = PlaybackQueueState::failed; }
             if (first != next->first || gen != next->generation || !next->prepared.load(std::memory_order_acquire)
                 || next->failed.load(std::memory_order_acquire)) return miss(l, r, frames, next);
+            if (next->defer)
+            {
+                // Discard just the overlapping prefix played from the old bank.
+                // The ring is bounded and its slots stay owned until read advances.
+                const auto w = next->written.load(std::memory_order_acquire);
+                auto rd = next->read.load(std::memory_order_relaxed);
+                while (rd < w)
+                {
+                    const auto& block = next->blocks[rd % capacity];
+                    if (block.first >= first) break;
+                    const auto skip = static_cast<unsigned>((std::min)(first - block.first, std::int64_t(block.frames)));
+                    next->queued.fetch_sub(skip, std::memory_order_relaxed);
+                    if (skip < block.frames) { next->offset = skip; break; }
+                    ++rd;
+                }
+                next->read.store(rd, std::memory_order_release);
+            }
             active.store(next, std::memory_order_release); current->occupied.store(false, std::memory_order_release);
-            current = next; next = nullptr; revision.store(current->revision, std::memory_order_release);
+            current = next; next = nullptr; start.store(current->first, std::memory_order_release);
+            revision.store(current->revision, std::memory_order_release);
         }
         if (!current->current()) { current->failed.store(true); state = PlaybackQueueState::failed; }
         if (current->failed.load(std::memory_order_acquire) || (current->end >= 0 && !current->prepared.load(std::memory_order_acquire)))
@@ -197,10 +235,12 @@ std::uint64_t PlaybackBlockQueue::underruns() const noexcept { return impl->miss
 unsigned PlaybackBlockQueue::maxBlockFrames() const noexcept { return impl->maximum; }
 PlaybackQueueState PlaybackBlockQueue::state() const noexcept { return impl->state.load(); }
 std::int64_t PlaybackBlockQueue::activeRevision() const noexcept { return impl->revision.load(); }
+std::int64_t PlaybackBlockQueue::activeStart() const noexcept { return impl->start.load(); }
 std::int64_t PlaybackBlockQueue::submittedEnd() const noexcept { return impl->cursor.load(); }
 void PlaybackBlockQueue::cancelProducer() noexcept { impl->ticket.fetch_add(1, std::memory_order_acq_rel); }
 std::uint64_t PlaybackBlockQueue::begin(std::int64_t first, std::uint64_t gen, std::int64_t revision, std::int64_t end,
-                                      std::uint64_t minimum, unsigned ramp, bool replacement, std::vector<PlaybackGenerationGuard> guards)
+                                      std::uint64_t minimum, unsigned ramp, bool replacement, std::vector<PlaybackGenerationGuard> guards,
+                                      bool deferUntilReady)
 {
     if (first < 0 || end < first || !gen || revision < 0 || minimum > std::uint64_t(impl->maximum) * impl->capacity)
         throw std::invalid_argument("재생 준비 구간이나 버퍼 깊이가 올바르지 않습니다.");
@@ -215,8 +255,9 @@ std::uint64_t PlaybackBlockQueue::begin(std::int64_t first, std::uint64_t gen, s
         if (candidate.occupied.compare_exchange_strong(free, true)) { bank = &candidate; break; }
     }
     if (!bank) throw std::runtime_error("재생 버전 버퍼를 사용할 수 없습니다.");
-    bank->clear(); bank->first = bank->producerEnd = first; bank->end = end; bank->generation = gen; bank->revision = revision;
+    bank->clear(); bank->first = bank->prefetchStart = bank->producerEnd = first; bank->end = end; bank->generation = gen; bank->revision = revision;
     bank->guards = std::move(guards);
+    bank->defer = replacement && deferUntilReady;
     bank->minimum = (std::min)(minimum, static_cast<std::uint64_t>(end - first)); bank->ramp = ramp;
     bank->ticket = impl->ticket.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (!bank->minimum) bank->prepared.store(true);
@@ -229,7 +270,7 @@ std::uint64_t PlaybackBlockQueue::begin(std::int64_t first, std::uint64_t gen, s
         auto* replaced = impl->pending.exchange(bank, std::memory_order_acq_rel);
         if (replaced) replaced->occupied.store(false, std::memory_order_release);
     }
-    else { impl->revision = revision; impl->cursor = first; }
+    else { impl->start = first; impl->revision = revision; impl->cursor = first; }
     return bank->ticket;
 }
 bool PlaybackBlockQueue::pushPrepared(std::uint64_t ticket, std::int64_t first, const float* l, const float* r, unsigned frames) noexcept

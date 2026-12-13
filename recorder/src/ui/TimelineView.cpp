@@ -86,12 +86,17 @@ TimelineView::TimelineView(RecorderDocument& d) : edits(d), rows(*this), ruler(*
     refresh(false, 0, {});
 }
 TimelineView::~TimelineView() { removeKeyListener(this); horizontal.removeListener(this); sidebar.clearTabs(); }
-void TimelineView::clearCaches() { rows.cancelGesture(false); edits.clearRange(); clearRangeError(); rebuildPreview(); peaks.clear(); shown.reset(); lastClipPaintQpc = 0; lastPaintedTake.clear(); viewStart = 0; editStatus.clear(); }
-void TimelineView::setPeaks(const Id& asset, std::shared_ptr<PeakCache> cache, unsigned channel) { peaks[asset] = {std::move(cache), {}, channel}; lastPeakRefresh = 0; }
+void TimelineView::clearCaches() { rows.cancelGesture(false); edits.clearRange(); clearRangeError(); rebuildPreview(); peaks.clear(); shown.reset(); lastClipPaintQpc = 0; lastPaintedTake.clear(); viewStart = 0; editStatus.clear(); invalidateLayers(); }
+void TimelineView::setPeaks(const Id& asset, std::shared_ptr<PeakCache> cache, unsigned channel) { peaks[asset] = {std::move(cache), {}, channel}; lastPeakRefresh = 0; invalidateLayers(); }
 void TimelineView::setLoadedPeaks(const Id& asset, PeakSnapshot data, unsigned channel)
-{ if (!peaks.count(asset)) peaks[asset] = {nullptr, std::make_shared<const PeakSnapshot>(std::move(data)), channel}; rows.repaint(); ruler.repaint(); }
+{
+    if (peaks.count(asset)) return;
+    peaks[asset] = {nullptr, std::make_shared<const PeakSnapshot>(std::move(data)), channel};
+    invalidateLayers();
+}
 void TimelineView::rebuildHeaders()
 {
+    invalidateLayers();
     const auto previous = tracks; tracks.clear(); const auto& p = document.getProject();
     // Manual hiding takes precedence over all automatic row visibility rules.
     // A row is shown only while its track is in use: it holds an active clip, or its source is a recording target
@@ -198,6 +203,8 @@ void TimelineView::refresh(bool isLocked, Sample at, const juce::String& status)
     if (rows.dragging == Rows::Drag::scrub) at = playhead;
     edits.setLocked(isLocked); edits.reconcileSelection(); edits.followPlayhead(at);
     const auto snapshot = document.snapshot(); const auto changed = shown != snapshot || locked != edits.isLocked();
+    const auto previous = playhead;
+    bool redraw = changed || latestStatus != status;
     shown = snapshot; locked = edits.isLocked(); playhead = at; latestStatus = status;
     if (changed)
     {
@@ -213,10 +220,24 @@ void TimelineView::refresh(bool isLocked, Sample at, const juce::String& status)
         {
             auto& entry = pair.second; auto& copy = copies[entry.live.get()]; if (!copy) copy = std::make_shared<const PeakSnapshot>(entry.live->snapshot());
             entry.data = copy; if (copy->complete) entry.live.reset();
+            redraw = true;
         }
         lastPeakRefresh = now;
     }
-    if (changed) updateControls(); rows.repaint(); ruler.repaint();
+    if (changed) updateControls();
+    if (redraw || (rowLayer.image.isValid() && !rowLayer.matches(*this))
+        || (rulerLayer.image.isValid() && !rulerLayer.matches(*this))) invalidateLayers();
+    else if (previous != playhead)
+    {
+        const auto dirtyHead = [&](Sample sample)
+        {
+            const auto x = xFor(sample);
+            if (x < headerWidth || x >= rows.getWidth()) return;
+            rows.repaint(int(x) - 1, 0, 4, rows.getHeight());
+            ruler.repaint(int(x) - 7, 0, 16, ruler.getHeight());
+        };
+        dirtyHead(previous); dirtyHead(playhead);
+    }
 }
 void TimelineView::updateControls()
 {
@@ -418,7 +439,7 @@ void TimelineView::setRecordingPreview(bool active, Sample placement, Sample ela
     if (previous.active != active || previous.microphones != recordingPreview.microphones || previous.microphoneLabels != recordingPreview.microphoneLabels
         || previous.cameras != recordingPreview.cameras || previous.enabledCameras != recordingPreview.enabledCameras)
     { rebuildHeaders(); rebuildPreview(); updateRange(); }
-    rows.repaint(); ruler.repaint();
+    if (active) { rows.repaint(); ruler.repaint(); }
 }
 void TimelineView::revealTrack(const Id& trackId)
 {
@@ -449,6 +470,7 @@ void TimelineView::paint(juce::Graphics& g)
 }
 void TimelineView::resized()
 {
+    invalidateLayers();
     auto a = getLocalBounds(); auto top = a.removeFromTop(38);
     snapButton.setBounds(top.removeFromRight(125).reduced(0, 2)); transport.setBounds(top);
     const bool compact = getHeight() < 210;
@@ -569,7 +591,58 @@ std::vector<TimelineView::Tick> TimelineView::rulerTicks() const
     }
     return ticks;
 }
-void TimelineView::Ruler::paint(juce::Graphics& g)
+void TimelineView::invalidateLayers()
+{
+    rowLayer.image = {}; rulerLayer.image = {};
+    rows.repaint(); ruler.repaint();
+}
+bool TimelineView::Layer::matches(const TimelineView& v) const
+{
+    const auto r = v.edits.selectedRange().value_or(SampleRange{});
+    return start == v.viewStart && seconds == v.viewSeconds && wave == v.waveScale
+        && selection == v.document.getSelection() && focus == v.edits.focusedClip()
+        && range.start == r.start && range.length == r.length;
+}
+void TimelineView::paintLayer(juce::Graphics& g, bool onRuler)
+{
+    auto& layer = onRuler ? rulerLayer : rowLayer;
+    const auto draw = [&](juce::Graphics& target)
+    {
+        if (onRuler) ruler.paintContent(target);
+        else rows.paintContent(target);
+    };
+    const auto bounds = onRuler ? ruler.getLocalBounds() : rows.getLocalBounds();
+    const auto clip = bounds.getIntersection(g.getClipBounds());
+    if (clip.isEmpty()) return;
+    if (recordingPreview.active || edits.dragPreview() || rows.snapGuide || rows.dragging != Rows::Drag::none)
+        draw(g);
+    else
+    {
+        const auto scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        if (!layer.image.isValid() || layer.scale != scale || !layer.area.contains(clip) || !layer.matches(*this))
+        {
+            // Cache the visible height only. A long project may have many rows
+            // outside the viewport; a narrow playhead repaint still needs the
+            // full width for glyphs and decorations crossing clip boundaries.
+            layer.area = {0, clip.getY(), bounds.getWidth(), clip.getHeight()};
+            layer.scale = scale;
+            layer.start = viewStart; layer.seconds = viewSeconds; layer.wave = waveScale;
+            layer.selection = document.getSelection(); layer.focus = edits.focusedClip();
+            layer.range = edits.selectedRange().value_or(SampleRange{});
+            layer.image = juce::Image(juce::Image::ARGB, int(std::ceil(bounds.getWidth() * scale)),
+                                      int(std::ceil(clip.getHeight() * scale)), true, juce::SoftwareImageType{});
+            juce::Graphics target(layer.image);
+            target.addTransform(juce::AffineTransform::translation(0, -float(clip.getY())).scaled(scale));
+            draw(target);
+        }
+        const juce::Graphics::ScopedSaveState save(g);
+        g.setOpacity(1.0f);
+        g.drawImageTransformed(layer.image, juce::AffineTransform::scale(1.0f / scale).translated(0, float(layer.area.getY())));
+    }
+    paintHead(g, bounds.getHeight(), onRuler);
+}
+void TimelineView::Ruler::paint(juce::Graphics& g) { view.paintLayer(g, true); }
+void TimelineView::Ruler::paintContent(juce::Graphics& g)
 {
     g.fillAll(Palette::bar); g.setColour(Palette::line);
     g.fillRect(0, getHeight() - 1, getWidth(), 1); g.fillRect(headerWidth - 1, 0, 1, getHeight());
@@ -625,6 +698,11 @@ void TimelineView::paintGuides(juce::Graphics& g, int height, bool onRuler)
             if (onRuler) { g.setFont(recorderFont(12)); g.drawText(ko("스냅"), int(x) + 4, 0, 45, 19, juce::Justification::centredLeft); }
         }
     }
+}
+void TimelineView::paintHead(juce::Graphics& g, int height, bool onRuler)
+{
+    const int width = rows.getWidth(); if (width <= headerWidth) return;
+    const juce::Graphics::ScopedSaveState save(g); g.reduceClipRegion(headerWidth, 0, width - headerWidth, height);
     const auto pixel = xFor(playhead);
     if (pixel >= headerWidth && pixel < width)
     {
@@ -635,6 +713,10 @@ void TimelineView::paintGuides(juce::Graphics& g, int height, bool onRuler)
 void TimelineView::Rows::paint(juce::Graphics& g)
 {
     ++view.rowPaintCount;
+    view.paintLayer(g, false);
+}
+void TimelineView::Rows::paintContent(juce::Graphics& g)
+{
     view.lastPaintVisitedClips = view.lastPaintWaveColumns = 0;
     auto& v = view; const auto& p = v.document.getProject(); g.fillAll(Palette::card);
     g.setColour(Palette::bar); g.fillRect(0, 0, headerWidth, getHeight());

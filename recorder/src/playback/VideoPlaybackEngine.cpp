@@ -798,9 +798,12 @@ struct VideoPlaybackEngine::Impl
                     const auto cancelDecode = [&]
                     {
                         if (cancelled()) return true;
+                        // A seek revokes the generation. Only speculative reads
+                        // also need to follow cursor changes within a generation.
+                        if (exactTarget) return false;
                         std::lock_guard<std::mutex> lock(lane.mutex);
                         const auto key = frameKey(*lane.clips, lane.target);
-                        return !exactTarget && (!lane.advancing || key.first != clip || key.second > packet);
+                        return !lane.advancing || key.first != clip || key.second > packet;
                     };
                     if (cancelDecode()) break;
                     const auto& c = clips[which];

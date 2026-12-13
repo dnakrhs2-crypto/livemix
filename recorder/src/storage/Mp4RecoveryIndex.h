@@ -5,6 +5,7 @@
 
 namespace gocue::recorder
 {
+struct RecordedVideoPackets;
 struct RecoveredMp4
 {
     Sample samples = 0;
@@ -19,7 +20,8 @@ class Mp4RecoveryIndex
 public:
     explicit Mp4RecoveryIndex(FileIoFaultAdapter* f = nullptr) : log(f) {}
     static juce::File pathFor(const juce::File& mp4);
-    void start(const juce::File& index, const AVFormatContext&, const juce::File& initialMp4 = {});
+    void start(const juce::File& index, const AVFormatContext&, const juce::File& initialMp4 = {}, bool keepVideo = false);
+    std::shared_ptr<RecordedVideoPackets> takeVideo() noexcept { return std::move(video); }
     void fragment(const juce::File& source, std::uint64_t moof, std::uint64_t end);
     void close() { log.close(); }
     static RecoveredMp4 recover(const juce::File& source, const juce::File& index,
@@ -30,5 +32,6 @@ public:
     static RecoveredMp4 decode(const juce::File&, std::uint32_t Fs);
 private:
     recovery::Log log;
+    std::shared_ptr<RecordedVideoPackets> video;
 };
 }

@@ -39,6 +39,8 @@ public:
     std::function<void()> onAddMarkerRequested;
     void revealTrack(const Id& trackId); // Restore manual visibility before scrolling to an imported track.
     void resized() override;
+    void lookAndFeelChanged() override { invalidateLayers(); }
+    void colourChanged() override { invalidateLayers(); }
     void paint(juce::Graphics&) override;
     void visibilityChanged() override { if (isShowing()) grabKeyboardFocus(); }
     TimelineEditController edits;
@@ -60,6 +62,7 @@ private:
     public:
         explicit Rows(TimelineView& v) : view(v) {}
         void paint(juce::Graphics&) override;
+        void paintContent(juce::Graphics&);
         void mouseDown(const juce::MouseEvent&) override;
         void mouseDrag(const juce::MouseEvent&) override;
         void mouseUp(const juce::MouseEvent&) override;
@@ -97,6 +100,7 @@ private:
     public:
         explicit Ruler(TimelineView& v) : view(v) {}
         void paint(juce::Graphics&) override;
+        void paintContent(juce::Graphics&);
         void mouseDown(const juce::MouseEvent& e) override { view.rows.mouseDown(e); }
         void mouseDrag(const juce::MouseEvent& e) override { view.rows.mouseDrag(e); }
         void mouseUp(const juce::MouseEvent& e) override { view.rows.mouseUp(e); }
@@ -107,6 +111,21 @@ private:
     struct Tick { int x; juce::String text; };
     std::vector<Tick> rulerTicks() const;
     void paintGuides(juce::Graphics&, int height, bool onRuler);
+    void paintHead(juce::Graphics&, int height, bool onRuler);
+    struct Layer
+    {
+        juce::Image image;
+        juce::Rectangle<int> area;
+        float scale = 0;
+        double start = 0, seconds = 0;
+        unsigned wave = 0;
+        std::vector<Id> selection;
+        Id focus;
+        SampleRange range;
+        bool matches(const TimelineView&) const;
+    } rowLayer, rulerLayer;
+    void paintLayer(juce::Graphics&, bool onRuler);
+    void invalidateLayers();
     void rebuildHeaders();
     void rebuildPreview();
     void scrollBarMoved(juce::ScrollBar*, double) override;

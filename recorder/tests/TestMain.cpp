@@ -64,11 +64,13 @@ int runWavChunkTests();          // round 06: WAV chunk writer
 int runProjectTests();           // round 08: project model / serializer / document / undo
 int runRecorderAudioTests();
 int runTakeControllerTests();
+int runTakePublicationTests();
 int runRecoveryTests();          // round 07: recovery and commit replay
 int runLargeFileTests();         // round 07: virtual offsets and I/O failures
 int runClipEditTests();
 int runLinkEditTests();
 int runEditHistoryTests();
+int runSplitDeltaTests();
 int runEditPropertyTests();
 std::uint64_t recorderEditPropertySeed = 909;
 int recorderEditPropertyIterations = 1000;
@@ -82,6 +84,7 @@ int runUiWiringTests();          // round 12: UI state, settings, derived caches
 int runQueueIsolationTests();    // round 05: two-camera queues, raw-audio stop and pixel oracle
 int runAudioCutRenderTests();    // round 14: independent audio cuts / source masks / microfades
 int runPlaybackQueueTests();     // round 14: prefetch / revision banks / RT allocation hook
+int runPlaybackRevisionTests();
 int runRippleTests();
 int runReorderTests();
 int runMarkerTests();
@@ -92,6 +95,7 @@ int runExportRangeTests();       // rounds 20+21: immutable export range and com
 int runWavExportTests();
 int runFinalExportTests();
 int runSmartExportTests();
+int runRecordedIndexTests();
 int runMixedFpsTests();
 int runDualTakeIntegrationTests();
 int runDualPlaybackTests();      // round 26: shared cursor, gaps and timeline scale
@@ -103,6 +107,7 @@ int runExportLifecycleTests();
 int runSourceReanchorTests();
 int runCutEditStabilityTests();
 int runTimelineUxTests();
+int runTimelineCacheTests();
 int runShortcutExceptionTests();
 int runAudit1213T3vTests();
 int runAudit1213T4vTests();
@@ -139,6 +144,7 @@ const Suite suites[] = {
     {"shortcut-exceptions", runShortcutExceptionTests},
     {"cut-edit-stability", runCutEditStabilityTests},
     {"timeline-ux", runTimelineUxTests},
+    {"timeline-pixel-cache", runTimelineCacheTests},
     {"source-reanchor", runSourceReanchorTests},
     {"hardening", runHardeningTests},
     {"materials-alignment", runMaterialExportTests},
@@ -147,8 +153,10 @@ const Suite suites[] = {
     {"wav-export", runWavExportTests},
     {"final-export-sources", runFinalExportTests},
     {"smart-export", runSmartExportTests},
+    {"recorded-index", runRecordedIndexTests},
     {"audio-cut-render", runAudioCutRenderTests},
     {"audio-prefetch-underrun", runPlaybackQueueTests},
+    {"playback-live-revision", runPlaybackRevisionTests},
     {"capture-contract", runCaptureContractTests},
     {"capture-review", runCaptureReviewTests},
     {"cfr-scheduler", runCfrSchedulerTests},
@@ -160,10 +168,12 @@ const Suite suites[] = {
     {"project-roundtrip", runProjectTests},
     {"recorder-audio", runRecorderAudioTests},
     {"take-lifecycle", runTakeControllerTests},
+    {"take-publication", runTakePublicationTests},
     {"recovery-idempotence", runRecoveryIdempotence},
     {"edit-journal-replay", runEditJournalTests},
     {"large-files", runLargeFileTests},
     {"cut-link-history", runCutLinkHistory},
+    {"split-delta", runSplitDeltaTests},
     {"edit-property", runEditPropertyTests},
     {"audio-import", runAudioImport},
     {"playback-engine", runPlaybackTests},

@@ -1,4 +1,5 @@
 #include "app/RecorderDocument.h"
+#include "TestSupport.h"
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -42,6 +43,60 @@ void replay(juce::var& state,const EditDelta& delta)
     }
     need(RecorderSerializer::fingerprint(state)==delta.validationHash,"entity delta replay hash");
 }
+}
+int runSplitDeltaTests()
+{
+    recorder_test::Suite suite;
+    suite.test("linked split and undo match schema-1 clip, group and journal order", []
+    {
+        auto p = fixture();
+        for (int i = 1; i <= 2; ++i)
+        {
+            auto lane = p.tracks.front(); lane.trackId = newId();
+            auto& c = lane.clips.edit().front(); c.trackId = lane.trackId; c.clipId = newId();
+            p.tracks.push_back(std::move(lane));
+        }
+        LinkGroup pair;
+        for (int i = 0; i < 2; ++i)
+        {
+            auto& c = p.tracks[i].clips.edit().front(); c.linkGroupId = pair.linkGroupId;
+            pair.clipIds.push_back(c.clipId);
+        }
+        p.linkGroups.push_back(pair);
+        RecorderDocument doc; ok(doc.adopt(p, {}, {}));
+        Journal journal; journal.document = &doc; doc.setJournalSink(&journal);
+        ok(doc.performEdit("split", {}, [&](const RecorderProject& source) { return ClipEdits::split(source, {pair.clipIds[1]}, 3500); }));
+        const auto& split = doc.getProject();
+        need(split.linkGroups.size() == 2 && journal.deltas.size() == 1, "Unexpected split shape");
+        auto expected = p; expected.linkGroups.clear();
+        for (int side = 0; side < 2; ++side) expected.linkGroups.push_back({split.linkGroups[side].linkGroupId, {}});
+        for (int i = 0; i < 2; ++i)
+        {
+            auto& pieces = expected.tracks[i].clips.edit();
+            const auto original = pieces.front(); pieces.clear();
+            for (int side = 0; side < 2; ++side)
+            {
+                auto part = original;
+                part.clipId = split.tracks[i].clips.items().at(side).clipId;
+                part.sourceIn = part.timelineStartSample = side ? 3500 : 0;
+                part.lengthSamples = side ? 6500 : 3500;
+                part.linkGroupId = expected.linkGroups[side].linkGroupId;
+                expected.linkGroups[side].clipIds.push_back(part.clipId);
+                pieces.push_back(part);
+            }
+        }
+        need(hash(split) == hash(expected), "Split differs from ordered schema-1 fragments");
+        auto state = RecorderSerializer::editStateToVar(p);
+        replay(state, journal.deltas.front());
+        ok(doc.undo()); need(hash(doc.getProject()) == hash(p) && journal.deltas.size() == 2, "Undo differs");
+        replay(state, journal.deltas.back());
+        for (const auto& delta : journal.deltas)
+        {
+            need(delta.entities.size() == 6 && delta.entities.back().collection == "linkGroupsOrder", "Extra or missing entities");
+            for (const auto& entity : delta.entities) need(entity.entityId != p.tracks.back().trackId, "Unchanged lane journaled");
+        }
+    });
+    return suite.result("split-delta");
 }
 int runEditHistoryTests()
 {

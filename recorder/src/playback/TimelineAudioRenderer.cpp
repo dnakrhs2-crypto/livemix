@@ -1,14 +1,78 @@
 #include "TimelineAudioRenderer.h"
 #include "ImportedAudioCache.h"
 #include "audio/MicroFade.h"
+#include <windows.h>
+#include <array>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <set>
 
 namespace gocue::recorder
 {
+// A worker owns these handles for one fixed set of bindings. A seek, plan
+// replacement or stop joins that worker. Offline renders never borrow its cursor.
+struct WavStreamCache
+{
+    struct Entry
+    {
+        Entry() = default;
+        Entry(const Entry&) = delete;
+        Entry& operator=(const Entry&) = delete;
+        const WavChunk* chunk = nullptr;
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        std::uint64_t used = 0;
+        ~Entry() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    };
+    std::array<Entry, 16> streams;
+    std::uint64_t clock = 0;
+
+    bool read(const WavChunk& chunk, juce::int64 offset, void* dest, DWORD count)
+    {
+        auto* slot = &streams.front();
+        for (auto& entry : streams)
+        {
+            if (entry.chunk == &chunk) { slot = &entry; break; }
+            if (entry.used < slot->used) slot = &entry;
+        }
+        Entry temporary;
+        if (slot->chunk != &chunk)
+        {
+            const auto path = chunk.file.getFullPathName();
+            const auto open = [&](DWORD sharing)
+            {
+                return CreateFileW(path.toWideCharPointer(), GENERIC_READ, sharing, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            };
+            // DurableFile holds write access while recording. Such a handle
+            // cannot pass the first open and must never enter the cache.
+            constexpr auto sharing = FILE_SHARE_READ | FILE_SHARE_DELETE;
+            const auto handle = open(sharing);
+            if (handle == INVALID_HANDLE_VALUE)
+            {
+                if (GetLastError() != ERROR_SHARING_VIOLATION) return false;
+                slot = &temporary;
+                slot->handle = open(sharing | FILE_SHARE_WRITE);
+                if (slot->handle == INVALID_HANDLE_VALUE) return false;
+            }
+            else
+            {
+                if (slot->handle != INVALID_HANDLE_VALUE) CloseHandle(slot->handle);
+                slot->handle = handle;
+                slot->chunk = &chunk;
+            }
+        }
+        slot->used = ++clock;
+        FILE_STANDARD_INFO info{};
+        LARGE_INTEGER position{}; position.QuadPart = offset;
+        DWORD got = 0;
+        return GetFileInformationByHandleEx(slot->handle, FileStandardInfo, &info, sizeof(info)) && !info.DeletePending
+            && SetFilePointerEx(slot->handle, position, nullptr, FILE_BEGIN)
+            && ReadFile(slot->handle, dest, count, &got, nullptr) && got == count;
+    }
+};
 namespace
 {
 void need(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
@@ -66,6 +130,8 @@ struct WavReader final : PlaybackAudioSource
     WavReader(const WavSource& s, bool gaps) : wav(s), allowGaps(gaps)
     { epoch = s.epoch; generation = s.generation; sampleRate = s.sampleRate; channels = int(s.channels); length = s.length; }
     void read(Sample first, unsigned frames, float* l, float* r) const override
+    { read(first, frames, l, r, nullptr); }
+    void read(Sample first, unsigned frames, float* l, float* r, WavStreamCache* cache) const
     {
         need(current() && first >= 0 && first <= length && frames <= static_cast<std::uint64_t>(length - first), "WAV 소재가 오래되었거나 소재 구간이 올바르지 않습니다.");
         std::fill_n(l, frames, 0.0f); std::fill_n(r, frames, 0.0f);
@@ -77,10 +143,15 @@ struct WavReader final : PlaybackAudioSource
             const auto a = (std::max)(first, c.firstSample), b = (std::min)(first + frames, c.firstSample + c.validSamples);
             if (a >= b) continue;
             const auto count = static_cast<int>((b - a) * align);
-            juce::FileInputStream input(c.file);
+            const auto offset = static_cast<juce::int64>(c.dataOffset) + (a - c.firstSample) * align;
+            const auto read = [&]
+            {
+                if (cache) return cache->read(c, offset, bytes.data(), count);
+                juce::FileInputStream input(c.file);
+                return input.openedOk() && input.setPosition(offset) && input.read(bytes.data(), count) == count;
+            };
             need(c.dataOffset + static_cast<std::uint64_t>(b - c.firstSample) * align <= c.validBytes
-                && input.openedOk() && input.setPosition(static_cast<juce::int64>(c.dataOffset) + (a - c.firstSample) * align)
-                && input.read(bytes.data(), count) == count, "저장된 WAV 구간을 끝까지 읽지 못했습니다.");
+                && read(), "저장된 WAV 구간을 끝까지 읽지 못했습니다.");
             for (Sample i = 0; i < b - a; ++i)
                 for (int ch = 0; ch < channels; ++ch)
                 {
@@ -167,12 +238,14 @@ void TimelineAudioRenderer::validate(const CompiledRenderPlan& p, const std::vec
 {
     need(p.Fs == rate && p.timelineEnd >= 0, "재생 계획의 시간 기준이 재생 장치와 다릅니다.");
     const auto selected = selectedTracks(p, selection);
-    std::set<Id> ids;
-    for (const auto& b : bindings) need(b.source && ids.insert(b.assetId).second, "오디오 소스 연결이 없거나 중복되었습니다.");
+    std::map<Id, const PlaybackAudioSource*> byAsset;
+    for (const auto& b : bindings) need(b.source && byAsset.emplace(b.assetId, b.source.get()).second, "오디오 소스 연결이 없거나 중복되었습니다.");
     for (const auto* t : selected) for (const auto& s : t->spans)
         if (!s.isGap() && (selection.kind != AudioSourceMask::Kind::completedAudio || s.assetId == selection.assetId))
     {
-        const auto& source = sourceFor(bindings, s.assetId);
+        const auto it = byAsset.find(s.assetId);
+        need(it != byAsset.end(), "이 소재의 오디오 소스가 준비되지 않았습니다.");
+        const auto& source = *it->second;
         need(source.current() && source.sampleRate == rate && source.channels >= 1 && source.channels <= 2
             && s.mediaGeneration == static_cast<Sample>(source.generation) && s.sourceIn >= 0 && s.timeline.length > 0
             && s.sourceIn <= source.length && s.timeline.length <= source.length - s.sourceIn,
@@ -230,6 +303,8 @@ void TimelineAudioRenderer::setPlan(std::vector<PlaybackAudioTrack> legacy, Samp
 void TimelineAudioRenderer::renderAudio(Sample first, std::uint32_t frames, float* l, float* r) const
 { need(plan != nullptr, "렌더링 계획이 없습니다."); renderAudio(*plan, {first, frames}, mask, l, r); }
 void TimelineAudioRenderer::renderAudio(const CompiledRenderPlan& p, SampleRange range, const AudioSourceMask& selection, float* l, float* r) const
+{ render(p, range, selection, l, r, nullptr); }
+void TimelineAudioRenderer::render(const CompiledRenderPlan& p, SampleRange range, const AudioSourceMask& selection, float* l, float* r, WavStreamCache* cache) const
 {
     need(p.Fs == rate && range.start >= 0 && range.length >= 0 && range.length <= (std::numeric_limits<int>::max)() / 3
         && range.start <= (std::numeric_limits<Sample>::max)() - range.length, "오디오 렌더링 구간이 올바르지 않습니다.");
@@ -253,7 +328,12 @@ void TimelineAudioRenderer::renderAudio(const CompiledRenderPlan& p, SampleRange
             need(source.current() && source.sampleRate == rate && static_cast<Sample>(source.generation) == span.mediaGeneration, "오디오 소재가 변경되었습니다. 재생 계획을 다시 준비하세요.");
             // Import resampling is done once by round 16. Logical sourceIn must not
             // be converted a second time using the original-file rational mapping.
-            source.read(span.sourceIn + begin - span.timeline.start, static_cast<unsigned>(finish - begin), a.data() + begin - range.start, b.data() + begin - range.start);
+            const auto offset = span.sourceIn + begin - span.timeline.start;
+            const auto count = static_cast<unsigned>(finish - begin);
+            auto* left = a.data() + (begin - range.start);
+            auto* right = b.data() + (begin - range.start);
+            if (const auto* wav = dynamic_cast<const WavReader*>(&source)) wav->read(offset, count, left, right, cache);
+            else source.read(offset, count, left, right);
             need(source.current(), "렌더링 중 오디오 소재가 변경되었습니다.");
         }
         for (const auto& fade : p.microfadeBoundaries) if (fade.trackId == track->trackId)
@@ -289,16 +369,17 @@ void TimelineAudioRenderer::startWorker(Sample sample, std::uint64_t gen, bool r
         guards.push_back({std::shared_ptr<const std::atomic<std::uint64_t>>(binding.source->epoch, &binding.source->epoch->value), binding.source->generation});
         checkedSources.push_back(binding.source.get());
     }
-    const auto ticket = pcmQueue.begin(sample, gen, plan->editRevision, length(), (rate + 3ull) / 4, ramp, replacement, std::move(guards));
+    const auto ticket = pcmQueue.begin(sample, gen, plan->editRevision, length(), (rate + 3ull) / 4, ramp, replacement, std::move(guards), replacement);
     worker = std::thread([this, sample, ticket, checkedSources = std::move(checkedSources)]
     {
         try
         {
+            WavStreamCache streams;
             std::vector<float> l(pcmQueue.blockFrames), r(pcmQueue.blockFrames);
             for (auto at = sample; !stopping.load(std::memory_order_acquire) && at < length();)
             {
                 const auto count = static_cast<unsigned>((std::min)(Sample(pcmQueue.blockFrames), length() - at));
-                renderAudio(at, count, l.data(), r.data());
+                render(*plan, {at, count}, mask, l.data(), r.data(), &streams);
                 while (!stopping.load(std::memory_order_acquire))
                 {
                     for (const auto* source : checkedSources) need(source->current(), "미리 읽는 중 오디오 소재가 무효화되었습니다.");

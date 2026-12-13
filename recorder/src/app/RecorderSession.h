@@ -134,6 +134,10 @@ private:
     std::map<juce::String, std::shared_ptr<const WavSource>> wavIndexes;
     ImportedAudioCache importedIndexes; // playback and take preparation never overlap
     std::set<juce::String> derivedKeys;
+    std::shared_ptr<const MediaRegistry> scheduledMedia;
+    juce::File scheduledFile;
+    unsigned scheduledRate = 0;
+    bool scheduledThumbs = false;
     struct Derived
     {
         Id asset; std::vector<ThumbnailFrame> thumbs; PeakSnapshot peaks; unsigned channel = 0;

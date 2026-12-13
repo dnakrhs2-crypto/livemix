@@ -106,6 +106,12 @@ struct Clip
     Sample sourceIn = 0, lengthSamples = 0, timelineStartSample = 0;
     Id linkGroupId, takeStackId, versionId;
     Sample timelineEnd() const; // checked addition
+    bool operator==(const Clip& b) const
+    {
+        return clipId == b.clipId && trackId == b.trackId && assetId == b.assetId
+            && sourceIn == b.sourceIn && lengthSamples == b.lengthSamples && timelineStartSample == b.timelineStartSample
+            && linkGroupId == b.linkGroupId && takeStackId == b.takeStackId && versionId == b.versionId;
+    }
 };
 struct Track
 {

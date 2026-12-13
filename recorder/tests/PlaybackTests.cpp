@@ -5,6 +5,7 @@
 #include "playback/VideoPlaybackEngine.h"
 #include "record/WavTrackWriter.h"
 #include "storage/StorageEncoding.h"
+#include "storage/DurableFile.h"
 #include "support/Platform.h"
 #include "CutSeamChecks.h"
 #include <algorithm>
@@ -136,6 +137,75 @@ public:
     BlockStamp current{};
     float left[100]{}, right[100]{};
 };
+}
+int runPlaybackRevisionTests()
+{
+    Suite suite;
+    suite.test("128 sample live switch defers a late prefill, keeps the other tracks and skips exactly the overlap", []
+    {
+        PlaybackPcmQueue q(48000, 128);
+        float l[128], r[128], pcm[128];
+        std::fill_n(pcm, 128, .25f);
+        auto ticket = q.begin(0, 1, 1, 48000, 12000);
+        for (Sample at = 0; at < 16000; at += 128) require(q.pushPrepared(ticket, at, pcm, pcm, 128), "Old PCM");
+        ticket = q.begin(1024, 1, 2, 48000, 12000, 144, true, {}, true);
+        Sample written = 1024;
+        for (Sample at = 0; at < 16000; at += 128)
+        {
+            // A slow disk first supplies a short prefix, then reaches 250 ms
+            // after that entire prefix has already been heard from the old mix.
+            while (written < (at < 13312 ? 8192 : at < 14336 ? 13056 : 16384))
+            {
+                for (int i = 0; i < 128; ++i) pcm[i] = float(written + i) / 32768;
+                require(q.pushPrepared(ticket, written, pcm, pcm, 128), "Replacement PCM");
+                written += 128;
+            }
+            require(q.consume(at, 1, l, r, 128) && l[64] > 0 && r[64] == l[64], "Audible dropout");
+            if (at < 14336) require(l[127] == .25f, "Premature fade");
+            if (at >= 14848) require(l[0] == float(at) / 32768, "Repeated or missing PCM after switch");
+        }
+        require(q.activeRevision() == 2 && q.underruns() == 0, "No cutover or starvation");
+    });
+    suite.test("worker WAV chunk boundary, gap, backward seek, simultaneous offline reads and invalidation", []
+    {
+        Temp temp; const auto source = wavSource(temp);
+        TimelineAudioRenderer renderer(48000, 128);
+        renderer.setPlan({audioTrack(source)}, 10);
+        const float expected[]{8388607.0f / 8388608.0f, -1, .5f, -.5f, .25f, -.25f, 0, 0, .125f, -.125f};
+        float l[10], r[10];
+        unsigned generation = 0;
+        for (auto start : {2, 8, 0})
+        {
+            renderer.prepare(start, ++generation);
+            renderer.renderAudio(1, 8, l, r);
+            require(std::equal(l, l + 8, expected + 1), "Offline reader interfered");
+            eventually([&] { return renderer.ready(); });
+            require(renderer.queue().consume(start, generation, l, r, 10 - start)
+                && std::equal(l, l + 10 - start, expected + start), "Seek or committed chunk PCM");
+        }
+        renderer.prepare(0, ++generation); eventually([&] { return renderer.ready(); });
+        ++source->epoch->value;
+        require(!renderer.queue().consume(0, generation, l, r, 10) && renderer.status().failed(), "Invalidated PCM");
+    });
+    suite.test("playing a durable prefix neither retains a writer handle nor prevents file deletion", []
+    {
+        Temp temp; const auto path = temp.root.getChildFile("durable.wav");
+        auto source = std::make_shared<WavSource>(); source->epoch = std::make_shared<MediaEpoch>(); source->trackId = "mic1";
+        source->chunks.push_back(wav(path, 0, std::vector<std::int32_t>(2048, 123456), 2048));
+        source->chunks.push_back(wav(temp.root.getChildFile("next.wav"), 2048, std::vector<std::int32_t>(45952, -123456), 45952));
+        MediaIndex::validateWav(*source);
+        TimelineAudioRenderer renderer(48000, 128); renderer.setPlan({audioTrack(source, 0, 0, 48000)}, 48000);
+        DurableFile writer; require(writer.open(path).wasOk(), "Open recording chunk");
+        renderer.prepare(0, 1); eventually([&] { return renderer.queue().prefetchedFrames() >= 24000; });
+        require(writer.close().wasOk(), "Finish recording");
+        auto exclusive = CreateFileW(path.getFullPathName().toWideCharPointer(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        require(exclusive != INVALID_HANDLE_VALUE, "Writer chunk pinned"); CloseHandle(exclusive);
+        renderer.prepare(0, 2); eventually([&] { return renderer.ready(); });
+        require(source->chunks.back().file.deleteFile(), "Playing file pinned");
+        renderer.stopWorker();
+        require(!source->chunks.back().file.exists(), "Deleted file retained");
+    });
+    return suite.result("playback-live-revision");
 }
 int runPlaybackTests()
 {

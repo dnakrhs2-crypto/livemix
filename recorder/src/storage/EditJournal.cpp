@@ -284,6 +284,16 @@ juce::Result EditJournalWorker::enqueue(const EditDelta&)
 { return juce::Result::fail("EditJournalWorker requires the resulting immutable snapshot"); }
 juce::Result EditJournalWorker::enqueue(const EditDelta& d, RecorderDocument::Snapshot state)
 { auto copy = d; for (auto& entity : copy.entities) entity.value = entity.value.clone(); return push({std::move(copy), std::move(state), false, false}); }
+juce::Result EditJournalWorker::enqueueEdit(const Id& transaction, const juce::String& name,
+                                            RecorderDocument::Snapshot before, RecorderDocument::Snapshot after)
+{
+    // Queue the same transaction in the same FIFO position. Its immutable
+    // snapshots remain valid through subsequent edits and undo.
+    EditDelta ticket;
+    ticket.transactionId = transaction; ticket.projectId = after->projectId; ticket.name = name;
+    ticket.baseRevision = before->editRevision; ticket.revision = after->editRevision;
+    return push({std::move(ticket), std::move(after), false, false, std::move(before)});
+}
 juce::Result EditJournalWorker::enqueueRegistry(RecorderDocument::Snapshot state)
 { return push({{}, std::move(state), true, false}); }
 juce::Result EditJournalWorker::requestCheckpoint() { return push({{}, {}, false, true}); }
@@ -364,7 +374,18 @@ void EditJournalWorker::run()
         }
         else if (result.wasOk())
         {
-            result = work.registry ? journal.appendRegistry(*work.state) : journal.append(work.delta, *work.state);
+            try
+            {
+                if (work.before)
+                {
+                    auto delta = deltaFor(*work.before, *work.state, work.delta.name);
+                    delta.transactionId = work.delta.transactionId;
+                    result = journal.append(delta, *work.state);
+                    work.before.reset();
+                }
+                else result = work.registry ? journal.appendRegistry(*work.state) : journal.append(work.delta, *work.state);
+            }
+            catch (const std::exception& e) { result = juce::Result::fail(juce::String::fromUTF8(e.what())); }
             completed = result;
             if (result.wasOk()) durable = work.state;
             dirty = result.wasOk();

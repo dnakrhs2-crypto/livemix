@@ -70,6 +70,7 @@ public:
     void detach();
     juce::Result enqueue(const EditDelta&) override;
     juce::Result enqueue(const EditDelta&, RecorderDocument::Snapshot) override;
+    juce::Result enqueueEdit(const Id&, const juce::String&, RecorderDocument::Snapshot, RecorderDocument::Snapshot) override;
     juce::Result enqueueRegistry(RecorderDocument::Snapshot) override;
     juce::Result requestCheckpoint(); // explicit Save; returns queue acceptance
     bool ownsCheckpoint(const juce::File& file) const override { return file == root.getChildFile("project.recorder"); }
@@ -78,7 +79,13 @@ public:
     juce::Result shutdown(); // drains, checkpoints latest durable state, joins; errors are observable
     void drain();
 private:
-    struct Work { EditDelta delta; RecorderDocument::Snapshot state; bool registry = false, checkpoint = false; };
+    struct Work
+    {
+        EditDelta delta;
+        RecorderDocument::Snapshot state;
+        bool registry = false, checkpoint = false;
+        RecorderDocument::Snapshot before;
+    };
     struct Completion { Work work; juce::Result result; CheckpointInfo info; };
     juce::Result push(Work);
     void run();
