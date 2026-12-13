@@ -132,6 +132,45 @@ int runDualPlaybackTests()
         transport.service(audio, video, output, stamp.callbackQpc);
         require(transport.snapshot().underruns > 0, "Injected ASIO discontinuity did not enter buffering");
     });
+    suite.test("Editing a playing take switches both cameras on the audible clock and respects the new end", []
+    {
+        const auto s = source(60);
+        RecorderProject p;
+        const auto plan = [&](Sample end)
+        {
+            ++p.editRevision;
+            auto result = std::make_shared<CompiledRenderPlan>(p, std::vector<RenderClip>{});
+            result->timelineEnd = end;
+            return result;
+        };
+        TimelineAudioRenderer audio(48000, 480); audio.setPlan(plan(96000), {});
+        VideoPlaybackEngine video(factory()); video.prepare({clip(s, 0, 0, 0, 96000), clip(s, 1, 0, 0, 96000)});
+        TimelineTransport transport(48000, 1000000, audio.queue(), 96000); Output output;
+        const auto step = [&]
+        {
+            const auto stamp = output.tick(transport); transport.service(audio, video, output, stamp.callbackQpc);
+            require(transport.status().wasOk() && !transport.snapshot().underruns, "Playback interrupted by edit");
+        };
+        transport.seek(0); transport.play();
+        eventually([&] { step(); return transport.snapshot().state == TransportState::playing; });
+        const auto before = transport.snapshot();
+        transport.updatePlan(audio, plan(48000), {}, {clip(s, 0, 0, 48000, 48000), clip(s, 1, 0, 96000, 48000)}, true, true);
+        eventually([&] { return audio.ready(); });
+        for (int i = 1; i <= 10; ++i)
+        {
+            step();
+            require(transport.snapshot().submittedEnd == before.submittedEnd + i * 480, "Output restarted or skipped samples");
+        }
+        const auto at = transport.playhead(transport.snapshot().callbackQpc);
+        eventually([&] { return video.ready(at, transport.currentVideoGeneration()); });
+        require(video.displaySelection(0).frame->pts == (at + 48000) / 800
+            && video.displaySelection(1).frame->pts == (at + 96000) / 800, "Stale picture after edit");
+        eventually([&] { step(); return transport.snapshot().state == TransportState::paused; });
+        require(transport.snapshot().submittedEnd == 48000, "Transport ignored the shorter plan");
+        transport.seek(8000); step();
+        eventually([&] { return video.ready(8000, transport.generation()); });
+        require(video.displaySelection(0).frame->pts == 70, "Seek after edit selected the old source");
+    });
     suite.test("revision handoff waits for callback acknowledgement and replaces video and audio length", []
     {
         const auto s = source(60);

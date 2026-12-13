@@ -37,8 +37,10 @@ void TimelineTransport::seek(Sample sample)
 {
     if (dubbingLocked) throw std::logic_error("더빙 중에는 탐색할 수 없습니다.");
     if (sample < 0) throw std::out_of_range("타임라인 이동 위치는 0 이상이어야 합니다.");
-    send({Kind::prepare, requestedGeneration + 1, sample, 0});
-    ++requestedGeneration; requestedSample = sample; armedGeneration = 0; stopAfterPrepare = false; scrubPending = false;
+    // A picture edit can retire old decoder work without resetting the audio clock.
+    const auto next = (std::max)(requestedGeneration, videoGeneration) + 1;
+    send({Kind::prepare, next, sample, 0});
+    requestedGeneration = next; requestedSample = sample; armedGeneration = 0; stopAfterPrepare = false; scrubPending = false;
     timing = {}; timing.request = qpcNow();
 }
 void TimelineTransport::play()
@@ -81,12 +83,40 @@ void TimelineTransport::stagePlan(std::shared_ptr<const CompiledRenderPlan> plan
     if (dubbingLocked) throw std::logic_error("더빙 중에는 재생 계획을 바꿀 수 없습니다.");
     if (!plan || plan->Fs != rate || plan->timelineEnd < 0) throw std::invalid_argument("교체할 재생 계획이 올바르지 않습니다.");
     const auto s = snapshot();
-    const auto target = s.generation != requestedGeneration ? requestedSample : audibleCursor(s, rate, frequency, s.callbackQpc);
+    const auto target = playhead(s.callbackQpc);
+    if (target >= plan->timelineEnd || (s.generation == requestedGeneration
+        && (s.state == TransportState::paused || s.state == TransportState::stopped))) wantPlay = false;
     auto next = std::make_unique<PendingPlan>(PendingPlan{std::move(plan), std::move(sources), std::move(videos), std::move(mask)});
     const auto oldEnd = end; end = next->plan->timelineEnd;
-    try { seek((std::clamp)(target, Sample{0}, end)); }
+    try { seek(target); }
     catch (...) { end = oldEnd; throw; }
+    pendingVideo.reset();
     pendingPlan = std::move(next);
+}
+void TimelineTransport::updatePlan(TimelineAudioRenderer& audio, std::shared_ptr<const CompiledRenderPlan> plan,
+                                   std::vector<AudioSourceBinding> sources, std::vector<PlaybackVideoClip> videos,
+                                   bool audioChanged, bool videoChanged)
+{
+    const auto s = snapshot();
+    // Leave at least 20 ms of the old prefetch for the worker to fill the next
+    // bank. Its first sample must coincide with a whole output block.
+    const Sample block = s.blockFrames;
+    const auto lead = block ? ((rate / 50 + block - 1) / block) * block : 0;
+    if (dubbingLocked || !plan || !wantPlay || s.state != TransportState::playing || s.generation != requestedGeneration
+        || !lead || (std::min)(end, plan->timelineEnd) - s.submittedEnd <= lead)
+    {
+        stagePlan(std::move(plan), std::move(sources), std::move(videos));
+        return;
+    }
+    const auto boundary = s.submittedEnd + lead;
+    if (audioChanged)
+        audio.replacePlan(plan, std::move(sources), boundary, requestedGeneration);
+    if (end != plan->timelineEnd)
+    {
+        end = plan->timelineEnd;
+        send({Kind::length, requestedGeneration, 0, 0});
+    }
+    if (videoChanged) pendingVideo = VideoChange{boundary, std::move(videos)};
 }
 void TimelineTransport::scrub(Sample sample, bool released, std::int64_t now)
 {
@@ -178,6 +208,7 @@ void TimelineTransport::processOutput(const BlockStamp& stamp, float* l, float* 
             else if (command.kind == Kind::ready) rt.state = TransportState::ready;
             else if (command.kind == Kind::pause) rt.state = TransportState::paused;
             else if (command.kind == Kind::stopped) rt.state = TransportState::stopped;
+            else if (command.kind == Kind::length) rtEnd = command.timelineEnd;
             else rt.state = TransportState::failed;
         }
     }
@@ -283,8 +314,12 @@ void TimelineTransport::service(TimelineAudioRenderer& audio, VideoPlaybackEngin
             video.handoff(std::move(pendingPlan->videos), requestedSample, requestedGeneration);
             videoGeneration = requestedGeneration; pendingPlan.reset();
         }
-        if (!pendingPlan && requestedGeneration && videoGeneration != requestedGeneration)
-        { video.seek(requestedSample, requestedGeneration); videoGeneration = requestedGeneration; }
+        if (!pendingPlan && videoGeneration < requestedGeneration)
+        {
+            if (pendingVideo) { video.handoff(std::move(pendingVideo->clips), requestedSample, requestedGeneration); pendingVideo.reset(); }
+            else video.seek(requestedSample, requestedGeneration);
+            videoGeneration = requestedGeneration;
+        }
         if (s.state == TransportState::preparing && s.generation == requestedGeneration)
         {
             if (preparingGeneration != s.generation)
@@ -315,7 +350,13 @@ void TimelineTransport::service(TimelineAudioRenderer& audio, VideoPlaybackEngin
         if (s.generation != requestedGeneration || s.state == TransportState::preparing) cursor = requestedSample;
         const bool advancing = s.generation == requestedGeneration && (s.state == TransportState::playing
             || s.state == TransportState::draining || s.state == TransportState::buffering);
-        if (!pendingPlan && requestedGeneration) video.requestFrames(cursor, requestedGeneration, advancing);
+        if (pendingVideo && cursor >= pendingVideo->boundary)
+        {
+            video.handoff(std::move(pendingVideo->clips), cursor, videoGeneration + 1);
+            ++videoGeneration;
+            pendingVideo.reset();
+        }
+        if (!pendingPlan && requestedGeneration) video.requestFrames(cursor, videoGeneration, advancing);
     }
     catch (const std::exception& e)
     {

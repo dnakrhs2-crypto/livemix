@@ -75,6 +75,7 @@ struct ShortcutExceptionTestAccess
         std::promise<MainComponent::FileResult> promise; main.fileWork = promise.get_future(); promise.set_exception(error);
     }
     static bool filePending(MainComponent& main) { return main.fileWork.valid(); }
+    static juce::TextButton& retryButton(MainComponent& main) { return main.retryButton; }
     static void persist(MainComponent& main) { main.persistSettings(); }
     static bool settingsPending(MainComponent& main) { return main.settingsWork.valid() || main.settingsPending; }
     static void failSettings(MainComponent& main, std::exception_ptr error)
@@ -279,8 +280,16 @@ int runShortcutExceptionTests()
         // a timeline with content and the cursor at its start.
         recorder_audio_fixture::Fixture source(8000); auto project = source.project;
         project.tracks.erase(project.tracks.begin(), project.tracks.begin() + 2);
-        MainFixture f; require(f.document.adopt(project, f.folder.root.getChildFile("project.recorder"), {}).wasOk(), "Existing timeline fixture");
+        MainFixture f; require(f.document.adopt(project, source.root.getChildFile("project.recorder"), {}).wasOk(), "Existing timeline fixture");
         f.session.projectChanged(); f.session.scrub(0, true);
+        require(f.main.routeShortcut(space, &f.main) && !f.session.playing(), "Offline Space left playback pending");
+        Access::releaseKey(f.main);
+        Access::openAudio(f.session, 48000);
+        require(f.main.routeShortcut(space, &f.main) && !f.session.playing() && f.session.playhead() == 0,
+                "Mismatched playback rate left Space pending or changed the cursor");
+        Access::releaseKey(f.main);
+        require(f.session.audioEngine().closeDevice().wasOk(), "Close mismatched synthetic device");
+        Access::openAudio(f.session);
         require(f.main.routeShortcut(space, &f.main) && f.session.playing(), "Idle Space did not request playback");
         require(f.main.routeShortcut(space, &f.main) && f.session.playing(), "Held Space toggled playback twice");
         Access::releaseKey(f.main);
@@ -365,6 +374,11 @@ int runShortcutExceptionTests()
         const auto& queued = Access::queuedMarkers(f.main);
         require(queued.size() == 1 && queued[0].sample == at && queued[0].name == name && queued[0].colour == "#2bb5b5", "Live marker lost request time, name or colour");
         require(f.document.getProject().markers.empty(), "Live marker published before placement");
+        Access::markerButton(f.main);
+        auto* next = Access::marker(f.main);
+        require(next && next->getTextEditorContents("markerName") == ko("마커 2"), "Live marker number ignored a confirmed marker");
+        next->triggerButtonClick(ko("취소"));
+        until([&] { pump(); return Access::marker(f.main) == nullptr; });
         f.finish(); Access::tick(f.main);
         require(f.document.getProject().markers.size() == 1 && f.document.getProject().markers[0].sample == at
             && f.document.getProject().markers[0].name == name && f.document.getProject().markers[0].colour == "#2bb5b5", "Placed take lost the named marker or colour");
@@ -399,6 +413,56 @@ int runShortcutExceptionTests()
         }
         require(Access::recordView(f.main).stopButton.getTooltip() == ko("녹화 정지 · spacebar"), "Stop tooltip encoding/default");
         require(RecorderUpdater::aboutText().startsWith(juce::String::fromUTF8(RECORDER_DISPLAY_NAME)), "About identity encoding");
+    });
+    suite.test("New project saves edits made after the form opened", []
+    {
+        MainFixture f; f.main.initialiseProject({}, false, false);
+        const auto settle = [&] { until([&] { Access::tick(f.main); pump(); return !Access::filePending(f.main); }); };
+        f.main.createProject("First", f.folder.root.getChildFile("first"), 30); settle();
+        const auto first = f.document.getFile();
+        require(first.existsAsFile(), "First project was not created");
+        Access::newProject(f.main);
+        auto& form = Access::projectForm(f.main);
+        const auto second = f.folder.root.getChildFile("second");
+        form.folder.setText(second.getFullPathName());
+        require(f.document.performEdit("Rename", [](EditState& e) { e.name = "Before switch"; }).wasOk(), "Edit while form is open");
+        form.create.onClick(); settle();
+        RecorderProject saved;
+        require(f.document.getFile() == second.getChildFile("project.recorder")
+                && RecorderSerializer::readCheckpoint(first, saved, nullptr, false).wasOk()
+                && saved.name == "Before switch", "New project discarded an edit to its predecessor");
+    });
+    suite.test("Failed save keeps the document and history, then close can retry after the backup conflict is resolved", []
+    {
+        MainFixture f; f.main.initialiseProject({}, false, false);
+        const auto tick = [&] { Access::tick(f.main); pump(); };
+        f.main.createProject("First", f.folder.root.getChildFile("first"), 30);
+        until([&] { tick(); return !Access::filePending(f.main); });
+        const auto first = f.document.getFile();
+        require(first.existsAsFile(), "Create saved project");
+        const auto backup = first.getSiblingFile("project.recorder.bak");
+        RecorderProject other;
+        require(RecorderSerializer::writeCheckpoint(backup, other).wasOk(), "Prepare a backup for a different project");
+        Marker marker; marker.sample = 12000;
+        require(f.document.addMarker(marker).wasOk(), "Add marker before switch");
+        const auto before = f.document.snapshot();
+        const auto second = f.folder.root.getChildFile("second");
+        f.main.createProject("Second", second, 30);
+        until([&] { tick(); return !Access::filePending(f.main); });
+        require(!second.exists() && f.document.snapshot() == before && f.document.isDirty()
+            && f.document.getHistory().undoDepth() == 1 && f.document.getError().isNotEmpty(), "Switched after failed save");
+        bool closed = false;
+        f.main.requestClose([&] { closed = true; });
+        auto& retry = Access::retryButton(f.main);
+        until([&] { tick(); return closed || (!Access::filePending(f.main) && retry.isVisible()); });
+        RecorderProject saved;
+        require(!closed && RecorderSerializer::readCheckpoint(backup, saved, nullptr, false).wasOk()
+                && saved.projectId == other.projectId, "Overwrote another project's backup");
+        require(backup.deleteFile(), "Remove the conflicting test backup");
+        retry.onClick();
+        until([&] { tick(); return closed; });
+        require(RecorderSerializer::readCheckpoint(first, saved, nullptr, false).wasOk()
+                && saved.markers.size() == 1 && saved.markers[0].markerId == marker.markerId, "Save retry lost the pending marker");
     });
     suite.test("Failed recent startup opens a form with existing parent folder; suppressed modes stay quiet", []
     {
@@ -646,6 +710,45 @@ int runShortcutExceptionTests()
         until([&] { Access::tick(f.main); return !f.document.isDirty(); });
         RecorderProject reloaded;
         require(RecorderSerializer::readCheckpoint(file, reloaded).wasOk() && reloaded.markers.size() == 1 && reloaded.markers[0].name == "saved-by-ctrl-s", "Ctrl+S did not write the edit to disk");
+    });
+    suite.test("Project menu saves during export and Ctrl+S saves during playback preparation", []
+    {
+        recorder_audio_fixture::Fixture source(8000);
+        auto project = source.project;
+        project.tracks.erase(project.tracks.begin(), project.tracks.begin() + 2); // audio-only playback
+        MainFixture f;
+        const auto file = source.root.getChildFile("project.recorder");
+        require(f.document.adopt(project, file, {}).wasOk() && f.document.saveCheckpoint(file).wasOk(), "Audio project");
+        f.main.addToDesktop(juce::ComponentPeer::windowIsTemporary);
+        f.main.setVisible(true);
+        require(f.session.beginExclusive(RecorderLifecycle::exporting).wasOk(), "Start export activity");
+        Marker first; first.name = "menu";
+        require(f.document.addMarker(first).wasOk(), "Edit during export");
+        Access::refresh(f.main);
+        auto& button = Access::recordView(f.main).projectButton;
+        require(button.isEnabled(), "Project menu disabled during export");
+        button.onClick();
+        auto* menu = juce::Component::getCurrentlyModalComponent();
+        require(menu, "Missing project menu");
+        juce::AccessibilityHandler* save = nullptr;
+        for (auto* item : menu->getChildren())
+            if (auto* h = item->getAccessibilityHandler(); h && h->getTitle().startsWith(ko("저장 ("))) save = h;
+        require(save && save->getActions().invoke(juce::AccessibilityActionType::press), "Save menu item unavailable");
+        until([&] { pump(); return Access::filePending(f.main); });
+        until([&] { Access::tick(f.main); return !Access::filePending(f.main); });
+        RecorderProject saved;
+        require(f.session.busy() && !f.document.isDirty() && RecorderSerializer::readCheckpoint(file, saved).wasOk()
+                && saved.markers.size() == 1 && saved.markers[0].name == first.name, "Menu save must finish during export");
+        f.session.endExclusive(RecorderLifecycle::exporting);
+
+        Marker second; second.name = "preparing";
+        require(f.document.addMarker(second).wasOk(), "Edit before playback");
+        Access::openAudio(f.session); f.session.enterTimeline(true);
+        require(f.session.busy() && f.main.routeShortcut(juce::KeyPress('S', juce::ModifierKeys::ctrlModifier, 0), &f.main)
+                && Access::filePending(f.main), "Ctrl+S must submit while playback is being prepared");
+        until([&] { Access::tick(f.main); return !Access::filePending(f.main) && !f.session.busy(); });
+        require(f.session.showingPlayback() && !f.document.isDirty() && RecorderSerializer::readCheckpoint(file, saved).wasOk()
+                && saved.markers.size() == 2 && saved.markers[1].name == second.name, "Playback preparation and save must both finish");
     });
     suite.test("A crashing test process exits with the exception code, reports the test and shows no dialog", []
     {

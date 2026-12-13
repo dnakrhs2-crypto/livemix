@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "storage/RecoveryScanner.h"
 #include "ShortcutSettingsPanel.h"
 #include <algorithm>
 
@@ -8,7 +9,9 @@ namespace
 {
 juce::Result projectFolderStatus(const juce::File& folder)
 {
-    return folder.getChildFile(ProductIdentity::projectFileName()).exists() || folder.getChildFile("media").exists() || folder.getChildFile("journal").exists()
+    const auto name = ProductIdentity::projectFileName();
+    return folder.getChildFile(name).exists() || folder.getChildFile(name + ".bak").exists()
+        || folder.getChildFile("media").exists() || folder.getChildFile("journal").exists() || folder.getChildFile("recovery").exists()
         ? juce::Result::fail(ko("이미 프로젝트 자료가 있는 폴더입니다. 새 폴더를 선택하세요.")) : juce::Result::ok();
 }
 class MarkerPrompt final : public juce::AlertWindow
@@ -98,7 +101,7 @@ void MainComponent::promptMarker()
         || (settingsWindow && settingsWindow->isVisible()) || (projectWindow && projectWindow->isVisible())
         || (!session.recording() && document.isRecordingStructureLocked())) return;
     const auto at = session.recording() ? session.takeController().placementSample() + session.elapsed() : session.playhead();
-    const auto defaultName = ko("마커 ") + juce::String(document.getProject().markers.size() + 1);
+    const auto defaultName = session.defaultMarkerName();
     const auto project = document.getProject().projectId;
     auto window = std::make_unique<MarkerPrompt>(at, document.getProject().Fs, this);
     window->addTextEditor("markerName", defaultName, ko("이름"));
@@ -146,6 +149,39 @@ void MainComponent::initialiseProject(const juce::File& explicitPath, bool promp
         connectDevicesFromSettings();
     }
 }
+void MainComponent::applyDeviceSettings()
+{
+    if (session.configuring())
+    {
+        setNoticeText(*settingsError, ko("이전 변경을 적용한 뒤 이어서 적용합니다."), NoticeKind::information);
+        return;
+    }
+    // Each tab owns only its device choices. Rebase queued edits on the latest microphone cards and other tab.
+    auto next = settings.get();
+    if (pendingAudio)
+    {
+        next.asioDeviceId = pendingAudio->asioDeviceId;
+        next.preferredSampleRate = pendingAudio->preferredSampleRate;
+        next.bufferSize = pendingAudio->bufferSize;
+        next.physicalInputs = pendingAudio->physicalInputs;
+        next.stereoSlots = pendingAudio->stereoSlots;
+        next.output = pendingAudio->output;
+        next.audioDefaultsApplied = pendingAudio->audioDefaultsApplied;
+    }
+    if (pendingCameras)
+    {
+        next.cameraEnabled = pendingCameras->cameraEnabled;
+        next.cameraDeviceIds = pendingCameras->cameraDeviceIds;
+        next.cameraModes = pendingCameras->cameraModes;
+    }
+    using Devices = RecorderSession::Devices;
+    const auto scope = !pendingCameras ? Devices::audio : !pendingAudio ? Devices::cameras : Devices::all;
+    pendingAudio.reset(); pendingCameras.reset();
+    const auto result = audioPanel->configure(session, std::move(next), settings.get(), scope);
+    setNoticeText(*settingsError, result.failed() ? result.getErrorMessage() : ko("장치를 연결하는 중입니다."),
+                  result.failed() ? NoticeKind::failure : NoticeKind::information);
+    if (result.wasOk()) banner.clear();
+}
 void MainComponent::showSettings()
 {
     if (session.busy() || importBusy() || closeAction) return; session.enterTimeline(false); audioPanel = nullptr; cameraPanel = nullptr; settingsError = nullptr; settingsWindow.reset();
@@ -159,29 +195,26 @@ void MainComponent::showSettings()
     // The audio tab lays out four microphone slots per page (588 px); make them visible without scrolling.
     settingsWindow->centreAroundComponent(this, 720, (std::min)(724, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr
         ? juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea.getHeight() - 60 : 724));
-    const auto configure = [this, content](UserSettings s)
-    {
-        s.shortcuts = settings.get().shortcuts; s.cameraRotation = settings.get().cameraRotation; // the card buttons own rotation
-        if (session.configuring()) { pendingConfigure = s; setNoticeText(content->error, ko("이전 변경을 적용한 뒤 이어서 적용합니다."), NoticeKind::information); return; }
-        const auto result = content->audio.configure(session, s, settings.get()); setNoticeText(content->error, result.failed() ? result.getErrorMessage() : ko("장치를 연결하는 중입니다."), result.failed() ? NoticeKind::failure : NoticeKind::information); if (result.wasOk()) banner.clear();
-    };
-    // Audio edits apply immediately with the saved camera choices, so running previews are left alone.
-    content->audio.onChanged = [configure](UserSettings s) { configure(s); };
+    content->audio.onChanged = [this](UserSettings s) { pendingAudio = std::move(s); applyDeviceSettings(); };
     content->audio.onControlPanel = [this, content]
-    { session.stopPlayback(); const auto result = session.audioEngine().showControlPanel(); if (result.failed()) setNoticeText(content->error, result.getErrorMessage(), NoticeKind::failure); else session.configure(settings.get()); };
-    content->apply.onClick = [this, content, configure]
+    { session.stopPlayback(); const auto result = session.audioEngine().showControlPanel(); if (result.failed()) setNoticeText(content->error, result.getErrorMessage(), NoticeKind::failure); else session.configure(settings.get(), RecorderSession::Devices::audio); };
+    content->apply.onClick = [this, content]
     {
         if (content->tabs.getCurrentTabIndex() == 2)
         {
             const auto next = content->shortcuts.read(settings.get()); const auto result = settings.set(next);
             setNoticeText(content->error, result.failed() ? result.getErrorMessage() : ko("단축키를 적용했습니다."), result.failed() ? NoticeKind::failure : NoticeKind::success);
-            if (result.wasOk()) { if (pendingConfigure) pendingConfigure->shortcuts = next.shortcuts; persistSettings(); refreshPending = true; }
+            if (result.wasOk()) { persistSettings(); refreshPending = true; }
             return;
         }
-        const auto s = content->camera.read(content->audio.read(settings.get()));
-        auto result = s.asioDeviceId.isEmpty() ? juce::Result::ok() : validateAudioSettings(s, session.deviceInfo(), document.getProject()); // cameras apply without an ASIO device
-        if (result.wasOk()) result = content->camera.scanning() ? juce::Result::fail(ko("카메라 목록을 확인하는 중입니다.")) : validateCameraSettings(s, content->camera.catalog());
-        if (result.failed()) setNoticeText(content->error, result.getErrorMessage(), NoticeKind::failure); else configure(s);
+        const bool cameraTab = content->tabs.getCurrentTabIndex() == 1;
+        const auto s = cameraTab ? content->camera.read(settings.get()) : content->audio.read(settings.get());
+        const auto result = cameraTab
+            ? (content->camera.scanning() ? juce::Result::fail(ko("카메라 목록을 확인하는 중입니다.")) : validateCameraSettings(s, content->camera.catalog()))
+            : validateAudioSettings(s, session.deviceInfo(), document.getProject());
+        if (result.failed()) { setNoticeText(content->error, result.getErrorMessage(), NoticeKind::failure); return; }
+        (cameraTab ? pendingCameras : pendingAudio) = s;
+        applyDeviceSettings();
     };
     content->close.onClick = [this] { settingsWindow->closeButtonPressed(); }; settingsWindow->setVisible(true); styleRecorderWindow(*settingsWindow);
     if (auto* device = content->audio.findChildWithID("audioDevice"); device && device->isEnabled()) device->grabKeyboardFocus();
@@ -219,7 +252,13 @@ void MainComponent::beforeSwitch(std::function<void()> action)
 {
     if (session.busy() || fileWork.valid() || importBusy() || closeAction) { showError(ko("녹화·오디오 불러오기와 저장이 끝난 뒤 프로젝트를 변경하세요."), NoticeKind::information); return; }
     dismissMarkerPrompt();
-    session.stopPlayback(); if (document.isDirty() && document.getFile() != juce::File()) { afterSave = std::move(action); saveProject(); } else action();
+    session.stopPlayback();
+    if (document.isDirty() && document.getFile() != juce::File())
+    {
+        afterSave = std::move(action);
+        saveProject();
+    }
+    else action();
 }
 void MainComponent::projectMenu()
 {
@@ -237,13 +276,19 @@ void MainComponent::createProject(const juce::String& name, const juce::File& fo
 {
     if (session.busy() || fileWork.valid() || importBusy() || closeAction) return; const auto path = folder.getFullPathName();
     if (name.trim().isEmpty() || path.startsWith("\\\\") || path.startsWith("//") || (fps != 30 && fps != 60)) { showError(ko("프로젝트 이름·로컬 폴더·프레임레이트를 확인하세요.")); return; }
-    FileResult context; context.opening = true; context.file = folder.getChildFile(ProductIdentity::projectFileName());
-    startFileWork(context, [name, folder, fps]
+    // A modeless new-project form can outlive edits to the current project.
+    beforeSwitch([this, name, folder, fps]
     {
-        FileResult r; r.opening = true; r.file = folder.getChildFile(ProductIdentity::projectFileName()); r.loaded.name = name; r.loaded.fps = {fps, 1};
-        r.result = projectFolderStatus(folder);
-        if (r.result.wasOk()) r.result = RecorderSerializer::writeCheckpoint(r.file, r.loaded); return r;
-    }); refreshPending = true;
+        FileResult context; context.opening = true; context.file = folder.getChildFile(ProductIdentity::projectFileName());
+        startFileWork(context, [context, name, folder, fps]() mutable
+        {
+            context.loaded.name = name; context.loaded.fps = {fps, 1};
+            context.result = projectFolderStatus(folder);
+            if (context.result.wasOk()) context.result = RecorderSerializer::writeCheckpoint(context.file, context.loaded, context.info);
+            return context;
+        });
+        refreshPending = true;
+    });
 }
 void MainComponent::chooseOpen()
 {
@@ -252,28 +297,60 @@ void MainComponent::chooseOpen()
 }
 void MainComponent::openProject(const juce::File& path)
 {
-    beforeSwitch([this, path]
+    openProjectFile(path, false);
+}
+void MainComponent::openProjectFile(const juce::File& path, bool retry)
+{
+    // Media, both journals and the recovery commits belong to one project
+    // per folder. A copied .recorder cannot safely share that history.
+    if (path != path.getParentDirectory().getChildFile(ProductIdentity::projectFileName()))
+    {
+        showError(ko("저장한 프로젝트를 읽을 수 없습니다.") + " " + ko("프로젝트 열기") + " · " + ProductIdentity::projectFileName());
+        return;
+    }
+    beforeSwitch([this, path, retry]
     {
         if (projectWindow) projectWindow->setVisible(false);
-        FileResult context; context.opening = true; context.file = path;
-        startFileWork(context, [context, recentStartup = promptAfterStartupOpen]() mutable
+        if (path == document.getFile())
         {
-            context.result = RecorderSerializer::readCheckpoint(context.file, context.loaded, &context.info);
+            // RecoveryScanner needs the same exclusive project writer lock.
+            const auto stopped = stopJournal();
+            if (stopped.failed()) { attachJournal(); showError(stopped.getErrorMessage()); return; }
+        }
+        session.lifecycleState()->set(RecorderLifecycle::recovering, true);
+        session.lifecycleState()->invalidate();
+        banner.clear();
+        FileResult context; context.opening = true; context.file = path; context.retry = retry;
+        if (!startFileWork(context, [context, recentStartup = promptAfterStartupOpen]() mutable
+        {
             const auto folder = context.file.getParentDirectory();
-            // A missing recent project in an unused folder has nothing to recover.
-            // Scanning it would create journal/locks and make that empty parent fail the new-project check.
-            context.recovered = recentStartup && context.result.failed() && !context.file.exists() && projectFolderStatus(folder).wasOk()
-                && !context.file.getSiblingFile(context.file.getFileName() + ".bak").exists()
-                && !folder.getChildFile(ProductIdentity::projectFileName() + ".bak").exists() && !folder.getChildFile("recovery").exists();
+            // Scanning an empty recent folder would create locks and prevent its reuse.
+            if (recentStartup && projectFolderStatus(folder).wasOk())
+            {
+                context.result = juce::Result::fail(ko("저장한 프로젝트를 읽을 수 없습니다."));
+                return context;
+            }
+            RecoveryReport recovered;
+            context.result = RecoveryScanner().run(folder, recovered);
+            if (context.result.wasOk())
+            {
+                context.loaded = std::move(recovered.project); context.info = recovered.checkpointInfo;
+                const bool repaired = recovered.usedBackup || recovered.replayedEdits || recovered.registryCommits
+                    || recovered.changedTakes || recovered.addedClips || recovered.ignoredEditTail || recovered.ignoredTakeTail
+                    || recovered.checkpoint.isAChildOf(folder.getChildFile("recovery"));
+                if (repaired) context.info.recoveryMessage = recorderFaultText(RecorderFault::recovery);
+            }
             return context;
-        }); refreshPending = true;
+        })) attachJournal();
+        refreshPending = true;
     });
 }
-void MainComponent::saveProject() { if (document.getFile() == juce::File()) newProjectDialog(); else saveTo(document.getFile()); }
-void MainComponent::saveTo(const juce::File& path)
+void MainComponent::saveProject()
 {
-    if (fileWork.valid() || importBusy() || session.busy()) return; const auto snapshot = document.snapshot();
-    FileResult context; context.file = path; context.written = snapshot;
-    startFileWork(context, [context]() mutable { context.result = RecorderSerializer::writeCheckpoint(context.file, *context.written); return context; }); refreshPending = true;
+    if (fileWork.valid() || importBusy() || !session.canSaveDocument()) return;
+    const auto& path = document.getFile();
+    if (path == juce::File()) { newProjectDialog(); return; }
+    FileResult context; context.file = path; context.written = document.snapshot();
+    startFileWork(context, [context, save = document.checkpointWriter(path)]() mutable { context.result = save(); return context; }); refreshPending = true;
 }
 }

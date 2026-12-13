@@ -66,7 +66,7 @@ void ClockMapper::reset(ClockEpochReason reason)
 {
     beginEpoch(reason, previous);
 }
-bool ClockMapper::observe(const BlockStamp& s)
+bool ClockMapper::observe(const BlockStamp& s, std::int64_t fallbackOrigin)
 {
     ++blocks;
     if (s.callbackQpc <= 0 || !s.numSamples || s.numSamples > 262144 || s.bufferIndex < 0 || s.bufferIndex > 1
@@ -103,9 +103,9 @@ bool ClockMapper::observe(const BlockStamp& s)
     if (!havePrevious)
     {
         state.epochStartQpc = s.callbackQpc;
-        // Fallback has a declared local origin of zero. A valid position can
-        // anchor that origin, but subsequent coordinates use ONLY numSamples.
-        accumulated = (s.flags & samplePositionValid) ? s.samplePosition : 0;
+        // A new fit need not mean a new recording sample axis. Only the
+        // first block uses this anchor, then we accumulate actual block sizes.
+        accumulated = (s.flags & samplePositionValid) ? s.samplePosition : fallbackOrigin;
     }
     else if (const auto next = add(accumulated, previous.numSamples)) accumulated = *next;
     else { ++invalid; beginEpoch(ClockEpochReason::invalidStamp, s); return false; }

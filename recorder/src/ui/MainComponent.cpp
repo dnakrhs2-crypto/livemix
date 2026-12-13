@@ -1,6 +1,5 @@
 #include "MainComponent.h"
 #include "app/RecorderUpdater.h"
-#include "storage/RecoveryScanner.h"
 #include "storage/IoHealth.h"
 #include "ExportDialog.h"
 #include "ShortcutSettingsPanel.h"
@@ -51,16 +50,11 @@ MainComponent::MainComponent(RecorderDocument& d, RecorderSettings& s, TakeContr
     {
         auto applied = s; applied.shortcuts = settings.get().shortcuts;
         settings.set(applied); persistSettings(); if (result.failed()) showError(result.getErrorMessage()); else banner.clear();
-        if (audioPanel && !pendingConfigure) { audioPanel->setSettings(s); audioPanel->setDeviceInfo(session.deviceInfo()); } // a queued edit keeps the user's latest choices on screen
+        if (audioPanel && !pendingAudio) { audioPanel->setSettings(applied); audioPanel->setDeviceInfo(session.deviceInfo()); }
         if (cameraPanel) cameraPanel->setSettings(s);
         if (settingsError) setNoticeText(*settingsError, result.wasOk() ? ko("설정을 적용했습니다.") : result.getErrorMessage(), result.wasOk() ? NoticeKind::success : NoticeKind::failure);
         refreshPending = true;
-        if (pendingConfigure)
-        {
-            const auto next = *pendingConfigure; pendingConfigure.reset();
-            const auto queued = audioPanel ? audioPanel->configure(session, next, s) : session.configure(next);
-            if (settingsError) setNoticeText(*settingsError, queued.failed() ? queued.getErrorMessage() : ko("장치를 연결하는 중입니다."), queued.failed() ? NoticeKind::failure : NoticeKind::information);
-        }
+        if (pendingAudio || pendingCameras) applyDeviceSettings();
     };
     session.onPeaks = [this](const Id& id, auto peaks, unsigned channel) { timelineView.setPeaks(id, peaks, channel); };
     session.onLoadedPeaks = [this](const Id& id, auto peaks, unsigned channel) { timelineView.setLoadedPeaks(id, std::move(peaks), channel); };
@@ -69,7 +63,7 @@ MainComponent::MainComponent(RecorderDocument& d, RecorderSettings& s, TakeContr
         if (markerWindow && markerProject != document.getProject().projectId) dismissMarkerPrompt();
         refreshPending = true; publishLifecycle();
     };
-    exportDialog = std::make_unique<ExportDialog>(document, session, recordView.exportButton, [this](const juce::String& text) { showError(text, NoticeKind::information); });
+    exportDialog = std::make_unique<ExportDialog>(timelineView.edits, session, recordView.exportButton, [this](const juce::String& text) { showError(text, NoticeKind::information); });
     exportDialog->onShortcut = [this](const juce::KeyPress& key, juce::Component* origin) { return routeShortcut(key, origin); };
     aboutButton.setButtonText(ko("앱 정보")); updateButton.setButtonText(ko("업데이트")); retryButton.setButtonText(ko("마무리 재시도"));
     for (auto* button : {&aboutButton, &updateButton, &retryButton})
@@ -104,6 +98,11 @@ MainComponent::~MainComponent()
     {
         const auto saved = document.saveCheckpoint(document.getFile());
         if (saved.failed()) { juce::Logger::writeToLog(saved.getErrorMessage()); if (auto* app = juce::JUCEApplication::getInstance()) app->setApplicationReturnValue(1); }
+    }
+    if (const auto stopped = stopJournal(); stopped.failed())
+    {
+        juce::Logger::writeToLog(stopped.getErrorMessage());
+        if (auto* app = juce::JUCEApplication::getInstance()) app->setApplicationReturnValue(1);
     }
     if (settingsWork.valid()) try { const auto r = settingsWork.get(); if (r.failed()) juce::Logger::writeToLog(r.getErrorMessage()); }
     catch (const std::exception& e) { juce::Logger::writeToLog(juce::String::fromUTF8(e.what())); }
@@ -204,13 +203,16 @@ void MainComponent::stopClicked()
 void MainComponent::latestClicked() { setTimeline(true); session.play(true); timelineView.reveal(session.takeController().placementSample()); refresh(); }
 void MainComponent::refresh()
 {
-    auto ui = mapUiState(document.getProject(), settings.get(), session.takeController().state(), document.isRecordingStructureLocked(), session.configuring() || fileWork.valid() || importBusy(), session.deviceInfo().sampleRate != 0, session.cameraReady(0));
+    auto ui = mapUiState(document.getProject(), settings.get(), session.takeController().state(), document.isRecordingStructureLocked(), session.configuring() || fileWork.valid() || importBusy(), session.playbackDeviceReady(), session.cameraReady(0));
     ui.canRecord = !fileWork.valid() && !importBusy() && session.readyToRecord();
     audioImporter.setRecordingActive(session.recording() || document.isRecordingStructureLocked()
         || (session.lifecycleState()->snapshot() & RecorderLifecycle::finalizing));
     recordView.importButton.setEnabled(canImportAudio());
     recordView.importButton.setTooltip(ko("WAV · MP3 · M4A · AAC / 모노 · 스테레오 · 타임라인: 요청 시 재생헤드, 녹화 화면: 타임라인 끝"));
     const auto& take = session.takeController();
+    ui.cameraRecording = {take.cameraRecording(0), take.cameraRecording(1)};
+    const auto [takeWarning, liveInputLoss] = take.state() == TakeController::State::done ? TakeController::Warning{} : take.warningInfo();
+    const bool needsReopen = session.audioNeedsReopen();
     const auto audioFault = session.configuring() || closeAction ? RecorderAudioEngine::Error::none : session.audioEngine().error();
     using E = RecorderAudioEngine::Error;
     const auto originalFailure = audioFault == E::writeFailed ? recorderFaultText(RecorderFault::storageWrite)
@@ -219,24 +221,32 @@ void MainComponent::refresh()
         : audioFault == E::asioReset ? recorderFaultText(RecorderFault::audioReset)
         : audioFault != E::none && audioFault != E::cancelled ? recorderFaultText(RecorderFault::audioInput) : juce::String();
     auto message = originalFailure.isNotEmpty() ? originalFailure : document.getError().isNotEmpty() ? recorderFaultText(RecorderFault::save) + " " + document.getError()
+        : liveInputLoss ? takeWarning
         : session.error.isNotEmpty() ? session.error : banner.isNotEmpty() ? banner : session.notice.isNotEmpty() ? session.notice
-        : take.warning().isNotEmpty() ? take.warning() : document.getRecoveryMessage();
-    const auto messageKind = originalFailure.isNotEmpty() || document.getError().isNotEmpty() || session.error.isNotEmpty() || exceptionBanner.isNotEmpty()
+        : takeWarning.isNotEmpty() ? takeWarning : document.getRecoveryMessage();
+    const auto messageKind = originalFailure.isNotEmpty() || needsReopen || document.getError().isNotEmpty() || liveInputLoss
+        || session.error.isNotEmpty() || exceptionBanner.isNotEmpty()
         ? NoticeKind::failure : banner.isNotEmpty() ? bannerKind
         : session.notice.isNotEmpty() ? NoticeKind::information
-        : take.warning().isNotEmpty() ? (take.state() == TakeController::State::partialFailure ? NoticeKind::failure : NoticeKind::information)
+        : takeWarning.isNotEmpty() ? (take.state() == TakeController::State::partialFailure ? NoticeKind::failure : NoticeKind::information)
         : document.getRecoveryMessage().isNotEmpty() ? NoticeKind::success : NoticeKind::information;
     const auto delayed = recorderFaultText(RecorderFault::processingDelay);
+    if (needsReopen && !closeAction && originalFailure.isEmpty())
+        message = ko("ASIO 장치를 다시 연결하세요.") + " " + ko("설정에서 적용을 누르세요.")
+            + (message.isEmpty() ? juce::String() : ko(" · ") + message);
     if (document.getFile() == juce::File() && !closeAction)
         message = ko("프로젝트 > 새 프로젝트에서 저장할 폴더를 선택하세요.")
             + (message.isNotEmpty() ? ko(" · ") + message : juce::String());
     if (exceptionBanner.isNotEmpty()) message = exceptionBanner + (message.isNotEmpty() ? ko(" · ") + message : juce::String());
     if (session.notice == delayed && !message.contains(delayed)) message = delayed + " · " + message;
-    const auto takeStatus = session.takeController().statusText();
-    const auto status = importBusy() ? ko("오디오 불러오는 중") : session.takeController().state() == TakeController::State::idle ? (fileWork.valid() ? ko("저장 중") : document.getStatusText()) : takeStatus;
+    const auto takeStatus = take.statusText();
+    const bool showDocument = take.state() == TakeController::State::idle
+        || (take.state() == TakeController::State::done && (document.isDirty() || document.getError().isNotEmpty() || fileWork.valid()));
+    const auto status = importBusy() ? ko("오디오 불러오는 중") : !showDocument ? takeStatus
+        : fileWork.valid() ? ko("저장 중") : document.getStatusText();
     const auto& device = session.deviceInfo();
     const juce::String footerText[] = {
-        device.name.isEmpty() ? ko("ASIO · 장치 연결 안 됨") : ko("ASIO · ") + device.name + ko(" · ")
+        needsReopen || device.name.isEmpty() ? ko("ASIO · 장치 연결 안 됨") : ko("ASIO · ") + device.name + ko(" · ")
             + juce::String(double(device.sampleRate) / 1000, device.sampleRate % 1000 ? 1 : 0) + ko(" kHz · ") + juce::String(device.bufferFrames),
         session.cameraCaption(0), session.cameraCaption(1), ui.live ? ko("녹화 중") : takeStatus};
     bool footerChanged = footerLive != session.recording(); footerLive = session.recording(); // the state pill outline follows the recording state
@@ -256,22 +266,29 @@ void MainComponent::refresh()
     timelineView.setShortcuts(shortcuts);
     timelineView.transport.play.setTooltip(ko("재생 / 정지 · ") + shortcuts[RecorderCommand::playStop]);
     retryButton.setButtonText(closeAction ? ko("저장 재시도") : ko("마무리 재시도"));
-    retryButton.setVisible((message.contains(ko("MP4 마무리 실패")) || take.state() == TakeController::State::partialFailure || (closeAction && closeCommitRequested)) && !session.busy() && !fileWork.valid());
+    const bool retryTake = take.state() == TakeController::State::partialFailure && !take.inputLossOnly();
+    retryButton.setVisible((message.contains(ko("MP4 마무리 실패")) || retryTake || (closeAction && closeCommitRequested)) && !session.busy() && !fileWork.valid());
     if (closeAction) { recordView.setEnabled(false); timelineView.setEnabled(false); }
     if (settingsWindow) settingsWindow->getContentComponent()->setEnabled(!session.recording()); // edits made while applying are queued
-    if (audioPanel) audioPanel->setBusy(session.configuring());
+    if (audioPanel) audioPanel->setBusy(session.configuring(), needsReopen);
     for (unsigned i = 0; i < 2; ++i)
     {
         const bool enabled = settings.get().cameraEnabled[i]; bool hasPlayback = false;
         if (session.showingPlayback()) for (const auto& track : document.getProject().tracks) if (track.kind == (i ? TrackKind::cam2 : TrackKind::cam1) && !track.clips.items().empty()) hasPlayback = true;
-        recordView.setCamera(i, session.cameraCaption(i), i && !enabled && !hasPlayback ? ko("캠2 사용 안 함 · 설정에서 연결")
-            : session.showingPlayback() ? ko("영상 없음") : ko("카메라 연결 준비 전"), session.showingPlayback() ? hasPlayback : session.cameraReady(i));
+        const auto camera = session.cameraStatus(i);
+        auto placeholder = ko("카메라 연결 준비 전");
+        if (!enabled && !hasPlayback) placeholder = ko(i ? "캠2 사용 안 함 · 설정에서 연결" : "사용 안 함");
+        else if (session.showingPlayback()) placeholder = ko("영상 없음");
+        else if (camera == CameraSlotStatus::disconnected) placeholder = ko(i ? "캠2 연결 끊김" : "캠1 연결 안 됨 · 설정에서 연결");
+        else if (camera == CameraSlotStatus::missing && !session.configuring() && settings.get().cameraDeviceIds[i].isNotEmpty())
+            placeholder = ko("저장된 카메라 · 연결 안 됨");
+        recordView.setCamera(i, session.cameraCaption(i), placeholder, session.showingPlayback() ? hasPlayback : camera == CameraSlotStatus::ready);
     }
     if (!session.configuring() && !closeAction) recordView.updateMeters(session.audioEngine().inputPeaks());
     timelineView.setRecordingPreview(ui.live, take.placementSample(), session.elapsed(),
-        {{session.cameraReady(0), session.cameraReady(1)}, ui.live ? session.audioEngine().armedMicrophones() : std::vector<unsigned>{}}, settings.get());
+        {ui.cameraRecording, ui.live ? session.audioEngine().armedMicrophones() : std::vector<unsigned>{}}, settings.get());
     timelineView.refresh(ui.structureLocked, session.recording() ? session.takeController().placementSample() + session.elapsed() : session.playhead(), takeStatus == ko("대기") ? juce::String() : takeStatus);
-    timelineView.transport.setState(ui.canTransport, session.playing(), session.playhead(), document.getProject().Fs);
+    timelineView.transport.setState(ui.canTransport, ui.canPlay && !session.playing(), session.playhead(), document.getProject().Fs);
     timelineView.setVisible(timeline); resized(); refreshPending = false;
 }
 bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component* origin)
@@ -301,7 +318,7 @@ bool MainComponent::routeShortcut(const juce::KeyPress& key, juce::Component* or
             if (!session.recording() && !fileWork.valid()) { if (session.playing()) session.stopPlayback(); else { if (!timeline) setTimeline(true); session.play(); } } break;
         case RecorderCommand::split: if (timeline && !fileWork.valid() && timelineView.edits.enabled(TimelineAction::split)) timelineView.invoke(TimelineAction::split); break;
         case RecorderCommand::marker: promptMarker(); break;
-        case RecorderCommand::saveProject: if (!session.busy() && !fileWork.valid()) saveProject(); break; // same path as the File menu
+        case RecorderCommand::saveProject: saveProject(); break;
         default: break;
     }
     refreshPending = true; return true;
@@ -345,13 +362,27 @@ bool MainComponent::startFileWork(FileResult context, std::function<FileResult()
     session.lifecycleState()->end(RecorderLifecycle::recovering);
     pendingFile = {}; afterSave = {}; closeCommitRequested = bool(closeAction); publishLifecycle(); return false;
 }
+void MainComponent::attachJournal()
+{
+    if (editJournal || document.getFile() == juce::File()) return;
+    editJournal = std::make_unique<EditJournalWorker>(document.getFile().getParentDirectory(), document.snapshot(), document.checkpointInfo());
+    // A durable edit log can recover a crash. Keep the project's unsaved
+    // indication until the matching checkpoint has also been published.
+    editJournal->attach(document, true);
+}
+juce::Result MainComponent::stopJournal()
+{
+    if (!editJournal) return juce::Result::ok();
+    const auto stopped = editJournal->shutdown();
+    editJournal.reset();
+    return stopped;
+}
 MainComponent::FileResult MainComponent::collectFileWork()
 {
     auto result = std::move(pendingFile); pendingFile = {};
     try { return fileWork.get(); }
     catch (const std::exception& e) { result.result = juce::Result::fail(juce::String::fromUTF8(e.what())); }
     catch (...) { result.result = juce::Result::fail(ko("알 수 없는 파일 작업 오류")); }
-    result.recovered = true; // a failed worker must not start recovery on incomplete metadata
     return result;
 }
 void MainComponent::requestClose(std::function<void()> action)
@@ -372,6 +403,10 @@ void MainComponent::continueClose()
     if (document.isDirty() && document.getFile() != juce::File()) { saveProject(); closeCommitRequested = true; return; }
     if (document.isDirty() && document.getFile() == juce::File() && document.getProject().activeTimelineEnd() > 0)
     { showError(recorderFaultText(RecorderFault::save)); return; }
+    if (const auto stopped = stopJournal(); stopped.failed())
+    {
+        attachJournal(); showError(stopped.getErrorMessage()); closeCommitRequested = true; return;
+    }
     session.releaseForShutdown(); if (!session.shutdownComplete()) return;
     auto action = std::move(closeAction); closeAction = {}; action();
 }
@@ -389,39 +424,25 @@ void MainComponent::timerCallback()
     if (completed(fileWork))
     {
         auto r = collectFileWork();
-        if (r.opening && !r.recovered && !closeAction)
-        {
-            session.lifecycleState()->set(RecorderLifecycle::recovering, true);
-            session.lifecycleState()->invalidate();
-            banner.clear(); // A scan alone does not mean that anything needed recovery.
-            startFileWork(r, [r]() mutable
-            {
-                RecoveryReport recovered; r.result = RecoveryScanner().run(r.file.getParentDirectory(), recovered); r.recovered = true;
-                if (r.result.wasOk())
-                {
-                    r.loaded = std::move(recovered.project); r.info = recovered.checkpointInfo;
-                    const bool repaired = recovered.usedBackup || recovered.replayedEdits || recovered.registryCommits
-                        || recovered.changedTakes || recovered.addedClips || recovered.ignoredEditTail || recovered.ignoredTakeTail
-                        || recovered.checkpoint.isAChildOf(r.file.getParentDirectory().getChildFile("recovery"));
-                    r.info.recoveryMessage = repaired ? recorderFaultText(RecorderFault::recovery) : juce::String();
-                }
-                return r;
-            });
-            publishLifecycle(); return;
-        }
         session.lifecycleState()->end(RecorderLifecycle::recovering);
         if (r.opening && closeAction) { publishLifecycle(); continueClose(); return; }
+        if (r.opening)
+        {
+            if (r.result.wasOk() && document.hasUnsavedWork())
+                r.result = juce::Result::fail(ko("확인되지 않은 편집이 남아 있습니다. 마지막 저장 이력을 확인하세요."));
+            if (r.result.wasOk()) r.result = stopJournal();
+            if (r.result.wasOk()) r.result = document.adopt(std::move(r.loaded), r.file, r.info, r.retry);
+            attachJournal(); // on failure keep recording edits to the existing document
+        }
         if (r.result.wasOk())
         {
             if (r.opening)
             {
-                const auto result = document.adopt(std::move(r.loaded), r.file, r.info);
-                if (result.failed()) showError(result.getErrorMessage());
-                else { timelineView.clearCaches(); session.projectChanged(); banner.clear(); setTimeline(false); }
+                timelineView.clearCaches(); session.projectChanged(); banner.clear(); setTimeline(false);
             }
             else { document.checkpointFinished(r.written, r.file, r.result); closeCommitRequested = false; }
             settings.rememberProject(r.file); persistSettings();
-            if (afterSave) { auto action = std::move(afterSave); afterSave = {}; action(); }
+            if (afterSave) { auto action = std::move(afterSave); afterSave = {}; beforeSwitch(std::move(action)); }
         }
         else
         {
@@ -509,10 +530,6 @@ void MainComponent::checkForUpdates()
 void MainComponent::retryFinalization()
 {
     if (session.busy() || fileWork.valid() || importBusy() || document.getFile() == juce::File() || closeAction) return;
-    session.stopPlayback(); session.lifecycleState()->invalidate();
-    const auto path = document.getFile();
-    FileResult context; context.opening = true; context.file = path;
-    startFileWork(context, [context] { return context; });
-    publishLifecycle();
+    openProjectFile(document.getFile(), true);
 }
 }

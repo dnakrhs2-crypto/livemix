@@ -56,6 +56,8 @@ struct RecorderAudioEngine::Impl final : juce::AudioIODeviceCallback
         IoHealth ioHealth;
         RecordingJournal journal;
         std::mutex journalMutex;
+        std::mutex markerMutex;
+        std::vector<Marker> pendingMarkers;
         std::unique_ptr<WavTrackWriter> wav;
         std::shared_ptr<PeakCache> peakCache;
         std::unique_ptr<ReferenceMixWriter> reference;
@@ -206,6 +208,17 @@ struct RecorderAudioEngine::Impl final : juce::AudioIODeviceCallback
                     if (!startedJournal && requestStart.load(std::memory_order_acquire) >= 0 && fatal.load() == Error::none)
                         startJournal(requestStart.load());
                     const bool finish = finishing.load(std::memory_order_acquire);
+                    if (startedJournal)
+                    {
+                        // Never hold the UI queue lock across a journal flush.
+                        std::vector<Marker> markers;
+                        { std::lock_guard<std::mutex> lock(markerMutex); markers.swap(pendingMarkers); }
+                        if (!markers.empty())
+                        {
+                            std::lock_guard<std::mutex> lock(journalMutex);
+                            for (const auto& marker : markers) check(journal.appendMarker(config.takeId, marker));
+                        }
+                    }
                     if (finish && startedJournal && !stoppedJournal && nstop.load() >= 0)
                     {
                         std::lock_guard<std::mutex> lock(journalMutex);
@@ -335,7 +348,7 @@ struct RecorderAudioEngine::Impl final : juce::AudioIODeviceCallback
     {
         bridge.drain(); BlockStamp stamp{};
         while (originalClockStamps.pop(stamp))
-            try { robustClock.observe(stamp); } catch (...) { /* bounded extrapolation expires; coordinator aborts */ }
+            try { robustClock.observe(stamp, stamp.samplePosition); } catch (...) { /* bounded extrapolation expires; coordinator aborts */ }
     }
     bool busy() const { return dubbingOutput.load() || (session && !session->journalClosed.load()); }
     void detach()
@@ -394,14 +407,16 @@ struct RecorderAudioEngine::Impl final : juce::AudioIODeviceCallback
     {
         callbacksInFlight.fetch_add(1);
         if (closing.load()) { callbacksInFlight.fetch_sub(1); return; }
-        // Preserve the driver's validity bits for the round-04 quality/epoch
-        // model. The legacy adapter below may synthesize a software position.
-        originalClockStamps.push(stamp);
         auto* take = active.load();
         const bool hadPrevious = haveBlock.load(std::memory_order_relaxed);
         const bool nativePosition = (stamp.flags & samplePositionValid) != 0;
+        // Save the recording cursor in the unused position field, keeping
+        // the driver's validity bits intact for the clock worker's quality
+        // grade. Only the legacy adapter below marks that position valid.
+        if (!nativePosition) stamp.samplePosition = cursor.load();
+        originalClockStamps.push(stamp);
         if (nativePosition) ++nativeClockBlocks;
-        else { stamp.samplePosition = cursor.load(); stamp.flags |= samplePositionValid; ++softwareClockBlocks; }
+        else { stamp.flags |= samplePositionValid; ++softwareClockBlocks; }
         Error boundary = Error::none;
         if (stamp.sampleRate != callbackRate.load()) boundary = Error::sampleRateChanged;
         else if (!stamp.numSamples || stamp.numSamples > callbackBlock.load() || stamp.samplePosition < 0
@@ -804,6 +819,12 @@ juce::Result RecorderAudioEngine::finishCapture(const juce::Uuid& edit)
     if (s->worker.joinable()) s->worker.join();
     if (s->workerError.isNotEmpty()) return juce::Result::fail(s->workerError);
     return s->fatal.load() == Error::none ? juce::Result::ok() : failure("오류로 녹음이 중단되었습니다. 완료된 소재는 보존되었습니다.");
+}
+void RecorderAudioEngine::queueMarker(const Marker& marker)
+{
+    auto& s = *impl->session;
+    std::lock_guard<std::mutex> lock(s.markerMutex);
+    s.pendingMarkers.push_back(marker);
 }
 juce::Result RecorderAudioEngine::finishJournal(bool complete)
 {

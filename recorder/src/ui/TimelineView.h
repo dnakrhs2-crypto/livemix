@@ -86,6 +86,7 @@ private:
         int downRow = -1;
         bool bodyGesture = false; // mouse went down on a clip body: drag = range selection, click = select
     private:
+        const Clip* clipAt(int row, int x, TimelineAction&) const;
         bool pendingClipUnchanged() const;
         void updateDrag();
         void timerCallback() override;
@@ -116,6 +117,7 @@ private:
     {
         RecorderDocument::Snapshot base;
         std::vector<Id> selection, hiddenTracks;
+        SampleRange range;
     };
     EditMenuContext captureEditMenuContext() const;
     juce::PopupMenu createEditMenu() const { return createEditMenu(captureEditMenuContext()); }

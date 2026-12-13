@@ -21,7 +21,8 @@ public:
     explicit RecorderSession(RecorderDocument&, TakeController::VideoFactory = {});
     ~RecorderSession();
     void setHosts(std::array<void*, 2>);
-    juce::Result configure(UserSettings); // completion through onConfigured
+    enum class Devices { all, audio, cameras };
+    juce::Result configure(UserSettings, Devices = Devices::all); // completion through onConfigured
     void enterTimeline(bool);
     juce::Result record();
     juce::Result setCalibrationProfiles(std::vector<CalibrationProfile>); // outside an active take
@@ -32,7 +33,9 @@ public:
     void stopPlayback();
     void goToStart();
     void scrub(Sample, bool released);
+    juce::String defaultMarkerName() const;
     void addMarker();
+    std::size_t markerCount() const { return document.getProject().markers.size() + (recording() ? recordedMarkers.size() : 0); }
     void addMarker(const juce::String& name, Sample at, const juce::String& colour = "#4c8dff");
     void setMonitoring(std::uint8_t mask);
     void updateMicrophoneSettings(const UserSettings&);
@@ -42,9 +45,12 @@ public:
     void projectChanged();
     void tick();
     bool busy() const;
+    bool canSaveDocument() const;
     bool configuring() const;
     bool recording() const;
     bool readyToRecord() const;
+    bool audioNeedsReopen() const;
+    bool playbackDeviceReady() const;
     bool playing() const;
     Sample playhead() const;
     Sample elapsed() const;
@@ -61,7 +67,8 @@ public:
     // release it only after their callback/worker checkpoint barrier has completed.
     juce::Result beginExclusive(RecorderLifecycle::Activity, std::function<void()> requestStop = {});
     void endExclusive(RecorderLifecycle::Activity);
-    bool cameraReady(unsigned) const;
+    CameraSlotStatus cameraStatus(unsigned) const;
+    bool cameraReady(unsigned n) const { return cameraStatus(n) == CameraSlotStatus::ready; }
     juce::String cameraCaption(unsigned) const;
     bool showingPlayback() const { return playback != nullptr; }
     juce::String error, notice;
@@ -83,11 +90,8 @@ private:
     struct PreparedPlan
     {
         std::vector<PlaybackVideoClip> videos;
-        std::vector<PlaybackAudioTrack> tracks;
-        std::shared_ptr<const CompiledRenderPlan> importedPlan;
+        std::shared_ptr<const CompiledRenderPlan> timeline;
         std::vector<AudioSourceBinding> audioSources;
-        Sample end = 0, revision = 0;
-        Id project;
         std::uint64_t generation = 0;
         juce::String error;
     };
@@ -95,7 +99,7 @@ private:
     void clearPlayback();
     void presentLive();
     void applyCameraRotation();
-    void preparePlayback();
+    void preparePlayback(bool refresh = false);
     void configurePlacement(TakeController::Config&);
     std::unique_ptr<PreparedPlan> collectPreparedPlan();
     void playbackPreparationFailed(const juce::String&);
@@ -128,7 +132,7 @@ private:
     std::vector<Marker> recordedMarkers;
     std::map<juce::String, std::shared_ptr<const VideoIndex>> videoIndexes;
     std::map<juce::String, std::shared_ptr<const WavSource>> wavIndexes;
-    std::map<juce::String, CachedImportedAudio> importedIndexes; // plan worker only; cleared after its join
+    ImportedAudioCache importedIndexes; // playback and take preparation never overlap
     std::set<juce::String> derivedKeys;
     struct Derived
     {

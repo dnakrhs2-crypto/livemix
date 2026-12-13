@@ -27,8 +27,7 @@ struct StabilityTestAccess
         session.wantPlay = session.pendingLatest = session.timeline = true;
         session.notice = "Preparing";
         auto plan = std::make_unique<RecorderSession::PreparedPlan>();
-        plan->project = session.document.getProject().projectId;
-        plan->revision = session.document.getProject().editRevision;
+        plan->timeline = session.document.renderPlanSnapshot();
         plan->generation = session.lifecycle->generation(); plan->error = "injected media failure";
         std::promise<std::unique_ptr<RecorderSession::PreparedPlan>> promise;
         session.planWork = promise.get_future(); promise.set_value(std::move(plan));

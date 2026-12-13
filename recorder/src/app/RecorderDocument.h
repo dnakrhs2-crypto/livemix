@@ -37,7 +37,7 @@ public:
     virtual juce::Result enqueue(const EditDelta& delta, std::shared_ptr<const RecorderProject>) { return enqueue(delta); }
     virtual juce::Result enqueueRegistry(std::shared_ptr<const RecorderProject>) { return juce::Result::ok(); }
     virtual bool ownsCheckpoint(const juce::File&) const { return false; }
-    virtual juce::Result checkpointAndWait() { return juce::Result::fail("No checkpoint worker"); }
+    virtual juce::Result checkpointAndWait(std::shared_ptr<const RecorderProject>) { return juce::Result::fail("No checkpoint worker"); }
 };
 class IRenderPlanConsumer
 {
@@ -63,6 +63,7 @@ public:
     const RecorderProject& getProject() const { return *project; }
     const EditHistory& getHistory() const { return history; }
     const juce::File& getFile() const { return file; }
+    const CheckpointInfo& checkpointInfo() const { return checkpoint; }
     bool isDirty() const { return dirty; }
     // Unsaved work worth protecting: a saved project with edits, or a never-saved project that already holds media.
     // The empty default project the app starts with is dirty by construction but has nothing to lose (same rule as closing).
@@ -73,10 +74,12 @@ public:
     const juce::String& getRecoveryMessage() const { return recovery; }
     void newProject(const juce::String& name, std::uint32_t Fs = 48000, FrameRate fps = {});
     // Complete the read on a worker, then adopt on the owner thread. No device selection/engine calls.
-    juce::Result adopt(RecorderProject, const juce::File&, const CheckpointInfo&);
+    juce::Result adopt(RecorderProject, const juce::File&, const CheckpointInfo&, bool retryFinalization = false);
     juce::Result openCheckpoint(const juce::File&); // synchronous CLI/test convenience
     juce::Result saveCheckpoint(const juce::File&); // synchronous CLI/test convenience
-    void checkpointFinished(Snapshot written, const juce::File&, const juce::Result&);
+    // Capture on the owner thread. Join the file/take job before detaching the journal.
+    std::function<juce::Result()> checkpointWriter(const juce::File&) const;
+    void checkpointFinished(Snapshot written, const juce::File&, const juce::Result&, const CheckpointInfo* = nullptr);
     juce::Result setTimebase(std::uint32_t Fs, FrameRate);
     // A project without media runs at the open device's rate: replaces Fs, rescales marker coordinates so their time is kept,
     // clears undo history (old-rate coordinates) and leaves the dirty state alone (the saved file re-adopts on the next open;
@@ -87,6 +90,7 @@ public:
     juce::Result performEdit(const juce::String& name, const juce::String& coalesceKey,
                              const std::function<ClipEditResult(const RecorderProject&)>&,
                              const EditOptions& = {});
+    juce::String defaultMarkerName(const std::vector<Marker>& pending = {}) const;
     // The only user edit allowed during capture; no arbitrary edit callback runs.
     juce::Result addMarker(Marker);
     juce::Result undo();
@@ -100,7 +104,8 @@ public:
     juce::Result updateTakeState(const Id&, TakeState); // finalisation/availability is outside undo
     juce::Result placeTake(Take, std::vector<MediaAsset>);
     juce::Result placeTake(const Id& registeredTakeId);
-    void setJournalSink(IEditJournalSink* sink) { journal = sink; }
+    void setJournalSink(IEditJournalSink* sink, bool waitForCheckpoint = false)
+    { journal = sink; confirmOnCheckpoint = waitForCheckpoint; }
     void acknowledgeJournal(const EditDelta& ticket, const juce::Result&);
     // Called on the owner thread with exactly the immutable state whose media
     // registry was flushed. Finalization does not add an undo entry/revision.
@@ -136,11 +141,13 @@ private:
     EditHistory history;
     std::vector<Id> selection;
     juce::File file;
+    CheckpointInfo checkpoint;
     juce::String error, recovery;
     bool dirty = true, checkpointRequired = true, editing = false;
     Sample savedRevision = 0;
     std::map<Sample, Id> journalTransactions;
     IEditJournalSink* journal = nullptr; // caller-owned; detach before destroying
+    bool confirmOnCheckpoint = false;
     IRenderPlanConsumer* renderConsumer = nullptr;
     const std::thread::id owner = std::this_thread::get_id();
     bool recordingStructureLock = false;

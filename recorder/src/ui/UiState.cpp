@@ -12,6 +12,7 @@ RecorderUiState mapUiState(const RecorderProject& p, const UserSettings& setting
     ui.canStop = state == S::recording || state == S::armed;
     ui.canRecord = !ui.structureLocked && audio && cam;
     ui.canTransport = !ui.live && !devicesBusy && p.activeTimelineEnd() > 0;
+    ui.canPlay = ui.canTransport && audio;
     ui.camera2Off = !settings.cameraEnabled[1]; ui.timebaseFixed = !p.media->assets.empty();
     for (std::size_t i = 0; i < settings.physicalInputs.size(); ++i)
         if (settings.physicalInputs[i] >= 0 && settings.microphoneArmed[i]) ++ui.armedMicrophones;
@@ -21,13 +22,14 @@ RecorderUiState mapUiState(const RecorderProject& p, const UserSettings& setting
         : state == S::partialFailure ? k("일부 자료 저장 · 확인 필요") : ui.live ? k("준비 중") : k("대기");
     return ui;
 }
-juce::Result validateAudioSettings(const UserSettings& s, const RecorderAudioEngine::DeviceInfo& device, const RecorderProject& p)
+juce::Result validateAudioSettings(const UserSettings& s, const RecorderAudioEngine::DeviceInfo& device, const RecorderProject&)
 {
-    const auto basic = s.validate(device.name == s.asioDeviceId && device.sampleRate ? device.physicalInputs : 256); if (basic.failed()) return basic;
+    const bool connected = device.name == s.asioDeviceId && device.sampleRate;
+    const auto basic = s.validate(connected ? device.physicalInputs : 256); if (basic.failed()) return basic;
     if (s.asioDeviceId.isEmpty()) return juce::Result::fail(k("오디오 장치를 선택하세요."));
+    if (!connected) return juce::Result::ok(); // inspect channels after open and first-run defaults
     if (s.output.mono ? s.output.monoChannel < 0 : s.output.left < 0 || s.output.right < 0)
         return juce::Result::fail(k("재생 출력 채널을 선택하세요."));
-    if (device.name != s.asioDeviceId || !device.sampleRate) return juce::Result::ok(); // inspect actual limits after open
     for (auto input : s.physicalInputs) if (input >= device.physicalInputs) return juce::Result::fail(k("선택한 물리 입력이 없습니다."));
     if (s.output.mono ? s.output.monoChannel >= device.physicalOutputs : s.output.left >= device.physicalOutputs || s.output.right >= device.physicalOutputs)
         return juce::Result::fail(k("선택한 재생 출력 채널이 없습니다."));

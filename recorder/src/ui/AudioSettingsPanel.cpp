@@ -1,5 +1,4 @@
 #include "AudioSettingsPanel.h"
-#include "app/RecorderSession.h"
 
 namespace gocue::recorder
 {
@@ -23,14 +22,41 @@ AudioSettingsPanel::AudioSettingsPanel(const UserSettings& s, const RecorderProj
     const auto changed = [this]
     {
         refreshInputChoices();
-        auto s = read(initial);
-        const auto previousDevice = initial.asioDeviceId.isNotEmpty() ? initial.asioDeviceId : actual.name;
-        if (s.asioDeviceId != previousDevice) { s.physicalInputs.clear(); s.stereoSlots.fill(false); s.output = {}; s.audioDefaultsApplied = false; } // only a different chosen device gets first-run defaults
         actualLabel.setText(ko("장치를 연결하는 중입니다."), juce::dontSendNotification);
-        if (onChanged) onChanged(s);
+        if (onChanged) onChanged(read(initial));
     };
-    mono.onClick = [this, changed] { right.setEnabled(!mono.getToggleState()); leftLabel.setText(mono.getToggleState() ? ko("재생 출력 모노 채널") : ko("재생 출력 왼쪽"), juce::dontSendNotification); changed(); };
-    for (auto* box : {&devices, &rate, &buffer, &left, &right}) box->onChange = changed;
+    mono.onClick = [this, changed]
+    {
+        const bool single = mono.getToggleState();
+        if (!single && actual.physicalOutputs >= 2)
+        {
+            // Mono maps contain no stereo channels. A panel opened in mono has no previous pair.
+            if (lastStereo.left < 0 || lastStereo.right < 0 || lastStereo.left >= actual.physicalOutputs || lastStereo.right >= actual.physicalOutputs)
+            {
+                lastStereo.left = juce::jmax(0, left.getSelectedId() - 2);
+                lastStereo.right = lastStereo.left == 0 ? 1 : 0;
+            }
+            left.setSelectedId(lastStereo.left + 2, juce::dontSendNotification);
+            right.setSelectedId(lastStereo.right + 2, juce::dontSendNotification);
+        }
+        right.setEnabled(!single);
+        leftLabel.setText(single ? ko("재생 출력 모노 채널") : ko("재생 출력 왼쪽"), juce::dontSendNotification);
+        changed();
+    };
+    const auto outputChanged = [this, changed](bool editingLeft)
+    {
+        if (!mono.getToggleState())
+        {
+            // Choosing the other side's channel swaps both sides in a single submission.
+            if (left.getSelectedId() > 1 && left.getSelectedId() == right.getSelectedId())
+                (editingLeft ? right : left).setSelectedId((editingLeft ? lastStereo.left : lastStereo.right) + 2, juce::dontSendNotification);
+            lastStereo = {false, left.getSelectedId() - 2, right.getSelectedId() - 2};
+        }
+        changed();
+    };
+    left.onChange = [outputChanged] { outputChanged(true); };
+    right.onChange = [outputChanged] { outputChanged(false); };
+    for (auto* box : {&devices, &rate, &buffer}) box->onChange = changed;
     for (unsigned i = 0; i < inputs.size(); ++i)
     {
         const auto number = juce::String(i + 1), name = ko("마이크 ") + number;
@@ -71,7 +97,8 @@ AudioSettingsPanel::AudioSettingsPanel(const UserSettings& s, const RecorderProj
     controlPanel.onClick = [this] { if (onControlPanel) onControlPanel(); };
     setDeviceInfo(info);
 }
-juce::Result AudioSettingsPanel::configure(RecorderSession& session, UserSettings requested, const UserSettings& applied)
+juce::Result AudioSettingsPanel::configure(RecorderSession& session, UserSettings requested, const UserSettings& applied,
+                                           RecorderSession::Devices scope)
 {
     // Keep the reason visible beside the restored slot, including a queued edit
     // rejected against a more recently applied configuration.
@@ -83,7 +110,7 @@ juce::Result AudioSettingsPanel::configure(RecorderSession& session, UserSetting
         if (next != previous || requested.stereoSlots[i] != applied.stereoSlots[i])
             conflicts[i] = inputConflict(i, next, requested.stereoSlots[i], requested);
     }
-    const auto result = session.configure(std::move(requested));
+    const auto result = session.configure(std::move(requested), scope);
     if (result.failed())
     {
         setSettings(applied); setDeviceInfo(session.audioEngine().deviceInfo());
@@ -98,6 +125,7 @@ juce::Result AudioSettingsPanel::configure(RecorderSession& session, UserSetting
 }
 void AudioSettingsPanel::setSettings(const UserSettings& s)
 {
+    if (initial.asioDeviceId != s.asioDeviceId) lastStereo = {};
     initial = s;
     for (int i = 0; i < devices.getNumItems(); ++i) if (devices.getItemText(i) == s.asioDeviceId) devices.setSelectedId(devices.getItemId(i), juce::dontSendNotification);
     selectRate(fixed ? projectFs : s.preferredSampleRate);
@@ -111,11 +139,24 @@ void AudioSettingsPanel::selectRate(unsigned fs)
     if (fs && rate.indexOfItemId(int(fs)) < 0) rate.addItem(juce::String(int(fs)) + " Hz", int(fs)); // driver-reported rate outside the preset list
     rate.setSelectedId(int(fs), juce::dontSendNotification);
 }
-void AudioSettingsPanel::setBusy(bool configuring) { busy = configuring; controlPanel.setEnabled(!busy && actual.sampleRate != 0); }
+void AudioSettingsPanel::setBusy(bool configuring, bool needsReopen)
+{
+    busy = configuring;
+    if (needsReopen && actual.sampleRate) setDeviceInfo({});
+    controlPanel.setEnabled(!busy && actual.sampleRate != 0);
+}
 UserSettings AudioSettingsPanel::read(UserSettings s) const
 {
     if (devices.getSelectedId()) s.asioDeviceId = devices.getText();
     s.preferredSampleRate = fixed ? projectFs : unsigned(rate.getSelectedId()); s.bufferSize = buffer.getText().getIntValue();
+    const auto previousDevice = initial.asioDeviceId.isNotEmpty() ? initial.asioDeviceId : actual.name;
+    if (s.asioDeviceId != previousDevice)
+    {
+        s.physicalInputs.clear(); s.stereoSlots.fill(false); s.output = {}; s.audioDefaultsApplied = false;
+        return s;
+    }
+    // Before the first successful open, empty menus aren't an explicit choice to disable every input.
+    if (!actual.sampleRate && !s.audioDefaultsApplied && s.physicalInputs.empty()) return s;
     s.output.mono = mono.getToggleState(); s.output.left = left.getSelectedId() - 2; s.output.right = right.getSelectedId() - 2;
     s.output.monoChannel = s.output.left; s.physicalInputs.clear();
     if (s.output.mono) { s.output.left = -1; s.output.right = -1; } else s.output.monoChannel = -1;
@@ -130,6 +171,7 @@ UserSettings AudioSettingsPanel::read(UserSettings s) const
 void AudioSettingsPanel::setDeviceInfo(const RecorderAudioEngine::DeviceInfo& info)
 {
     actual = info; const auto s = initial;
+    if (!s.output.mono) lastStereo = s.output;
     const bool unavailable = !info.sampleRate || (s.asioDeviceId.isNotEmpty() && s.asioDeviceId != info.name);
     actualLabel.setText(info.sampleRate ? ko("실제 ") + juce::String(info.sampleRate) + " Hz" + (fixed ? ko(" · 프로젝트 고정") : juce::String()) : ko("장치를 연결하면 실제 샘플레이트가 표시됩니다."), juce::dontSendNotification);
     latencyLabel.setText(info.sampleRate ? ko("입력 지연 ") + juce::String(info.inputLatency) + ko(" 샘플 / ") + juce::String(1000.0 * info.inputLatency / info.sampleRate, 2)
@@ -182,7 +224,8 @@ juce::String AudioSettingsPanel::inputConflict(unsigned slot, int leftInput, boo
 }
 void AudioSettingsPanel::refreshInputChoices()
 {
-    const auto s = read(initial);
+    auto s = read(initial);
+    s.physicalInputs.resize(inputs.size(), -1);
     for (unsigned i = 0; i < inputs.size(); ++i)
     {
         auto& box = inputs[i]; const int selected = box.getSelectedId(), leftInput = s.physicalInputs[i];

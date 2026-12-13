@@ -66,20 +66,20 @@ public:
     EditJournalWorker(const juce::File&, RecorderDocument::Snapshot, CheckpointInfo = {});
     EditJournalWorker(const juce::File&, RecorderDocument::Snapshot, CheckpointInfo, Options);
     ~EditJournalWorker() override;
-    void attach(RecorderDocument&);
+    void attach(RecorderDocument&, bool waitForCheckpoint = false);
     void detach();
     juce::Result enqueue(const EditDelta&) override;
     juce::Result enqueue(const EditDelta&, RecorderDocument::Snapshot) override;
     juce::Result enqueueRegistry(RecorderDocument::Snapshot) override;
     juce::Result requestCheckpoint(); // explicit Save; returns queue acceptance
     bool ownsCheckpoint(const juce::File& file) const override { return file == root.getChildFile("project.recorder"); }
-    juce::Result checkpointAndWait() override;
+    juce::Result checkpointAndWait(RecorderDocument::Snapshot = {}) override;
     juce::Result waitUntilIdle(std::chrono::milliseconds timeout = std::chrono::seconds(30));
     juce::Result shutdown(); // drains, checkpoints latest durable state, joins; errors are observable
     void drain();
 private:
     struct Work { EditDelta delta; RecorderDocument::Snapshot state; bool registry = false, checkpoint = false; };
-    struct Completion { Work work; juce::Result result; };
+    struct Completion { Work work; juce::Result result; CheckpointInfo info; };
     juce::Result push(Work);
     void run();
     void timerCallback() override { drain(); }
@@ -95,6 +95,7 @@ private:
     std::deque<Completion> completions;
     bool stopping = false, busy = true, finished = false;
     juce::Result error = juce::Result::ok();
+    juce::Result checkpointError = juce::Result::ok();
     std::thread worker;
 };
 }

@@ -5,9 +5,10 @@
 
 namespace gocue::recorder
 {
+struct Marker;
 enum class JournalKind : std::uint16_t
 {
-    TakeStarted = 1, Checkpoint, TakeStopped, TakeFinalized,
+    TakeStarted = 1, Checkpoint, TakeStopped, TakeFinalized, TakeMarker,
     EditTransaction = 16, TakePlacement, RetakeVersionSwitch, EditCheckpoint, MediaRegistry
 }; // RetakeVersionSwitch is a storage contract; controller binding is round 27/28.
 struct JournalPcmFormat
@@ -83,6 +84,7 @@ public:
     RecordingJournal& operator=(const RecordingJournal&) = delete;
     juce::Result open(const juce::File& journalDirectory, std::uint64_t rotationBytes = 8 * 1024 * 1024);
     juce::Result append(const JournalTakeStarted&, const juce::Uuid& transaction = juce::Uuid());
+    juce::Result appendMarker(const juce::Uuid& takeId, const Marker&);
     juce::Result append(const JournalCheckpoint&, const juce::Uuid& transaction = juce::Uuid());
     juce::Result append(const JournalTakeStopped&, const juce::Uuid& transaction = juce::Uuid());
     juce::Result append(const JournalTakeFinalized&, const juce::Uuid& transaction = juce::Uuid(),

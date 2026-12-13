@@ -19,6 +19,35 @@ bool activeTake(TakeController::State s)
 template<class T> bool ready(std::future<T>& f) { return f.valid() && f.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready; }
 RenderClip mappingFor(const Clip& c, const MediaAsset& a)
 { RenderClip r; r.clipId = c.clipId; r.trackId = c.trackId; r.assetId = c.assetId; r.sourceIn = c.sourceIn; r.timelineStartSample = c.timelineStartSample; r.lengthSamples = c.lengthSamples; r.mediaGeneration = a.mediaGeneration; r.gaps = a.gaps; return r; }
+
+// Render spans partition the same time axis. Compare the source at each
+// boundary in either plan, ignoring clip IDs introduced by a continuous split.
+bool sameMapping(const RenderTrackPlan& a, const RenderTrackPlan& b)
+{
+    auto i = a.spans.begin(), j = b.spans.begin();
+    while (i != a.spans.end() && j != b.spans.end())
+    {
+        if (i->assetId != j->assetId || i->mediaGeneration != j->mediaGeneration
+            || i->sourceUnitsNumerator != j->sourceUnitsNumerator || i->sourceUnitsDenominator != j->sourceUnitsDenominator
+            || (!i->isGap() && i->sourceIn - i->timeline.start != j->sourceIn - j->timeline.start)) return false;
+        const auto left = i->timeline.start + i->timeline.length, right = j->timeline.start + j->timeline.length;
+        if (left <= right) ++i;
+        if (right <= left) ++j;
+    }
+    return i == a.spans.end() && j == b.spans.end();
+}
+bool sameOutput(const CompiledRenderPlan& a, const CompiledRenderPlan& b, bool video)
+{
+    if (a.projectId != b.projectId || a.timelineEnd != b.timelineEnd || a.tracks.size() != b.tracks.size()) return false;
+    for (size_t n = 0; n < a.tracks.size(); ++n)
+    {
+        const auto& x = a.tracks[n]; const auto& y = b.tracks[n];
+        if (x.trackId != y.trackId || x.kind != y.kind) return false;
+        if ((x.kind == TrackKind::cam1 || x.kind == TrackKind::cam2) != video) continue;
+        if (x.audible != y.audible || ((video || x.audible) && !sameMapping(x, y))) return false;
+    }
+    return true;
+}
 }
 bool adoptDeviceSampleRate(RecorderDocument& document, unsigned deviceFs)
 {
@@ -75,6 +104,7 @@ private: RecorderAudioEngine& audio;
 };
 struct RecorderSession::Playback
 {
+    std::shared_ptr<const CompiledRenderPlan> plan;
     VideoPlaybackEngine video;
     TimelineAudioRenderer renderer;
     TimelineTransport transport;
@@ -100,13 +130,23 @@ RecorderSession::~RecorderSession()
 void RecorderSession::setHosts(std::array<void*, 2> next) { hosts = next; }
 bool RecorderSession::configuring() const { return deviceWork.valid(); }
 bool RecorderSession::recording() const { return activeTake(take.state()); }
+bool RecorderSession::canSaveDocument() const
+{
+    // Playback preparation and export read their own snapshots.
+    return !configuring() && !recording() && take.state() != TakeController::State::finalizing
+        && !(lifecycle->snapshot() & (RecorderLifecycle::dubbing | RecorderLifecycle::recovering));
+}
 bool RecorderSession::busy() const
-{ return configuring() || recording() || take.state() == TakeController::State::finalizing || planWork.valid()
-    || (lifecycle->snapshot() & (RecorderLifecycle::exporting | RecorderLifecycle::dubbing | RecorderLifecycle::recovering)) != 0; }
-bool RecorderSession::cameraReady(unsigned n) const
-{ return !shuttingDown && lifecycle->acceptsCommands() && !configuring() && n < 2 && current.cameraEnabled[n]
-    && cameras[n] && !cameras[n]->failed && cameras[n]->capture
-    && !cameras[n]->capture->failureDetected() && !cameras[n]->capture->finished(); }
+{ return !canSaveDocument() || planWork.valid() || (lifecycle->snapshot() & RecorderLifecycle::exporting) != 0; }
+CameraSlotStatus RecorderSession::cameraStatus(unsigned n) const
+{
+    if (n >= cameras.size() || !current.cameraEnabled[n]) return CameraSlotStatus::disabled;
+    if (shuttingDown || !lifecycle->acceptsCommands() || configuring() || !cameras[n] || !cameras[n]->capture)
+        return CameraSlotStatus::missing;
+    const auto& cam = *cameras[n];
+    return cam.failed || cam.capture->failureDetected() || cam.capture->finished()
+        ? CameraSlotStatus::disconnected : CameraSlotStatus::ready;
+}
 bool RecorderSession::readyToRecord() const
 {
     const auto exportStop = exclusiveStops.find(RecorderLifecycle::exporting);
@@ -123,7 +163,7 @@ juce::String RecorderSession::cameraCaption(unsigned n) const
     if (cameraReady(n)) text += k(" · 1080p ") + juce::String(cameras[n]->mode.fps.value(), cameras[n]->mode.fps.denominator == 1 ? 0 : 2) + k(" fps 입력");
     return text + k(" / 프로젝트 ") + juce::String(document.getProject().fps.numerator) + " fps";
 }
-juce::Result RecorderSession::configure(UserSettings settings)
+juce::Result RecorderSession::configure(UserSettings settings, Devices devices)
 {
     if (!lifecycle->acceptsCommands()) return juce::Result::fail(recorderFaultText(RecorderFault::updateBusy));
     if (busy()) return juce::Result::fail(k("녹화와 저장이 끝난 뒤 설정을 변경하세요."));
@@ -132,10 +172,15 @@ juce::Result RecorderSession::configure(UserSettings settings)
         && CameraCatalog::sameDevice(settings.cameraDeviceIds[0].toStdString(), settings.cameraDeviceIds[1].toStdString()))
         return juce::Result::fail(k("같은 카메라를 두 번 선택할 수 없습니다."));
     // No connect step: an unset device means "use the first ASIO driver on this PC".
-    if (settings.asioDeviceId.isEmpty()) { const auto names = RecorderAudioEngine::deviceNames(); if (!names.isEmpty()) settings.asioDeviceId = names[0]; }
-    // Camera choices that did not change keep their running capture: an audio-only change must not blank the previews.
-    bool camerasUnchanged = settings.cameraEnabled == current.cameraEnabled && settings.cameraDeviceIds == current.cameraDeviceIds && settings.cameraModes == current.cameraModes;
-    for (unsigned i = 0; i < 2 && camerasUnchanged; ++i) if (settings.cameraEnabled[i] && !cameraReady(i)) camerasUnchanged = false;
+    if (devices != Devices::cameras && settings.asioDeviceId.isEmpty()) { const auto names = RecorderAudioEngine::deviceNames(); if (!names.isEmpty()) settings.asioDeviceId = names[0]; }
+    // An audio edit leaves all previews alone, even when one of the saved cameras is missing.
+    bool camerasUnchanged = true;
+    if (devices != Devices::audio)
+    {
+        camerasUnchanged = settings.cameraEnabled == current.cameraEnabled && settings.cameraDeviceIds == current.cameraDeviceIds
+            && settings.cameraModes == current.cameraModes;
+        for (unsigned i = 0; i < 2 && camerasUnchanged; ++i) if (settings.cameraEnabled[i] && !cameraReady(i)) camerasUnchanged = false;
+    }
     clearPlayback(); lifecycle->invalidate(); lifecycle->set(RecorderLifecycle::configuring, true); error.clear(); notice = k("장치를 연결하는 중입니다.");
     const auto fixedFs = document.getProject().media->assets.empty() ? 0u : document.getProject().Fs;
     // ASIO drivers are COM objects and vendor drivers register them apartment-threaded: they can
@@ -143,7 +188,7 @@ juce::Result RecorderSession::configure(UserSettings settings)
     // worker. Negotiate audio here on the caller first. A failure travels with the completion and
     // does not stop the cameras.
     juce::Result audioResult = juce::Result::ok();
-    try
+    if (devices != Devices::cameras) try
     {
         checkResult(audio.closeDevice());
         std::array<int, 8> map; map.fill(-1);
@@ -157,6 +202,7 @@ juce::Result RecorderSession::configure(UserSettings settings)
                 map.fill(-1); for (std::size_t i = 0; i < settings.physicalInputs.size(); ++i) map[i] = settings.physicalInputs[i];
                 checkResult(audio.setInputMap(map, settings.stereoSlots)); checkResult(audio.setOutputMap(settings.output));
             }
+            checkResult(validateAudioSettings(settings, audio.deviceInfo(), document.getProject()));
             for (unsigned i = 0; i < 8; ++i) checkResult(audio.arm(i, map[i] >= 0 && settings.microphoneArmed[i]));
             settings.preferredSampleRate = audio.deviceInfo().sampleRate;
             settings.bufferSize = int(audio.deviceInfo().bufferFrames);
@@ -320,8 +366,8 @@ void RecorderSession::configurePlacement(TakeController::Config& config)
             return track.audible && std::any_of(track.spans.begin(), track.spans.end(), [at](const auto& span)
             { return !span.isGap() && span.timeline.start + span.timeline.length > at; });
         });
-        if (audible) config.listeningAudio = [snapshot, folder = config.projectDirectory, at]
-        { return DubbingController::prepareTimelineAudio(*snapshot, folder, at); };
+        if (audible) config.listeningAudio = [this, snapshot, folder = config.projectDirectory, at]
+        { return DubbingController::prepareTimelineAudio(*snapshot, folder, at, importedIndexes); };
     }
     config.editPlacement = [this](EditState& e)
     {
@@ -362,32 +408,38 @@ void RecorderSession::clearPlayback()
     if (playback) cursor = playhead();
     playback.reset();
 }
-void RecorderSession::preparePlayback()
+bool RecorderSession::audioNeedsReopen() const
+{ return !configuring() && device.sampleRate && audio.requiresDeviceReopen(); }
+bool RecorderSession::playbackDeviceReady() const
+{ return !configuring() && device.sampleRate && device.bufferFrames && !audio.requiresDeviceReopen() && device.sampleRate == document.getProject().Fs; }
+void RecorderSession::preparePlayback(bool refresh)
 {
     if (!lifecycle->acceptsCommands()) return;
-    if (configuring() || recording() || take.state() == TakeController::State::finalizing || planWork.valid() || playback || !device.sampleRate) return;
-    if (device.sampleRate != document.getProject().Fs) { error = rateMismatchText(document.getProject().Fs, device.sampleRate); return; }
+    if (configuring() || recording() || take.state() == TakeController::State::finalizing || planWork.valid() || (playback && !refresh)) return;
+    if (!playbackDeviceReady())
+    {
+        wantPlay = pendingLatest = false;
+        if (device.sampleRate && device.sampleRate != document.getProject().Fs) error = rateMismatchText(document.getProject().Fs, device.sampleRate);
+        return;
+    }
     const auto snapshot = document.snapshot(); const auto folder = document.getFile().getParentDirectory();
-    if (!snapshot->activeTimelineEnd()) { wantPlay = pendingLatest = false; return; }
-    notice = k("재생 준비 중");
+    const auto compiled = document.renderPlanSnapshot();
+    if (!compiled->timelineEnd) { wantPlay = pendingLatest = false; return; }
+    if (!playback) notice = k("재생 준비 중");
     const auto generation = lifecycle->generation();
     planImportControl = std::make_shared<AudioImportControl>();
     try
     {
-    planWork = std::async(std::launch::async, [this, snapshot, folder, generation, importControl = planImportControl]
+    planWork = std::async(std::launch::async, [this, snapshot, compiled, folder, generation, importControl = planImportControl]
     {
-        auto plan = std::make_unique<PreparedPlan>(); plan->project = snapshot->projectId; plan->revision = snapshot->editRevision; plan->end = snapshot->activeTimelineEnd();
+        auto plan = std::make_unique<PreparedPlan>(); plan->timeline = compiled;
         plan->generation = generation;
         try
         {
             MediaIndex index;
-            const bool hasImports = std::any_of(snapshot->media->assets.begin(), snapshot->media->assets.end(),
-                [](const auto& asset) { return asset.kind == AssetKind::importAudio; });
-            if (hasImports) plan->importedPlan = compileAudioRenderPlan(*snapshot)->timeline;
             std::set<Id> openedAudio;
             for (const auto& track : snapshot->tracks)
             {
-                PlaybackAudioTrack audioTrack; audioTrack.trackId = track.trackId; audioTrack.mute = track.mute; audioTrack.solo = track.solo;
                 for (const auto& clip : track.clips.items()) if (snapshot->isActive(clip))
                 {
                     const auto* asset = snapshot->media->findAsset(clip.assetId); if (!asset) continue;
@@ -415,30 +467,19 @@ void RecorderSession::preparePlayback()
                                 begin == clip.sourceIn, end == clip.sourceIn + clip.lengthSamples});
                         }
                     }
+                    else if (!openedAudio.insert(asset->assetId).second) continue;
                     else if (asset->kind == AssetKind::mic)
                     {
                         auto& source = wavIndexes[key];
                         if (!source) source = indexRecordedAudio(*asset, folder, snapshot->Fs, track.trackId);
-                        auto mapping = mappingFor(clip, *asset);
-                        // WavSource contains only committed chunks; its reader supplies silence
-                        // for absent ranges, including a failed take's trailing gap.
-                        mapping.gaps.clear(); audioTrack.clips.push_back({mapping, source});
-                        if (hasImports && openedAudio.insert(asset->assetId).second)
-                            plan->audioSources.push_back({asset->assetId, wavAudioSource(source, true)});
+                        plan->audioSources.push_back({asset->assetId, wavAudioSource(source, true)});
                     }
-                    else if (asset->kind == AssetKind::importAudio && openedAudio.insert(asset->assetId).second)
+                    else if (asset->kind == AssetKind::importAudio)
                     {
-                        auto found = importedIndexes.find(key);
-                        if (found == importedIndexes.end())
-                        {
-                            const auto info = AudioImport::loadInfo(folder, *asset); CachedImportedAudio cache;
-                            checkResult(ImportedAudioCache::build(folder, *asset, info, snapshot->Fs, *importControl, cache));
-                            found = importedIndexes.emplace(key, std::move(cache)).first;
-                        }
-                        plan->audioSources.push_back({asset->assetId, importedAudioSource(*asset, found->second)});
+                        const auto& cache = importedIndexes.open(folder, *asset, snapshot->Fs, *importControl);
+                        plan->audioSources.push_back({asset->assetId, importedAudioSource(*asset, cache)});
                     }
                 }
-                if (track.kind == TrackKind::mic || track.kind == TrackKind::importAudio) plan->tracks.push_back(std::move(audioTrack));
             }
         }
         catch (const std::exception& e) { plan->error = juce::String::fromUTF8(e.what()); }
@@ -469,7 +510,8 @@ std::shared_ptr<const WavSource> RecorderSession::indexRecordedAudio(const Media
 void RecorderSession::play(bool latest)
 {
     if (!lifecycle->acceptsCommands()) return;
-    if ((recording() && !(latest && take.state() == TakeController::State::stopping)) || configuring()) return;
+    if (recording() && !(latest && take.state() == TakeController::State::stopping)) return;
+    if (!playbackDeviceReady()) { wantPlay = pendingLatest = false; return; }
     playbackButtonQpc = qpcNow(); firstPlaybackVideoQpc = firstPlaybackAudioQpc = firstPlaybackAudibleQpc = 0;
     wantPlay = true;
     if (latest)
@@ -510,7 +552,11 @@ void RecorderSession::scrub(Sample sample, bool released)
     if (playback) playback->transport.scrub(cursor, released, qpcNow()); else preparePlayback();
 }
 bool RecorderSession::playing() const
-{ if (!playback) return wantPlay; const auto s = playback->transport.snapshot().state; return wantPlay || s == TransportState::playing || s == TransportState::scheduled; }
+{
+    if (wantPlay || !playback) return wantPlay;
+    const auto s = playback->transport.snapshot();
+    return s.generation == playback->transport.generation() && (s.state == TransportState::playing || s.state == TransportState::scheduled);
+}
 Sample RecorderSession::playhead() const
 { return playback ? playback->transport.playhead(qpcNow()) : cursor; }
 Sample RecorderSession::elapsed() const
@@ -522,18 +568,35 @@ void RecorderSession::setCameraRotation(const UserSettings& settings)
 { current.cameraRotation = settings.cameraRotation; applyCameraRotation(); }
 void RecorderSession::applyCameraRotation()
 { for (unsigned i = 0; i < 2; ++i) if (cameras[i] && cameras[i]->presenter) cameras[i]->presenter->setRotation(current.cameraRotation[i]); }
+juce::String RecorderSession::defaultMarkerName() const
+{ return recording() ? document.defaultMarkerName(recordedMarkers) : document.defaultMarkerName(); }
 void RecorderSession::addMarker()
 {
-    addMarker(k("마커"), recording() ? take.placementSample() + elapsed() : playhead());
+    addMarker({}, recording() ? take.placementSample() + elapsed() : playhead());
 }
 void RecorderSession::addMarker(const juce::String& name, Sample at, const juce::String& colour)
 {
-    Marker m; m.name = name; m.sample = at; m.colour = colour;
-    if (recording()) recordedMarkers.push_back(m);
+    Marker m; m.name = name.trim().isEmpty() ? defaultMarkerName() : name; m.sample = at; m.colour = colour;
+    if (recording())
+    {
+        recordedMarkers.push_back(m);
+        if (take.state() != TakeController::State::preparing) audio.queueMarker(m);
+    }
     else document.addMarker(std::move(m));
 }
 void RecorderSession::refreshPlaybackPlan()
-{ const bool resume = playing(); clearPlayback(); wantPlay = resume; if (timeline) preparePlayback(); }
+{
+    if (!timeline) return;
+    const auto next = document.renderPlanSnapshot();
+    if (!playbackDeviceReady() || playhead() >= next->timelineEnd)
+    {
+        // Keep the cursor for the next recording. Undo must not revive this request.
+        wantPlay = pendingLatest = false;
+        clearPlayback();
+    }
+    else if (playback && sameOutput(*playback->plan, *next, false) && sameOutput(*playback->plan, *next, true)) return;
+    preparePlayback(true);
+}
 void RecorderSession::projectChanged()
 {
     lifecycle->invalidate();
@@ -615,17 +678,23 @@ void RecorderSession::tick()
         catch (...) { for (auto& cam : cameras) cam.reset(); configurationFailed(k("알 수 없는 장치 작업 오류")); }
         if (collected)
         {
-        current = result.settings; device = audio.deviceInfo(); applyCameraRotation();
-        lifecycle->end(RecorderLifecycle::configuring);
-        adoptDeviceSampleRate(document, device.sampleRate);
-        notice.clear(); if (result.result.failed()) error = result.result.getErrorMessage();
-        if (onConfigured) onConfigured(result.result, current);
+            current = result.settings; device = audio.deviceInfo(); applyCameraRotation();
+            lifecycle->end(RecorderLifecycle::configuring);
+            adoptDeviceSampleRate(document, device.sampleRate);
+            notice.clear();
+            if (result.result.failed()) error = result.result.getErrorMessage();
+            else if (device.sampleRate && !document.getProject().media->assets.empty() && device.sampleRate != document.getProject().Fs)
+                error = rateMismatchText(document.getProject().Fs, device.sampleRate); // camera-only Apply leaves ASIO as it was
+            if (onConfigured) onConfigured(result.result, current);
         }
     }
     if (configuring()) return;
     if (recordAfterExport && !(lifecycle->snapshot() & RecorderLifecycle::exporting))
     { recordAfterExport = false; const auto result = record(); if (result.failed()) error = result.getErrorMessage(); }
+    const bool preparing = take.state() == TakeController::State::preparing;
     take.tick();
+    if (preparing && take.state() == TakeController::State::armed)
+        for (const auto& marker : recordedMarkers) audio.queueMarker(marker);
     lifecycle->set(RecorderLifecycle::recording, recording());
     lifecycle->set(RecorderLifecycle::finalizing, take.state() == TakeController::State::finalizing);
     if (shuttingDown)
@@ -649,7 +718,6 @@ void RecorderSession::tick()
         }
         return;
     }
-    if (take.warning().isNotEmpty()) notice = take.warning();
     if (audio.processingDelayed() || take.processingDelayed()) notice = recorderFaultText(RecorderFault::processingDelay);
     else if (notice == recorderFaultText(RecorderFault::processingDelay)) notice.clear();
     if (recording() && audio.error() == RecorderAudioEngine::Error::writeFailed) error = k("저장 장치에 쓸 수 없어 녹화를 멈췄습니다.");
@@ -697,25 +765,39 @@ void RecorderSession::tick()
     if (take.state() == TakeController::State::partialFailure && error.isEmpty())
     {
         error = audio.error() == RecorderAudioEngine::Error::writeFailed ? k("저장 장치에 쓸 수 없어 녹화를 멈췄습니다.")
-            : audio.error() != RecorderAudioEngine::Error::none ? k("오디오 장치 오류로 녹화를 멈췄습니다.") : k("일반 MP4 마무리 실패 · 재시도");
+            : audio.error() != RecorderAudioEngine::Error::none ? k("오디오 장치 오류로 녹화를 멈췄습니다.")
+            : take.inputLossOnly() ? take.warning() : recorderFaultText(RecorderFault::finalize);
         if (take.error().isNotEmpty()) error += " " + take.error();
     }
     if (ready(planWork))
     {
         auto plan = collectPreparedPlan();
-        if (plan && lifecycle->accepts(plan->generation) && plan->project == document.getProject().projectId && plan->revision == document.getProject().editRevision && timeline && !recording())
+        if (plan && lifecycle->accepts(plan->generation) && timeline && !recording())
         {
-            if (plan->error.isNotEmpty()) playbackPreparationFailed(plan->error);
+            if (plan->timeline != document.renderPlanSnapshot()) refreshPlaybackPlan();
+            else if (plan->error.isNotEmpty()) playbackPreparationFailed(plan->error);
             else try
             {
-                for (auto& cam : cameras) if (cam) cam->presenter.reset();
-                playback = std::make_unique<Playback>(device.sampleRate, device.bufferFrames, plan->end, audio);
-                if (plan->importedPlan) playback->renderer.setPlan(std::move(plan->importedPlan), std::move(plan->audioSources));
-                else playback->renderer.setPlan(std::move(plan->tracks), plan->end);
-                playback->video.prepare(std::move(plan->videos));
-                for (unsigned i = 0; i < 2; ++i) if (hosts[i]) playback->video.attachPlaybackView(i, hosts[i]);
-                playback->output.start(playback->transport); playback->transport.seek(std::max(cursor, Sample{0}));
-                if (wantPlay) playback->transport.play(); pendingLatest = false; notice.clear();
+                if (playhead() >= plan->timeline->timelineEnd) wantPlay = false;
+                if (playback)
+                {
+                    playback->transport.updatePlan(playback->renderer, plan->timeline, std::move(plan->audioSources),
+                        std::move(plan->videos), !sameOutput(*playback->plan, *plan->timeline, false),
+                        !sameOutput(*playback->plan, *plan->timeline, true));
+                }
+                else
+                {
+                    for (auto& cam : cameras) if (cam) cam->presenter.reset();
+                    playback = std::make_unique<Playback>(device.sampleRate, device.bufferFrames, plan->timeline->timelineEnd, audio);
+                    playback->renderer.setPlan(plan->timeline, std::move(plan->audioSources));
+                    playback->video.prepare(std::move(plan->videos));
+                    for (unsigned i = 0; i < 2; ++i) if (hosts[i]) playback->video.attachPlaybackView(i, hosts[i]);
+                    playback->output.start(playback->transport); playback->transport.seek(std::max(cursor, Sample{0}));
+                    if (wantPlay) playback->transport.play();
+                    notice.clear();
+                }
+                playback->plan = std::move(plan->timeline);
+                pendingLatest = false;
             }
             catch (const std::exception& e) { playbackPreparationFailed(juce::String::fromUTF8(e.what())); }
             catch (...) { playbackPreparationFailed(k("알 수 없는 재생 준비 오류")); }
@@ -731,9 +813,10 @@ void RecorderSession::tick()
             if (!firstPlaybackAudioQpc) firstPlaybackAudioQpc = state.firstBlockQpc;
             if (!firstPlaybackAudibleQpc) firstPlaybackAudibleQpc = state.firstAudibleQpc;
             const auto frame = playback->video.lastPresentation(0);
-            if (!firstPlaybackVideoQpc && frame.generation == state.generation && frame.qpc >= playbackButtonQpc) firstPlaybackVideoQpc = frame.qpc;
+            if (!firstPlaybackVideoQpc && frame.generation == playback->transport.currentVideoGeneration() && frame.qpc >= playbackButtonQpc) firstPlaybackVideoQpc = frame.qpc;
         }
-        if (state.state == TransportState::paused || state.state == TransportState::failed) wantPlay = false;
+        if (state.generation == playback->transport.generation() && (state.state == TransportState::stopped
+            || state.state == TransportState::paused || state.state == TransportState::failed)) wantPlay = false;
     }
     else if (timeline && !recording() && (pendingLatest || error.isEmpty())) preparePlayback();
     else presentLive();

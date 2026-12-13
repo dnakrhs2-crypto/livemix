@@ -544,6 +544,31 @@ int runTimelineUxTests()
         v.edits.clickClip(second); v.selectionChanged(); image = TimelineUxTestAccess::rowImage(v);
         require(image.getPixelAt(int(xAt(v, 13)) + 5, y) == Palette::accent && image.getPixelAt(int(xAt(v, 18)) - 5, y) == Palette::meterYellow, "Handles do not distinguish the extendable start from the source end");
     });
+    suite.test("Range display, menu Delete and split use the same off-grid join", []
+    {
+        auto p = offGridFixture();
+        constexpr Sample seam = 320640;
+        for (auto& t : p.tracks) t.clips.edit()[1].timelineStartSample = seam;
+        RecorderDocument d; require(d.adopt(p, {}, {}).wasOk(), "Join fixture");
+        TimelineView v(d); v.setSize(1180, 620); v.refresh(false, seam, {});
+        const auto& second = p.tracks[0].clips.items()[1];
+        v.edits.clickClip(second.clipId);
+        require(v.invoke(TimelineAction::split).wasOk() && d.getProject().editRevision == p.editRevision,
+            "S at an off-grid start split off a short piece");
+        v.edits.clearSelection();
+        TimelineUxTestAccess::selectRange(v, 240123, seam);
+        const auto range = v.edits.selectedRange();
+        require(range && range->start == 240000 && range->start + range->length == seam, "Displayed endpoints differ from cut");
+        const auto menu = TimelineUxTestAccess::menuContext(v);
+        v.edits.setRange(48000, 96000);
+        TimelineUxTestAccess::menuResult(v, int(TimelineAction::remove) + 1, menu);
+        require(d.getProject().editRevision == p.editRevision, "Menu deleted a different range");
+        v.edits.setRange(240123, seam);
+        require(v.invoke(TimelineAction::remove).wasOk() && d.getSelection().empty(), "Time cut selected unrelated clips");
+        for (const auto& t : d.getProject().tracks)
+            require(t.clips.items().size() == 2 && t.clips.items()[0].timelineEnd() == range->start
+                && t.clips.items()[1].timelineStartSample == seam, "Range end rounded into next take");
+    });
     suite.test("Rows magnet commits the exact off-grid neighbour end", []
     {
         RecorderDocument d; const auto p = offGridFixture(); require(d.adopt(p, {}, {}).wasOk(), "Off-grid adopt");

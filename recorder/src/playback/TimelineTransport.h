@@ -32,6 +32,8 @@ public:
     void goToStart();
     void stagePlan(std::shared_ptr<const CompiledRenderPlan>, std::vector<AudioSourceBinding>,
                    std::vector<PlaybackVideoClip>, AudioSourceMask = {});
+    void updatePlan(TimelineAudioRenderer&, std::shared_ptr<const CompiledRenderPlan>, std::vector<AudioSourceBinding>,
+                    std::vector<PlaybackVideoClip>, bool audioChanged, bool videoChanged);
     // Single-owner coordinator: wait on wakeHandle() plus window messages, then
     // service. Video publication/receipt and ASIO publication signal immediately.
     // File/GPU preparation remains on workers; no service() call from the callback.
@@ -42,6 +44,7 @@ public:
     TransportSnapshot snapshot() const noexcept;
     Sample playhead(std::int64_t nowQpc) const noexcept; // owner: includes unacknowledged/throttled scrubs
     std::uint64_t generation() const noexcept { return requestedGeneration; } // control owner
+    std::uint64_t currentVideoGeneration() const noexcept { return videoGeneration; }
     juce::Result status() const;
     // Call only after normal output is detached. Dubbing shares the Recorder
     // ASIO device; while locked no seek/play/pause/output preparation can mutate it.
@@ -51,7 +54,7 @@ public:
     static Sample audibleCursor(const TransportSnapshot&, std::uint32_t Fs, std::int64_t qpcFrequency,
                                 std::int64_t nowQpc, std::int64_t displayLeadTicks = 0) noexcept;
 private:
-    enum class Kind { prepare, ready, start, pause, stopped, fail };
+    enum class Kind { prepare, ready, start, pause, stopped, length, fail };
     struct Command { Kind kind; std::uint64_t generation; Sample target; std::int64_t output; Sample timelineEnd = 0; };
     void send(Command);
     void publish(const BlockStamp&) noexcept;
@@ -59,7 +62,7 @@ private:
     const std::int64_t frequency;
     PlaybackPcmQueue& queue;
     Sample end;
-    Sample rtEnd; // callback-owned; changes with the acknowledged Prepare command
+    Sample rtEnd; // callback-owned; updated by prepare or a live length change
     struct PendingPlan
     {
         std::shared_ptr<const CompiledRenderPlan> plan;
@@ -68,6 +71,8 @@ private:
         AudioSourceMask mask;
     };
     std::unique_ptr<PendingPlan> pendingPlan; // control owner only
+    struct VideoChange { Sample boundary; std::vector<PlaybackVideoClip> clips; };
+    std::optional<VideoChange> pendingVideo;
     const std::shared_ptr<PlaybackWakeEvent> wake = std::make_shared<PlaybackWakeEvent>();
     BoundedSpscQueue<Command, 64> commands;
     struct SeekMailbox

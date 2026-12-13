@@ -69,6 +69,7 @@ bool cameraPanelHasLabel(const CameraSettingsPanel& panel, const juce::String& t
 struct Lane
 {
     std::atomic<unsigned> prepares{0}, packets{0}, offers{0};
+    bool failPrepare = false;
     std::atomic<bool> failed{false}, throwAudio{false}, finishing{false}, release{true};
     std::atomic<std::int64_t> start{-1}, end{-1}, available{0};
 };
@@ -79,6 +80,7 @@ public:
     void prepare(const juce::File& path, NvencProfile, Rational, const AVCodecContext&) override
     {
         ++lane->prepares; output = path;
+        if (lane->failPrepare) throw std::runtime_error("Encoder unavailable");
         require(output.withFileExtension("recording.mp4").replaceWithText("camera-slot lifecycle double; not media"), "Create explicit test double");
     }
     void startAt(ClockMapping clock, std::int64_t n0, unsigned, std::function<std::int64_t()>) override
@@ -93,7 +95,7 @@ public:
     void finish() override
     {
         lane->finishing = true; until([&] { return lane->release.load(); });
-        if (!output.existsAsFile()) require(output.withFileExtension("recording.mp4").moveFileTo(output), "Finalize test double");
+        if (!lane->failPrepare && !output.existsAsFile()) require(output.withFileExtension("recording.mp4").moveFileTo(output), "Finalize test double");
     }
     bool failed() const noexcept override { return lane->failed.load(); }
     std::int64_t availableSamples() const noexcept override { return lane->available.load(); }
@@ -331,7 +333,9 @@ int runCameraSlotTests()
     suite.test("Cam2 disconnect leaves its gap and preserves cam1/raw WAV through Nstop", []
     {
         Fixture f; const auto n0 = f.begin(); for (int i = 0; i < 10; ++i) f.feed();
+        require(f.take.cameraRecording(0) && f.take.cameraRecording(1), "Both cameras should be recording");
         f.take.cameraFailed(1, 22); f.take.tick(); const auto available = f.lanes[1]->available.load();
+        require(f.take.cameraRecording(0) && !f.take.cameraRecording(1), "Disconnected cam2 still indicates recording");
         require(f.take.warning().contains(juce::String::fromUTF8("캠2 연결이 끊겼습니다. 캠1과 원본 녹음은 계속됩니다.")), "Exact partial-failure banner");
         require(f.take.state() == TakeController::State::recording && f.audio.stopSample() < 0, "Cam2 failure never stops healthy collection");
         f.stopAt(n0 + 8001); f.finish(); const auto& p = f.document.getProject(); const auto& t = p.media->takes.front();
@@ -346,6 +350,17 @@ int runCameraSlotTests()
         Fixture f; const auto n0 = f.begin(); f.lanes[failed]->throwAudio = true; f.stopAt(n0 + 8001); f.finish();
         require(f.lanes[failed]->failed && f.lanes[1 - failed]->packets > 0 && !f.lanes[1 - failed]->failed, "AAC fanout isolates exceptions per lane");
         require(!f.audio.referenceFailed() && std::int64_t(f.take.report()["audio"]["wav"]["writtenSamplesPerMic"]) == 8001, "Reference dispatcher and raw writer stay alive");
+    });
+    suite.test("Cam2 encoder preparation failure leaves REC only on cam1", []
+    {
+        Fixture f; f.lanes[1]->failPrepare = true;
+        const auto n0 = f.begin();
+        require(f.take.cameraRecording(0) && !f.take.cameraRecording(1) && !f.take.cameraDisconnected(1),
+                "An encoder that never started must not report REC or a disconnected camera");
+        f.stopAt(n0 + 1601); f.finish();
+        require(f.take.state() == TakeController::State::partialFailure && !f.take.cameraRecording(0)
+                && !f.lanes[0]->failed && std::int64_t(f.take.report()["audio"]["wav"]["writtenSamplesPerMic"]) == 1601,
+                "Failed encoder stopped camera 1 or the original WAV");
     });
     suite.test("Stale frame and disconnect generations are ignored independently", []
     {

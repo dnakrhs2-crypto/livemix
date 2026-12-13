@@ -173,6 +173,7 @@ RecorderProject apply(const RecorderProject& before, const juce::var& record)
 struct TakeLog
 {
     juce::var start;
+    std::vector<Marker> markers;
     std::map<juce::String, JournalFilePosition> positions;
     bool stopped = false, finalized = false;
     Sample stop = 0;
@@ -396,6 +397,9 @@ juce::Result RecoveryScanner::run(const juce::File& root, RecoveryReport& report
                         require(prior == t.positions.end() || (p.firstSample == prior->second.firstSample && p.validSamples >= prior->second.validSamples && p.validBytes >= prior->second.validBytes), juce::String::fromUTF8("테이크 저장 위치가 이전 위치로 돌아갔습니다."));
                         t.positions[p.path] = p; referenced.insert(p.path);
                     }
+                else if (r.kind == JournalKind::TakeMarker)
+                    t.markers.push_back({id(r.payload["markerId"]), number(r.payload["sample"]),
+                                         r.payload["name"].toString(), r.payload["colour"].toString()});
                 else if (r.kind == JournalKind::TakeStopped) { t.stopped = true; t.stop = number(r.payload["Nstop"]); t.placementTransaction = id(r.payload["placementEditId"]); }
                 else if (r.kind == JournalKind::TakeFinalized) t.finalized = true;
             }
@@ -610,6 +614,10 @@ juce::Result RecoveryScanner::run(const juce::File& root, RecoveryReport& report
                     lane->clips.edit().push_back(clip); ++report.addedClips;
                 }
                 if (link.clipIds.size() > 1) report.project.linkGroups.push_back(link);
+                // The normal placement edit already includes its markers (and
+                // may have been undone). Only an unplaced take needs them here.
+                auto& markers = report.project.markers;
+                markers.insert(markers.end(), state.markers.begin(), state.markers.end());
             }
             require(report.project.editRevision < INT64_MAX, juce::String::fromUTF8("복구 편집 버전이 처리 가능한 범위를 넘었습니다.")); ++report.project.editRevision; ++report.changedTakes; committedRecoveryTakes.insert(takeId); report.messages.add(message);
             auto summary = object(); set(summary, "takeId", takeId); set(summary, "number", take.number); set(summary, "logicalSamples", integer(length)); set(summary, "cameras", cameraReports); set(summary, "assets", assetReports);

@@ -66,7 +66,9 @@ public:
     // Sole sync worker only; feed via AsioTimingBridge::drain. Regression/scratch
     // allocation never runs on the audio callback. The window is decimated to
     // <=2048 observations while every BlockStamp is checked for discontinuity.
-    bool observe(const BlockStamp&);
+    // A positionless device can anchor each fresh fit to the recording cursor
+    // of that block. Standalone probes start their local counter at zero.
+    bool observe(const BlockStamp&, std::int64_t fallbackOrigin = 0);
     void reset(ClockEpochReason = ClockEpochReason::explicitReset);
     std::optional<ClockSnapshot> snapshot() const noexcept { return published.read(); }
     std::optional<std::int64_t> mapToSample(std::int64_t qpc) const noexcept;

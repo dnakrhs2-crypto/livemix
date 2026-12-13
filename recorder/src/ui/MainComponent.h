@@ -6,6 +6,7 @@
 #include "AudioImportPanel.h"
 #include "app/RecorderSession.h"
 #include "app/RecorderPowerMonitor.h"
+#include "storage/EditJournal.h"
 #include <optional>
 
 namespace gocue::recorder
@@ -43,7 +44,7 @@ private:
     friend struct ImportUiTestAccess;
     struct FileResult
     {
-        juce::Result result = juce::Result::ok(); bool opening = false, recovered = false;
+        juce::Result result = juce::Result::ok(); bool opening = false, retry = false;
         juce::File file; RecorderProject loaded; CheckpointInfo info; RecorderDocument::Snapshot written;
     };
     struct Demo
@@ -62,8 +63,12 @@ private:
     void globalFocusChanged(juce::Component*) override;
     void refresh(); void setTimeline(bool); void recordClicked(); void stopClicked(); void latestClicked();
     void promptMarker(); void dismissMarkerPrompt();
-    void projectMenu(); void newProjectDialog(); void chooseOpen(); void saveProject(); void saveTo(const juce::File&);
+    void projectMenu(); void newProjectDialog(); void chooseOpen(); void saveProject();
     void beforeSwitch(std::function<void()>); void showSettings(); void persistSettings(); void continueClose();
+    void applyDeviceSettings();
+    void openProjectFile(const juce::File&, bool retry);
+    void attachJournal();
+    juce::Result stopJournal();
     void demoTick(); void finishDemo(const juce::String&, const juce::String&);
     void publishLifecycle();
     void retryFinalization();
@@ -76,6 +81,7 @@ private:
     void settingsFailed(const juce::String&);
     RecorderDocument& document;
     RecorderSettings& settings;
+    std::unique_ptr<EditJournalWorker> editJournal;
     RecordView recordView;
     TimelineView timelineView;
     RecorderSession session; // joins native host users before RecordView destruction
@@ -97,7 +103,7 @@ private:
     std::function<void()> afterSave, closeAction;
     bool timeline = false, refreshPending = true, settingsPending = false;
     bool devicesEnabled = true, promptAfterStartupOpen = false;
-    std::optional<UserSettings> pendingConfigure; // a settings edit made while the previous one is still applying
+    std::optional<UserSettings> pendingAudio, pendingCameras;
     juce::Time launchedAt = juce::Time::getCurrentTime(), lastQuietCheck;
     juce::int64 remainingBytes = -1;
     std::uint64_t spaceGeneration = 0;

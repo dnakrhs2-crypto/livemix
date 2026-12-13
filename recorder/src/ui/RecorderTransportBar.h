@@ -8,7 +8,7 @@ class RecorderTransportBar : public juce::Component
 {
 public:
     RecorderTransportBar();
-    void setState(bool enabled, bool playing, Sample, unsigned Fs);
+    void setState(bool enabled, bool playEnabled, Sample, unsigned Fs);
     void setWaveformScale(unsigned);
     void paint(juce::Graphics&) override;
     void resized() override;

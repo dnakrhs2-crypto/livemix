@@ -1,4 +1,5 @@
 #include "CrashFixtures.h"
+#include "media/MediaIndex.h"
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -214,14 +215,30 @@ int runRecoveryTests()
     {
         Fixture f; auto config = crashFixture::wavConfig(f.root, 2); const auto prefix = "media/takes/" + config.takeId.toDashedString() + "/";
         for (int c = 1; c <= 2; ++c) config.additionalFiles.push_back({juce::Uuid().toDashedString(), prefix + "cam" + juce::String(c) + ".recording.mp4", prefix + "cam" + juce::String(c) + ".mp4"});
-        { crashFixture::Camera camera(f.root.getChildFile(prefix + "cam1.mp4")); for (int i = 0; i < 150; ++i) camera.frame(); camera.finish(); }
-        { crashFixture::Camera camera(f.root.getChildFile(prefix + "cam2.mp4")); for (int i = 0; i < 114; ++i) camera.frame(); camera.finish(); }
+        { crashFixture::Camera camera(f.root.getChildFile(prefix + "cam1.mp4"), nullptr, {}, 180); for (int i = 0; i < 150; ++i) camera.frame(); camera.finish(); }
+        { crashFixture::Camera camera(f.root.getChildFile(prefix + "cam2.mp4"), nullptr, {}, 270); for (int i = 0; i < 114; ++i) camera.frame(); camera.finish(); }
+        // Cam2 has an older packet index, with rotation only in the MP4 header.
+        const auto index = Mp4RecoveryIndex::pathFor(f.root.getChildFile(prefix + "cam2.mp4"));
+        const auto legacy = f.root.getChildFile("legacy.log");
+        Log copy; copy.open(legacy, true);
+        const auto read = Log::read(index, [&](const Record& record)
+        {
+            auto payload = record.payload.clone();
+            if (record.kind == Kind::codec)
+                for (auto& stream : *payload["streams"].getArray()) stream.getDynamicObject()->removeProperty("rotation");
+            copy.append(record.kind, payload, record.transaction);
+            return true;
+        });
+        copy.close();
+        require(!read.ignoredTail && legacy.replaceFileIn(index), "Prepare legacy camera index");
         WavTrackWriter wav(config); check(wav.start()); for (unsigned i = 0; i < 150; ++i) { crashFixture::push(wav, std::uint64_t(i) * 1600, 1600, 2); while (wav.queueFrames() > 48000) Sleep(1); } check(wav.stop(240000, juce::Uuid()));
         const auto before = crashFixture::hashes(f.root, true); RecoveryReport report; check(RecoveryScanner().run(f.root, report));
         const auto* take = report.project.media->findTake(config.takeId.toString()); require(take != nullptr, "Partial take absent");
         const auto* cam1 = report.project.media->findAsset(take->cam1AssetId); const auto* cam2 = report.project.media->findAsset(take->cam2AssetId);
         require(cam1->availableRanges.size() == 1 && cam1->availableRanges[0].length == 240000 && cam1->gaps.empty(), "Good camera shortened");
         require(cam2->availableRanges.size() == 1 && cam2->availableRanges[0].length == 182400 && cam2->gaps.back().length == 57600, "Cam2 gap wrong");
+        require(MediaIndex().openVideo(f.root.getChildFile(cam1->relativePath), 48000)->rotation == 180
+             && MediaIndex().openVideo(f.root.getChildFile(cam2->relativePath), 48000)->rotation == 270, "Independent camera rotations changed");
         for (const auto& mic : take->microphoneAssetIds) require(report.project.media->findAsset(mic)->availableRanges[0].length == 240000, "Good WAV shortened");
         require(report.messages.joinIntoString(" ").contains(juce::String::fromUTF8("캠2 마지막 1.2초 없음")), "Korean actual gap report missing");
         require(before == crashFixture::hashes(f.root, true), "Camera recovery changed original bytes");
