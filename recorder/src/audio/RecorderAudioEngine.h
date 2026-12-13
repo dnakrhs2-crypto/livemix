@@ -69,6 +69,7 @@ public:
     // After Nstop, caller places metadata first. These are blocking worker APIs.
     juce::Result finishCapture(const juce::Uuid& placementEditId);
     juce::Result finishJournal(bool complete);
+    void queueMarker(const Marker&); // owner thread, after preparation
     const AVCodecContext* referenceContext() const; // copy codec parameters before startAt
     void pollDeviceEvents(); // control; detects reset even if no next buffer arrives
     bool clockReady() const;

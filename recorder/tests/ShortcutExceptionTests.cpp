@@ -75,6 +75,7 @@ struct ShortcutExceptionTestAccess
         std::promise<MainComponent::FileResult> promise; main.fileWork = promise.get_future(); promise.set_exception(error);
     }
     static bool filePending(MainComponent& main) { return main.fileWork.valid(); }
+    static juce::TextButton& retryButton(MainComponent& main) { return main.retryButton; }
     static void persist(MainComponent& main) { main.persistSettings(); }
     static bool settingsPending(MainComponent& main) { return main.settingsWork.valid() || main.settingsPending; }
     static void failSettings(MainComponent& main, std::exception_ptr error)
@@ -365,6 +366,11 @@ int runShortcutExceptionTests()
         const auto& queued = Access::queuedMarkers(f.main);
         require(queued.size() == 1 && queued[0].sample == at && queued[0].name == name && queued[0].colour == "#2bb5b5", "Live marker lost request time, name or colour");
         require(f.document.getProject().markers.empty(), "Live marker published before placement");
+        Access::markerButton(f.main);
+        auto* next = Access::marker(f.main);
+        require(next && next->getTextEditorContents("markerName") == ko("마커 2"), "Live marker number ignored a confirmed marker");
+        next->triggerButtonClick(ko("취소"));
+        until([&] { pump(); return Access::marker(f.main) == nullptr; });
         f.finish(); Access::tick(f.main);
         require(f.document.getProject().markers.size() == 1 && f.document.getProject().markers[0].sample == at
             && f.document.getProject().markers[0].name == name && f.document.getProject().markers[0].colour == "#2bb5b5", "Placed take lost the named marker or colour");
@@ -399,6 +405,56 @@ int runShortcutExceptionTests()
         }
         require(Access::recordView(f.main).stopButton.getTooltip() == ko("녹화 정지 · spacebar"), "Stop tooltip encoding/default");
         require(RecorderUpdater::aboutText().startsWith(juce::String::fromUTF8(RECORDER_DISPLAY_NAME)), "About identity encoding");
+    });
+    suite.test("New project saves edits made after the form opened", []
+    {
+        MainFixture f; f.main.initialiseProject({}, false, false);
+        const auto settle = [&] { until([&] { Access::tick(f.main); pump(); return !Access::filePending(f.main); }); };
+        f.main.createProject("First", f.folder.root.getChildFile("first"), 30); settle();
+        const auto first = f.document.getFile();
+        require(first.existsAsFile(), "First project was not created");
+        Access::newProject(f.main);
+        auto& form = Access::projectForm(f.main);
+        const auto second = f.folder.root.getChildFile("second");
+        form.folder.setText(second.getFullPathName());
+        require(f.document.performEdit("Rename", [](EditState& e) { e.name = "Before switch"; }).wasOk(), "Edit while form is open");
+        form.create.onClick(); settle();
+        RecorderProject saved;
+        require(f.document.getFile() == second.getChildFile("project.recorder")
+                && RecorderSerializer::readCheckpoint(first, saved, nullptr, false).wasOk()
+                && saved.name == "Before switch", "New project discarded an edit to its predecessor");
+    });
+    suite.test("Failed save keeps the document and history, then close can retry after the backup conflict is resolved", []
+    {
+        MainFixture f; f.main.initialiseProject({}, false, false);
+        const auto tick = [&] { Access::tick(f.main); pump(); };
+        f.main.createProject("First", f.folder.root.getChildFile("first"), 30);
+        until([&] { tick(); return !Access::filePending(f.main); });
+        const auto first = f.document.getFile();
+        require(first.existsAsFile(), "Create saved project");
+        const auto backup = first.getSiblingFile("project.recorder.bak");
+        RecorderProject other;
+        require(RecorderSerializer::writeCheckpoint(backup, other).wasOk(), "Prepare a backup for a different project");
+        Marker marker; marker.sample = 12000;
+        require(f.document.addMarker(marker).wasOk(), "Add marker before switch");
+        const auto before = f.document.snapshot();
+        const auto second = f.folder.root.getChildFile("second");
+        f.main.createProject("Second", second, 30);
+        until([&] { tick(); return !Access::filePending(f.main); });
+        require(!second.exists() && f.document.snapshot() == before && f.document.isDirty()
+            && f.document.getHistory().undoDepth() == 1 && f.document.getError().isNotEmpty(), "Switched after failed save");
+        bool closed = false;
+        f.main.requestClose([&] { closed = true; });
+        auto& retry = Access::retryButton(f.main);
+        until([&] { tick(); return closed || (!Access::filePending(f.main) && retry.isVisible()); });
+        RecorderProject saved;
+        require(!closed && RecorderSerializer::readCheckpoint(backup, saved, nullptr, false).wasOk()
+                && saved.projectId == other.projectId, "Overwrote another project's backup");
+        require(backup.deleteFile(), "Remove the conflicting test backup");
+        retry.onClick();
+        until([&] { tick(); return closed; });
+        require(RecorderSerializer::readCheckpoint(first, saved, nullptr, false).wasOk()
+                && saved.markers.size() == 1 && saved.markers[0].markerId == marker.markerId, "Save retry lost the pending marker");
     });
     suite.test("Failed recent startup opens a form with existing parent folder; suppressed modes stay quiet", []
     {

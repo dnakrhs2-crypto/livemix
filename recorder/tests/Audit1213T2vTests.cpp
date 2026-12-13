@@ -114,8 +114,8 @@ juce::String names(const RecorderProject& p)
 class Camera final : public ITakeVideoStream
 {
 public:
-    void prepare(const juce::File& file, NvencProfile, Rational, const AVCodecContext&) override
-    { writer = std::make_unique<crashFixture::Camera>(file); }
+    void prepare(const juce::File& file, NvencProfile profile, Rational, const AVCodecContext&) override
+    { writer = std::make_unique<crashFixture::Camera>(file, nullptr, recovery::Hook{}, profile.displayRotation); }
     void startAt(ClockMapping, Sample, unsigned, std::function<Sample()>) override {}
     void offer(const VideoSurface&) noexcept override {}
     void audioPacket(const AVPacket& packet) override
@@ -209,11 +209,13 @@ struct App
     }
 };
 
-juce::String editRecoveredProject(const juce::File& root)
+juce::String editRecoveredProject(const juce::File& root, const juce::String& expected)
 {
     const auto file = primary(root);
     App a(root, true);
-    require(names(a.doc.getProject()) == "base" && a.doc.getRecoveryMessage().isNotEmpty(), "Backup was not recovered");
+    const auto restored = names(a.doc.getProject());
+    require(restored == expected && a.doc.getRecoveryMessage().isNotEmpty(),
+            ("Wrong backup recovery: [" + restored + "] expected [" + expected + "]").toRawUTF8());
     a.marker("after-recovery");
     const auto edit = names(a.doc.getProject());
     const bool submitted = a.ctrlS();
@@ -236,7 +238,7 @@ juce::String editRecoveredProject(const juce::File& root)
               << "\n  close=" << closeError << " retried=" << retried << " retry error=" << a.doc.getError()
               << " retry visible=" << retryReady(a.main) << " closed=" << closed << " primary valid=" << valid
               << " document=[" << edit << "]\n";
-    require(!dirty && closed, "Recovered edits must save and allow a normal close");
+    require(submitted && !dirty && closed, "Recovered edits must save and allow a normal close");
     return edit;
 }
 
@@ -254,10 +256,35 @@ void backupSave()
     const auto backup = file.getSiblingFile("project.recorder.bak");
     require(names(disk(backup)) == "base" && disk(file).markers.size() == 2, "Wrong backup fixture");
     require(file.replaceWithText(file.loadFileAsString().substring(0, 32)), "Could not truncate the primary");
-    const auto expected = editRecoveredProject(root);
-    // A newer recovery checkpoint may legitimately preserve a damaged primary.
+    const auto damaged = file.loadFileAsString();
+    // The backup's journal now contains the later confirmed marker as well.
+    const auto expected = editRecoveredProject(root, "base,newer");
+    require(file.loadFileAsString() == damaged, "Damaged primary must be preserved");
     App reopened(root, true);
     require(names(reopened.doc.getProject()) == expected, "Reopen must include edits saved after recovery");
+}
+
+void legacyBackupSave(bool missing)
+{
+    juce::TemporaryFile scratch;
+    const auto root = scratch.getFile(), file = primary(root);
+    // Projects saved before the app attached an edit journal have only a .bak.
+    RecorderDocument old;
+    check(old.saveCheckpoint(file));
+    Marker m; m.name = "base"; check(old.addMarker(m)); check(old.saveCheckpoint(file));
+    Marker newer; newer.name = "newer"; check(old.addMarker(newer)); check(old.saveCheckpoint(file));
+    const auto backup = file.getSiblingFile("project.recorder.bak");
+    CheckpointInfo prior;
+    RecorderProject saved;
+    check(RecorderSerializer::readCheckpoint(backup, saved, &prior, false));
+    require(prior.generation > 1 && names(saved) == "base", "Expected a multi-generation backup");
+    if (missing) require(file.deleteFile(), "Could not remove disposable primary");
+    else require(file.replaceWithText("truncated"), "Could not damage disposable primary");
+    const auto expected = editRecoveredProject(root, "base");
+    App reopened(root, true);
+    require(names(reopened.doc.getProject()) == expected && reopened.doc.checkpointInfo().generation > prior.generation,
+            "New save must supersede the older backup");
+    if (!missing) require(file.loadFileAsString() == "truncated", "Overwrote damaged primary");
 }
 
 void copiedProject()
@@ -428,6 +455,9 @@ juce::String markerRecord(const Marker& m)
 
 void markDuringTake(App& a, Live& live, juce::StringArray& observations)
 {
+    auto settings = a.settings.get();
+    settings.cameraRotation[0] = 90;
+    a.session.setCameraRotation(settings);
     live.start();
     live.reach(3);
     a.marker("intro", "#e0443a");
@@ -462,8 +492,8 @@ void deleteTail(App& a, Live& live, juce::StringArray& observations)
             if (title.startsWith(ko("구간 삭제하고 당기기"))) ripple = handler;
             if (title == ko("삭제 (Delete)")) remove = handler;
         }
-    // No direct invoke(rippleAll) fallback. At the very end there is nothing
-    // to pull left, so also measure ordinary Delete as a separate observation.
+    // At the end there is nothing to pull left. Either menu command must
+    // leave the same 30-second timeline before and after the interruption.
     observations.add(ripple ? "ripple" : "Delete");
     observations.add(items.joinIntoString(" / "));
     auto* chosen = ripple ? ripple : remove;
@@ -474,6 +504,7 @@ void deleteTail(App& a, Live& live, juce::StringArray& observations)
             ("Unexpected edited end " + juce::String(a.doc.getProject().activeTimelineEnd())
              + " after deleting from 30 s to " + juce::String(untilFrame)).toRawUTF8());
     runUiFor(11000);
+    require(disk(a.doc.getFile()).activeTimelineEnd() == 30 * rate, "Automatic checkpoint missed the deletion before Record");
     click(a.record.recordTab);
     live.start();
     live.reach(10);
@@ -549,14 +580,13 @@ juce::StringArray interrupt(const juce::File& root)
     return lines;
 }
 
-bool tailRecovery()
+void tailRecovery()
 {
     juce::TemporaryFile scratch;
     const auto root = scratch.getFile().getChildFile("tail");
     const auto observed = interrupt(root);
     require(observed.size() == 5, "Missing edit observation");
-    const bool exact = observed[0] == "ripple";
-    std::cout << "  edit menu: " << observed[1] << "\n  " << (exact ? "ripple" : "ordinary Delete control only")
+    std::cout << "  edit menu: " << observed[1] << "\n  " << observed[0]
               << " first end=" << observed[2] << " edited end=" << 30 * rate << " on disk=" << observed[3] << '\n';
     App app(root, true);
     const auto& p = app.doc.getProject();
@@ -577,8 +607,7 @@ bool tailRecovery()
                       << " [" << clip.timelineStartSample << "," << clip.timelineEnd() << ")\n";
         }
     std::cout << "  expected end=" << end << " recovered end=" << p.activeTimelineEnd() << " trailing clips=" << trailing << '\n';
-    if (exact) require(trailing == 0 && p.activeTimelineEnd() == end, "Deleted tail returned after recovery");
-    return exact;
+    require(trailing == 0 && p.activeTimelineEnd() == end, "Deleted tail returned after recovery");
 }
 
 void liveMarkerRecovery()
@@ -592,6 +621,8 @@ void liveMarkerRecovery()
     require(p.media->takes.size() == 1 && p.media->assets.size() == 2, "Expected one recovered camera and microphone");
     const auto& take = p.media->takes.front();
     require(take.cam1AssetId.isNotEmpty() && take.microphoneAssetIds.size() == 1, "Recovered inputs missing");
+    const auto camera = a.doc.getFile().getParentDirectory().getChildFile(p.media->findAsset(take.cam1AssetId)->relativePath);
+    require(MediaIndex().openVideo(camera, rate)->rotation == 90, "Interrupted recording lost cam1 rotation");
     for (const auto& asset : p.media->assets)
     {
         std::cout << "  " << (asset.kind == AssetKind::camera ? "cam1" : "mic") << " available";
@@ -622,21 +653,12 @@ int runAudit1213T2vTests()
         return captureChild(root);
     }
     recorder_test::Suite suite;
-    unsigned unavailable = 0;
     suite.test("audit1213 T2v-2: save and close after backup recovery", backupSave);
+    suite.test("Save after backup recovery without an edit journal", [] { legacyBackupSave(false); });
+    suite.test("Save after loss of the primary with a later-generation backup", [] { legacyBackupSave(true); });
     suite.test("audit1213 T2v-4: open and save the selected draft", copiedProject);
-    const auto tail = "audit1213 T2v-1: recover after ripple deleting the last 30 seconds";
-    // Suite::test only supports PASS/FAIL. A missing user command is neither.
-    recorder_test::noteLatestTest(tail);
-    try
-    {
-        if (tailRecovery()) { ++suite.passed; std::cout << "PASS " << tail << '\n'; }
-        else { ++unavailable; std::cout << "UNAVAILABLE " << tail << " (no ripple command in Edit)\n"; }
-    }
-    catch (const std::exception& e) { ++suite.failed; std::cerr << "FAIL " << tail << ": " << e.what() << '\n'; }
+    suite.test("audit1213 T2v-1: recover after ripple deleting the last 30 seconds", tailRecovery);
     suite.test("audit1213 T2v-6: recover confirmed live markers", liveMarkerRecovery);
     suite.test("audit1213 T2v-8: save a marker during final export", exportSave);
-    std::cout << "audit1213-t2v: " << suite.passed << " passed, " << suite.failed << " failed, "
-              << unavailable << " unavailable\n";
-    return suite.failed ? 1 : 0;
+    return suite.result("audit1213-t2v");
 }

@@ -661,15 +661,14 @@ void DubbingController::tick()
                 if (update.failed()) { s.message = update.getErrorMessage(); s.fail(Failure::storage); }
             }
             s.saved = s.document.snapshot(); s.saving = true;
-            s.work = std::async(std::launch::async, [&s]
+            auto save = s.document.checkpointWriter(s.config.projectDirectory.getChildFile("project.recorder"));
+            s.work = std::async(std::launch::async, [&s, save = std::move(save)]
             {
                 try
                 {
                     auto manifest = s.manifest(); jsonSet(manifest, "state", s.failureCode == Failure::none && !s.cameraPartial ? "done" : "partialFailure");
                     writeDurable(s.folder().getChildFile("take.json"), manifest);
-                    const auto projectFile = s.config.projectDirectory.getChildFile("project.recorder");
-                    check(RecorderSerializer::writeCheckpoint(projectFile, *s.saved));
-                    DurableFile durable; check(durable.open(projectFile)); check(durable.flushData()); check(durable.close());
+                    check(save());
                     check(s.audio.finishJournal(s.failureCode == Failure::none && !s.cameraPartial)); return juce::Result::ok();
                 }
                 catch (const std::exception& e) { s.audio.finishJournal(false); s.fail(Failure::storage); return juce::Result::fail(juce::String::fromUTF8(e.what())); }

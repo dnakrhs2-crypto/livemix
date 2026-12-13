@@ -341,12 +341,19 @@ int runUiWiringTests()
         const auto file = folder.root.getChildFile("project/project.recorder"); require(document.saveCheckpoint(file).wasOk(), "Project fixture");
         const auto wav = recorder_import_test::writeWav(folder.root.getChildFile("fixtures"), 48000, 1, 96000);
         RecorderSettings settings(folder.root.getChildFile("settings")); MainComponent main(document, settings); ImportAccess::stopTimer(main);
+        main.initialiseProject(file, false, false);
+        waitImportUi(main, [&] { return main.lifecycleState()->canShutdown(); }); // open and recent-project settings write
+        const auto initial = document.snapshot();
+        const auto cursor = document.checkpointInfo();
         ImportAccess::click(main, wav); waitImportUi(main, [&] { return !ImportAccess::busy(main); });
+        require(document.getProject().tracks.size() == 1, "Import after project open");
         StabilityTestAccess::tab(main, false); main.filesDropped({wav.getFullPathName()}, 10, 10);
         waitImportUi(main, [&] { return !ImportAccess::busy(main); });
+        require(document.getProject().tracks.size() == 2, "Recording view drop");
         require(document.getProject().tracks[1].clips.items()[0].timelineStartSample == 96000, "Recording view must append at captured end");
         ImportAccess::seek(main, 12347); main.filesDropped({wav.getFullPathName()}, 10, 500);
         ImportAccess::seek(main, 54321); waitImportUi(main, [&] { return !ImportAccess::busy(main); });
+        require(document.getProject().tracks.size() == 3, "Timeline drop");
         const auto clip = document.getProject().tracks[2].clips.items()[0];
         require(clip.timelineStartSample == 12347 && ImportAccess::message(main).contains(juce::String::fromUTF8("재생헤드")), "Drop followed a later cursor/mouse location");
         auto& view = StabilityTestAccess::timeline(main); view.edits.clickClip(clip.clipId);
@@ -360,6 +367,10 @@ int runUiWiringTests()
         require(document.getProject().tracks[2].clips.items().size() == 1, "Delete did not remove selected import piece");
         require(document.undo().wasOk() && document.redo().wasOk(), "Imported edit undo/redo");
         require(document.saveCheckpoint(file).wasOk(), "Save edits"); RecorderDocument reopened;
+        auto replayed = *initial; EditJournalReplay replay;
+        require(EditJournal::replay(file.getParentDirectory(), replayed, cursor, replay).wasOk() && !replay.framing.ignoredTail
+            && replay.appliedEdits == 8 && RecorderSerializer::toJson(replayed) == RecorderSerializer::toJson(document.getProject()),
+            "Import, split, move, delete, undo and redo must replay from the original checkpoint");
         require(reopened.openCheckpoint(file).wasOk() && reopened.getProject().tracks[2].clips.items().size() == 1
             && reopened.getProject().tracks[2].clips.items()[0].lengthSamples == 48000, "Imported cut edits not retained");
         ExportActivity activity; ExportControl control(activity); ExportJob job(reopened.getProject(), file.getParentDirectory());

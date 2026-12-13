@@ -361,6 +361,16 @@ void retryEdits()
             && after.media->takes.front().takeId == before->media->takes.front().takeId, "Unexpected project after retry");
     require(markers.size() == 1 && markers.front().name == "Keep" && markers.front().sample == 24000
             && app.doc.getHistory().undoDepth() == depth, "Retry discarded the marker or its undo history");
+    require(!app.doc.isDirty() && app.doc.getRecoveryMessage().isNotEmpty()
+            && after.media->findAsset(after.media->takes.front().cam1AssetId)->mediaGeneration
+                > before->media->findAsset(before->media->takes.front().cam1AssetId)->mediaGeneration,
+            "Retry must complete recovery, not leave the old document untouched");
+    const auto recovered = after.media;
+    check(app.doc.undo());
+    require(app.doc.getProject().markers.empty() && app.doc.getProject().media == recovered, "Undo changed recovered media");
+    check(app.doc.redo());
+    require(app.doc.getProject().markers.size() == 1 && app.doc.getProject().markers.front().markerId == before->markers.front().markerId
+            && app.doc.getProject().media == recovered, "Redo lost the original marker or recovered media");
 }
 
 void micWhileSettingsOpen()

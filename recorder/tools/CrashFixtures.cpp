@@ -31,7 +31,7 @@ void push(WavTrackWriter& writer, std::uint64_t first, std::uint32_t frames, uns
     for (std::uint32_t f = 0; f < frames; ++f) for (unsigned m = 0; m < mics; ++m) data[std::size_t(f) * mics + m] = pcm(first + f, m);
     require(writer.tryPush(data.data(), frames, first), "Synthetic WAV queue rejected block: " + writer.status().getErrorMessage());
 }
-Camera::Camera(const juce::File& file, FileIoFaultAdapter* fault, recovery::Hook hook)
+Camera::Camera(const juce::File& file, FileIoFaultAdapter* fault, recovery::Hook hook, int rotation)
 {
     const auto* encoder = avcodec_find_encoder_by_name("libopenh264"); require(encoder != nullptr, "Pinned SDK libopenh264 required for CPU synthetic harness");
     codec.reset(avcodec_alloc_context3(encoder)); require(codec != nullptr, "Allocate synthetic H264");
@@ -41,7 +41,7 @@ Camera::Camera(const juce::File& file, FileIoFaultAdapter* fault, recovery::Hook
     ffCheck(avcodec_open2(codec.get(), encoder, nullptr), "Open synthetic CPU H264");
     picture->format = codec->pix_fmt; picture->width = codec->width; picture->height = codec->height;
     ffCheck(av_frame_get_buffer(picture.get(), 32), "Allocate synthetic picture");
-    mux = std::make_unique<Mp4TakeWriter>(file, *codec, audio.context(), fault, std::move(hook));
+    mux = std::make_unique<Mp4TakeWriter>(file, *codec, audio.context(), fault, std::move(hook), rotation);
 }
 void Camera::receive()
 {

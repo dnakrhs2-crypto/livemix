@@ -1187,12 +1187,10 @@ juce::Result TakeController::prepare(Config config)
     catch (const std::exception& e) { return juce::Result::fail(juce::String::fromUTF8(e.what())); }
     const auto timebase = s.document.setTimebase(device.sampleRate, {unsigned(config.projectFps), 1});
     if (timebase.failed()) return timebase;
-    if (s.document.getProject().media->assets.empty())
+    if (s.document.getProject().media->assets.empty() || s.document.isDirty())
     {
-        // The first take fixes the project rate: persist it before TakeStarted so a crash during this take still recovers
-        // (RecoveryScanner compares the journal rate with the checkpoint on disk). A failed save does not start recording.
-        // Through the document so an attached journal worker writes state and cursor together (checkpointAndWait);
-        // without a worker this is the serializer's own flushed write plus checkpointFinished.
+        // TakeStarted must follow the first fixed timebase and any edits
+        // used to choose this take's placement.
         const auto saved = s.document.saveCheckpoint(config.projectDirectory.getChildFile("project.recorder"));
         if (saved.failed()) return juce::Result::fail(juce::String::fromUTF8("프로젝트를 저장할 수 없어 녹화를 시작하지 않습니다. ") + saved.getErrorMessage());
     }
@@ -1322,7 +1320,8 @@ void TakeController::tick()
             s.savedSnapshot = s.document.snapshot(); s.saving = true;
             try
             {
-            s.work = launchTakeWorker("save", [&s]
+            auto save = s.document.checkpointWriter(s.config.projectDirectory.getChildFile("project.recorder"));
+            s.work = launchTakeWorker("save", [&s, save = std::move(save)]
             {
                 try
                 {
@@ -1330,8 +1329,7 @@ void TakeController::tick()
                     if (const auto peaks = s.audio.peakCache())
                         PeakCache::write(s.config.projectDirectory.getChildFile("cache/" + s.take.takeId + ".peaks.json"), peaks->snapshot());
                     writeJsonDurable(s.takeFolder().getChildFile("take.json"), s.manifest(s.partial ? "partialFailure" : "done"));
-                    const auto file = s.config.projectDirectory.getChildFile("project.recorder");
-                    requireResult(RecorderSerializer::writeCheckpoint(file, *s.savedSnapshot)); flushExisting(file);
+                    requireResult(save());
                     requireResult(s.audio.finishJournal(!s.partial)); return juce::Result::ok();
                 }
                 catch (...) { throw; } // get() owns cleanup and checkpoint failure publication

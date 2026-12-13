@@ -21,7 +21,7 @@ struct TicketSink : IEditJournalSink
 class Camera
 {
 public:
-    Camera(const juce::File&, FileIoFaultAdapter* = nullptr, recovery::Hook = {});
+    Camera(const juce::File&, FileIoFaultAdapter* = nullptr, recovery::Hook = {}, int rotation = 0);
     void frame();
     void finish();
     Sample samples() const { return count * 1600; }

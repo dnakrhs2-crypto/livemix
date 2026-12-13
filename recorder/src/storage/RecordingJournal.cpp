@@ -1,5 +1,6 @@
 #include "RecordingJournal.h"
 #include "StorageEncoding.h"
+#include "model/RecorderModel.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -57,6 +58,8 @@ bool validPayload(JournalKind kind, const juce::var& p)
     }
     if (!p.isObject() || !uuid(p["takeId"])) return false;
     if (kind == JournalKind::TakeFinalized) return true;
+    if (kind == JournalKind::TakeMarker)
+        return uuid(p["markerId"]) && nonnegative(p["sample"]) && p["name"].isString() && p["colour"].isString();
     if (kind == JournalKind::TakeStopped) return number(p["Nstop"]) && uuid(p["placementEditId"]);
     const auto* files = p["files"].getArray();
     if (!files || files->size() > 128) return false;
@@ -211,6 +214,14 @@ juce::Result RecordingJournal::append(const JournalTakeStarted& s, const juce::U
     }
     set(p, "files", files); set(p, "devices", devices);
     return appendRecord(JournalKind::TakeStarted, txn, p);
+}
+juce::Result RecordingJournal::appendMarker(const juce::Uuid& takeId, const Marker& marker)
+{
+    const juce::Uuid markerId(marker.markerId);
+    auto p = take(takeId);
+    set(p, "markerId", markerId.toDashedString()); set(p, "sample", juce::var(juce::int64(marker.sample)));
+    set(p, "name", marker.name); set(p, "colour", marker.colour);
+    return appendRecord(JournalKind::TakeMarker, markerId, p);
 }
 juce::Result RecordingJournal::append(const JournalCheckpoint& c, const juce::Uuid& txn)
 {

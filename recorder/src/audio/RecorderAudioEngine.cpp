@@ -56,6 +56,8 @@ struct RecorderAudioEngine::Impl final : juce::AudioIODeviceCallback
         IoHealth ioHealth;
         RecordingJournal journal;
         std::mutex journalMutex;
+        std::mutex markerMutex;
+        std::vector<Marker> pendingMarkers;
         std::unique_ptr<WavTrackWriter> wav;
         std::shared_ptr<PeakCache> peakCache;
         std::unique_ptr<ReferenceMixWriter> reference;
@@ -206,6 +208,17 @@ struct RecorderAudioEngine::Impl final : juce::AudioIODeviceCallback
                     if (!startedJournal && requestStart.load(std::memory_order_acquire) >= 0 && fatal.load() == Error::none)
                         startJournal(requestStart.load());
                     const bool finish = finishing.load(std::memory_order_acquire);
+                    if (startedJournal)
+                    {
+                        // Never hold the UI queue lock across a journal flush.
+                        std::vector<Marker> markers;
+                        { std::lock_guard<std::mutex> lock(markerMutex); markers.swap(pendingMarkers); }
+                        if (!markers.empty())
+                        {
+                            std::lock_guard<std::mutex> lock(journalMutex);
+                            for (const auto& marker : markers) check(journal.appendMarker(config.takeId, marker));
+                        }
+                    }
                     if (finish && startedJournal && !stoppedJournal && nstop.load() >= 0)
                     {
                         std::lock_guard<std::mutex> lock(journalMutex);
@@ -806,6 +819,12 @@ juce::Result RecorderAudioEngine::finishCapture(const juce::Uuid& edit)
     if (s->worker.joinable()) s->worker.join();
     if (s->workerError.isNotEmpty()) return juce::Result::fail(s->workerError);
     return s->fatal.load() == Error::none ? juce::Result::ok() : failure("오류로 녹음이 중단되었습니다. 완료된 소재는 보존되었습니다.");
+}
+void RecorderAudioEngine::queueMarker(const Marker& marker)
+{
+    auto& s = *impl->session;
+    std::lock_guard<std::mutex> lock(s.markerMutex);
+    s.pendingMarkers.push_back(marker);
 }
 juce::Result RecorderAudioEngine::finishJournal(bool complete)
 {

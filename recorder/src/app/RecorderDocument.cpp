@@ -89,16 +89,23 @@ void RecorderDocument::newProject(const juce::String& name, std::uint32_t Fs, Fr
     RecorderProject next; next.name = name; next.Fs = Fs; next.fps = fps;
     const auto valid = next.validate(); if (valid.failed()) { fail(valid.getErrorMessage()); return; }
     if (replaceProject(std::move(next)).failed()) return;
-    history.clear(); selection.clear(); file = {}; error.clear(); recovery.clear(); dirty = checkpointRequired = true; savedRevision = 0; journalTransactions.clear(); notify();
+    history.clear(); selection.clear(); file = {}; checkpoint = {}; error.clear(); recovery.clear(); dirty = checkpointRequired = true; savedRevision = 0; journalTransactions.clear(); notify();
 }
-juce::Result RecorderDocument::adopt(RecorderProject next, const juce::File& source, const CheckpointInfo& info)
+juce::Result RecorderDocument::adopt(RecorderProject next, const juce::File& source, const CheckpointInfo& info, bool retryFinalization)
 {
     if (recordingStructureLock) return fail(juce::String::fromUTF8("녹화 중에는 프로젝트를 바꿀 수 없습니다."));
     assertOwner(); if (editing) return juce::Result::fail(juce::String::fromUTF8("편집 작업 중입니다."));
     const juce::ScopedValueSetter<bool> guard(editing, true);
     const auto valid = next.validate(); if (valid.failed()) return fail(valid.getErrorMessage());
+    // Retry may change media generations and revision. Undo entries contain only
+    // edit state, so they remain valid when the saved timeline is unchanged.
+    if (retryFinalization && (file != source || next.projectId != project->projectId || next.Fs != project->Fs
+        || next.fps != project->fps || next.editRevision < project->editRevision
+        || json(RecorderSerializer::editStateToVar(next)) != json(RecorderSerializer::editStateToVar(*project))))
+        return fail(juce::String::fromUTF8("오래되었거나 다른 프로젝트의 기록을 열 수 없습니다."));
     const auto replaced = replaceProject(std::move(next)); if (replaced.failed()) return replaced;
-    history.clear(); selection.clear(); file = source;
+    if (!retryFinalization) { history.clear(); selection.clear(); }
+    file = source; checkpoint = info;
     savedRevision = project->editRevision; dirty = checkpointRequired = false; journalTransactions.clear(); error.clear(); recovery = info.recoveryMessage; notify(); return juce::Result::ok();
 }
 juce::Result RecorderDocument::openCheckpoint(const juce::File& source)
@@ -110,19 +117,29 @@ juce::Result RecorderDocument::saveCheckpoint(const juce::File& target)
 {
     assertOwner(); if (journal && journal->ownsCheckpoint(target))
     {
-        const auto result = journal->checkpointAndWait();
+        const auto result = journal->checkpointAndWait(snapshot());
         if (result.failed()) return fail(result.getErrorMessage());
         return dirty ? fail(juce::String::fromUTF8("확인되지 않은 편집이 남아 있습니다. 마지막 저장 이력을 확인하세요.")) : result;
     }
-    assertOwner(); const auto written = snapshot(); const auto result = RecorderSerializer::writeCheckpoint(target, *written);
-    checkpointFinished(written, target, result); return result;
+    const auto written = snapshot(); CheckpointInfo info;
+    const auto result = RecorderSerializer::writeCheckpoint(target, *written, info);
+    checkpointFinished(written, target, result, &info); return result;
 }
-void RecorderDocument::checkpointFinished(Snapshot written, const juce::File& target, const juce::Result& result)
+std::function<juce::Result()> RecorderDocument::checkpointWriter(const juce::File& target) const
+{
+    assertOwner();
+    if (journal && journal->ownsCheckpoint(target))
+        return [sink = journal, state = snapshot()] { return sink->checkpointAndWait(state); };
+    return [target, state = snapshot()] { return RecorderSerializer::writeCheckpoint(target, *state); };
+}
+void RecorderDocument::checkpointFinished(Snapshot written, const juce::File& target, const juce::Result& result, const CheckpointInfo* info)
 {
     assertOwner(); if (written->projectId != project->projectId) return;
     if (result.failed()) { fail(juce::String::fromUTF8("프로젝트를 저장할 수 없습니다: ") + result.getErrorMessage()); return; }
+    if (info) checkpoint = *info;
     file = target; savedRevision = (std::max)(savedRevision, written->editRevision);
-    if (written->media == project->media && written->Fs == project->Fs && written->fps == project->fps) checkpointRequired = false;
+    if (written->media == project->media && written->Fs == project->Fs && written->fps == project->fps
+        && (!confirmOnCheckpoint || written->editRevision == project->editRevision)) checkpointRequired = false;
     dirty = checkpointRequired || savedRevision < project->editRevision;
     if (!dirty) error.clear();
     notify();
@@ -224,7 +241,7 @@ juce::Result RecorderDocument::publishEdit(RecorderProject next, const juce::Str
     const auto ready = preparePlan(next, plan); if (ready.failed()) return fail(ready.getErrorMessage());
     lastTransaction = delta.transactionId;
     if (addHistory) history.push(editSnapshot(), {static_cast<const EditState&>(next), nextSelection}, name, options);
-    if (next.media != project->media) checkpointRequired = true;
+    if (confirmOnCheckpoint || next.media != project->media) checkpointRequired = true;
     project = std::make_shared<const RecorderProject>(std::move(next)); selection = nextSelection; dirty = true; error.clear();
     renderPlan = std::move(plan);
     if (renderConsumer) renderConsumer->publishPreparedPlan(project->projectId, project->editRevision);
@@ -456,7 +473,7 @@ void RecorderDocument::acknowledgeJournalState(Snapshot written, const juce::Res
 {
     assertOwner(); if (!written || written->projectId != project->projectId) return;
     if (result.failed()) { fail(result.getErrorMessage()); return; }
-    if (written->media == project->media && written->Fs == project->Fs && written->fps == project->fps)
+    if (!confirmOnCheckpoint && written->media == project->media && written->Fs == project->Fs && written->fps == project->fps)
         checkpointRequired = false;
     dirty = checkpointRequired || savedRevision < project->editRevision;
     if (!dirty) error.clear(); notify();

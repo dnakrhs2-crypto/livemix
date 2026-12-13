@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "storage/RecoveryScanner.h"
 #include "ShortcutSettingsPanel.h"
 #include <algorithm>
 
@@ -8,7 +9,9 @@ namespace
 {
 juce::Result projectFolderStatus(const juce::File& folder)
 {
-    return folder.getChildFile(ProductIdentity::projectFileName()).exists() || folder.getChildFile("media").exists() || folder.getChildFile("journal").exists()
+    const auto name = ProductIdentity::projectFileName();
+    return folder.getChildFile(name).exists() || folder.getChildFile(name + ".bak").exists()
+        || folder.getChildFile("media").exists() || folder.getChildFile("journal").exists() || folder.getChildFile("recovery").exists()
         ? juce::Result::fail(ko("이미 프로젝트 자료가 있는 폴더입니다. 새 폴더를 선택하세요.")) : juce::Result::ok();
 }
 class MarkerPrompt final : public juce::AlertWindow
@@ -98,7 +101,7 @@ void MainComponent::promptMarker()
         || (settingsWindow && settingsWindow->isVisible()) || (projectWindow && projectWindow->isVisible())
         || (!session.recording() && document.isRecordingStructureLocked())) return;
     const auto at = session.recording() ? session.takeController().placementSample() + session.elapsed() : session.playhead();
-    const auto defaultName = ko("마커 ") + juce::String(document.getProject().markers.size() + 1);
+    const auto defaultName = ko("마커 ") + juce::String(session.markerCount() + 1);
     const auto project = document.getProject().projectId;
     auto window = std::make_unique<MarkerPrompt>(at, document.getProject().Fs, this);
     window->addTextEditor("markerName", defaultName, ko("이름"));
@@ -219,7 +222,13 @@ void MainComponent::beforeSwitch(std::function<void()> action)
 {
     if (session.busy() || fileWork.valid() || importBusy() || closeAction) { showError(ko("녹화·오디오 불러오기와 저장이 끝난 뒤 프로젝트를 변경하세요."), NoticeKind::information); return; }
     dismissMarkerPrompt();
-    session.stopPlayback(); if (document.isDirty() && document.getFile() != juce::File()) { afterSave = std::move(action); saveProject(); } else action();
+    session.stopPlayback();
+    if (document.isDirty() && document.getFile() != juce::File())
+    {
+        afterSave = std::move(action);
+        saveProject();
+    }
+    else action();
 }
 void MainComponent::projectMenu()
 {
@@ -237,13 +246,19 @@ void MainComponent::createProject(const juce::String& name, const juce::File& fo
 {
     if (session.busy() || fileWork.valid() || importBusy() || closeAction) return; const auto path = folder.getFullPathName();
     if (name.trim().isEmpty() || path.startsWith("\\\\") || path.startsWith("//") || (fps != 30 && fps != 60)) { showError(ko("프로젝트 이름·로컬 폴더·프레임레이트를 확인하세요.")); return; }
-    FileResult context; context.opening = true; context.file = folder.getChildFile(ProductIdentity::projectFileName());
-    startFileWork(context, [name, folder, fps]
+    // A modeless new-project form can outlive edits to the current project.
+    beforeSwitch([this, name, folder, fps]
     {
-        FileResult r; r.opening = true; r.file = folder.getChildFile(ProductIdentity::projectFileName()); r.loaded.name = name; r.loaded.fps = {fps, 1};
-        r.result = projectFolderStatus(folder);
-        if (r.result.wasOk()) r.result = RecorderSerializer::writeCheckpoint(r.file, r.loaded); return r;
-    }); refreshPending = true;
+        FileResult context; context.opening = true; context.file = folder.getChildFile(ProductIdentity::projectFileName());
+        startFileWork(context, [context, name, folder, fps]() mutable
+        {
+            context.loaded.name = name; context.loaded.fps = {fps, 1};
+            context.result = projectFolderStatus(folder);
+            if (context.result.wasOk()) context.result = RecorderSerializer::writeCheckpoint(context.file, context.loaded, context.info);
+            return context;
+        });
+        refreshPending = true;
+    });
 }
 void MainComponent::chooseOpen()
 {
@@ -252,21 +267,52 @@ void MainComponent::chooseOpen()
 }
 void MainComponent::openProject(const juce::File& path)
 {
-    beforeSwitch([this, path]
+    openProjectFile(path, false);
+}
+void MainComponent::openProjectFile(const juce::File& path, bool retry)
+{
+    // Media, both journals and the recovery commits belong to one project
+    // per folder. A copied .recorder cannot safely share that history.
+    if (path != path.getParentDirectory().getChildFile(ProductIdentity::projectFileName()))
+    {
+        showError(ko("저장한 프로젝트를 읽을 수 없습니다.") + " " + ko("프로젝트 열기") + " · " + ProductIdentity::projectFileName());
+        return;
+    }
+    beforeSwitch([this, path, retry]
     {
         if (projectWindow) projectWindow->setVisible(false);
-        FileResult context; context.opening = true; context.file = path;
-        startFileWork(context, [context, recentStartup = promptAfterStartupOpen]() mutable
+        if (path == document.getFile())
         {
-            context.result = RecorderSerializer::readCheckpoint(context.file, context.loaded, &context.info);
+            // RecoveryScanner needs the same exclusive project writer lock.
+            const auto stopped = stopJournal();
+            if (stopped.failed()) { attachJournal(); showError(stopped.getErrorMessage()); return; }
+        }
+        session.lifecycleState()->set(RecorderLifecycle::recovering, true);
+        session.lifecycleState()->invalidate();
+        banner.clear();
+        FileResult context; context.opening = true; context.file = path; context.retry = retry;
+        if (!startFileWork(context, [context, recentStartup = promptAfterStartupOpen]() mutable
+        {
             const auto folder = context.file.getParentDirectory();
-            // A missing recent project in an unused folder has nothing to recover.
-            // Scanning it would create journal/locks and make that empty parent fail the new-project check.
-            context.recovered = recentStartup && context.result.failed() && !context.file.exists() && projectFolderStatus(folder).wasOk()
-                && !context.file.getSiblingFile(context.file.getFileName() + ".bak").exists()
-                && !folder.getChildFile(ProductIdentity::projectFileName() + ".bak").exists() && !folder.getChildFile("recovery").exists();
+            // Scanning an empty recent folder would create locks and prevent its reuse.
+            if (recentStartup && projectFolderStatus(folder).wasOk())
+            {
+                context.result = juce::Result::fail(ko("저장한 프로젝트를 읽을 수 없습니다."));
+                return context;
+            }
+            RecoveryReport recovered;
+            context.result = RecoveryScanner().run(folder, recovered);
+            if (context.result.wasOk())
+            {
+                context.loaded = std::move(recovered.project); context.info = recovered.checkpointInfo;
+                const bool repaired = recovered.usedBackup || recovered.replayedEdits || recovered.registryCommits
+                    || recovered.changedTakes || recovered.addedClips || recovered.ignoredEditTail || recovered.ignoredTakeTail
+                    || recovered.checkpoint.isAChildOf(folder.getChildFile("recovery"));
+                if (repaired) context.info.recoveryMessage = recorderFaultText(RecorderFault::recovery);
+            }
             return context;
-        }); refreshPending = true;
+        })) attachJournal();
+        refreshPending = true;
     });
 }
 void MainComponent::saveProject() { if (document.getFile() == juce::File()) newProjectDialog(); else saveTo(document.getFile()); }
@@ -274,6 +320,6 @@ void MainComponent::saveTo(const juce::File& path)
 {
     if (fileWork.valid() || importBusy() || session.busy()) return; const auto snapshot = document.snapshot();
     FileResult context; context.file = path; context.written = snapshot;
-    startFileWork(context, [context]() mutable { context.result = RecorderSerializer::writeCheckpoint(context.file, *context.written); return context; }); refreshPending = true;
+    startFileWork(context, [context, save = document.checkpointWriter(path)]() mutable { context.result = save(); return context; }); refreshPending = true;
 }
 }
