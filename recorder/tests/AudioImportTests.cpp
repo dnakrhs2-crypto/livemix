@@ -191,6 +191,32 @@ int runAudioImportTests()
         p->originalFile().replaceWithText("externally modified source");
         require(ImportedAudioCache::build(r.projectDirectory, p->asset(), p->info(), 48000, c, b).failed(), "original hash rejection");
     });
+    suite.test("Listening reuses prepared audio but rechecks same-size changes to PCM and source", []
+    {
+        Workspace w; RecorderDocument doc; const auto r = w.request(doc); AudioImportControl control;
+        std::unique_ptr<PreparedAudioImport> p; requireOk(AudioImport::prepare(r, control, p));
+        ImportedAudioCache imports;
+        const auto open = [&]() -> const CachedImportedAudio&
+        { return imports.open(r.projectDirectory, p->asset(), r.projectFs, control); };
+        const auto change = [](const juce::File& file)
+        {
+            const auto offset = file.getSize() / 2;
+            auto input = file.createInputStream();
+            require(input && input->setPosition(offset), "Read fixture sample");
+            const auto byte = input->readByte();
+            input.reset();
+            juce::FileOutputStream output(file);
+            require(output.openedOk() && output.setPosition(offset) && output.writeByte(char(byte ^ 1)), "Change fixture sample");
+        };
+        const auto pcm = open().pcmFile;
+        unsigned checks = 0;
+        control.onProgress = [&](auto stage, double) { if (stage == AudioImportControl::Stage::cache) ++checks; };
+        require(open().pcmFile == pcm && !checks, "Unchanged listening cache was scanned again");
+        change(pcm);
+        require(open().pcmFile != pcm && checks, "Damaged listening cache was reused");
+        change(p->originalFile());
+        rejects([&] { open(); });
+    });
     suite.test("worker yields during recording, cancellation and cache failure clean the import", []
     {
         Workspace w; RecorderDocument doc; auto r = w.request(doc);

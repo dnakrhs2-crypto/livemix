@@ -261,6 +261,54 @@ int runClockMapperTests()
         f = frame(601); camera.observe(f); require(adapter.map(f) == 66666, "mapped CFR sample time wrong");
         master.reset(); rejects([&]{ adapter.now(f.callback); }); rejects([&]{ adapter.map(f); });
     });
+    suite.test("Listening at 44.1 kHz follows slow ASIO and fast camera PTS through a fit restart", []
+    {
+        constexpr unsigned rate = 44100, block = 8192;
+        constexpr double actualRate = rate * (1.0 - 100e-6);
+        constexpr std::int64_t latency = hz / 50, delay = hz / 25;
+        ClockMapper master(hz); CameraClockMapper camera(master, hz, {60, 1}, latency);
+        // One missed observation, then the callback fit returns 40 ms later.
+        // Sample positions and the output reservation remain continuous.
+        const auto audio = [](unsigned n)
+        {
+            auto s = stamp(n);
+            s.numSamples = block; s.sampleRate = rate;
+            s.samplePosition = std::int64_t(n) * block;
+            s.callbackQpc = q0 + std::llround(double(s.samplePosition) * hz / actualRate);
+            if (n >= 100) { ++s.sequence; s.callbackQpc += delay; }
+            return s;
+        };
+        const auto image = [](unsigned n)
+        {
+            auto f = frame(n, false, q0, latency);
+            f.pts100ns = std::llround(double(n) * hz / 60 * (1.0 + 150e-6));
+            return f;
+        };
+        unsigned next = 0;
+        while (next < 6) master.observe(audio(next++));
+        for (unsigned i = 0; i < 60; ++i) camera.observe(image(i));
+        const auto prepared = *master.snapshot();
+        const auto origin = std::int64_t(next + 3) * block; // two buffers of lead and one of output latency
+        require(prepared.valid && !prepared.mapToQpc(origin), "Fixture must exceed the inverse clock horizon");
+        CameraSampleTimeMapper mapper(camera, origin, rate, prepared, *camera.snapshot());
+        std::int64_t priorFrame = -hz, priorDeadline = -hz;
+        for (unsigned i = 60; i <= 180 * 60; ++i)
+        {
+            const auto f = image(i);
+            while (audio(next).callbackQpc <= f.callback) master.observe(audio(next++));
+            camera.observe(f);
+            const auto time = mapper.map(f), deadline = mapper.now(f.callback);
+            require(time > priorFrame && deadline > priorDeadline, "Fit restart reversed listening video or deadline");
+            priorFrame = time; priorDeadline = deadline;
+        }
+        const auto expected = std::llround((180.0 - double(delay) / hz) * actualRate) - origin;
+        require(mapper.masterHolds().invalid && mapper.masterHolds().maxStepMicroseconds > 20000,
+                "Listening fixture did not bridge the observation change");
+        require(std::abs(priorFrame - *sampleToTime100ns(expected, rate)) < hz / 1000
+            && std::abs(priorDeadline - priorFrame - latency) < hz / 1000, "Listening clocks drifted or shifted Lcam");
+        auto reset = audio(next); ++reset.resets; master.observe(reset);
+        rejects([&] { mapper.now(reset.callbackQpc); });
+    });
     suite.test("CFR adapter holds the ASIO model while its publication lags past 0.5 s", []
     {
         // 2026-12-08: the sync worker published the master model late and the

@@ -35,7 +35,8 @@ void writeDurable(const juce::File& f, const juce::var& value)
 class SelectedAudio final : public IPlaybackBlockProvider
 {
 public:
-    SelectedAudio(const RecorderProject& project, const juce::File& directory, const Id& track, Sample from = 0)
+    SelectedAudio(const RecorderProject& project, const juce::File& directory, ImportedAudioCache& imports,
+                  const Id& track, Sample from = 0)
         : renderer(project.Fs, 4096), rate(project.Fs)
     {
         const auto audioPlan = compileAudioRenderPlan(project);
@@ -67,14 +68,12 @@ public:
             if (std::any_of(selected->tracks.begin(), selected->tracks.end(), [&](const auto& lane)
                 { return lane.audible && std::any_of(lane.spans.begin(), lane.spans.end(),
                     [&](const auto& span) { return !span.isGap() && span.assetId == asset.assetId; }); })) prepared.sources.push_back(asset);
-        std::vector<CachedImportedAudio> caches; caches.reserve(prepared.sources.size());
         std::vector<ImportedAudioBinding> bindings; AudioImportControl control;
         for (const auto& asset : prepared.sources)
         {
             if (asset.kind != AssetKind::importAudio) continue;
-            caches.emplace_back();
-            check(ImportedAudioCache::build(directory, asset, AudioImport::loadInfo(directory, asset), rate, control, caches.back()));
-            bindings.push_back({asset.assetId, asset.mediaGeneration, &caches.back()});
+            const auto& cache = imports.open(directory, asset, rate, control);
+            bindings.push_back({asset.assetId, asset.mediaGeneration, &cache});
         }
         // The common renderer applies mute/solo, source ranges, gaps and fades.
         renderer.setPlan(std::move(selected), openAudioSources(prepared, directory, bindings));
@@ -393,9 +392,10 @@ struct DubbingController::Impl final : IAudioOutputClient
                     try { videos[i]->finish(); videoReports[i] = videos[i]->report(); }
                     catch (const std::exception& e) { videos[i]->sourceFailed(videos[i]->availableSamples()); videoReports[i] = jsonObject(); jsonSet(videoReports[i], "finalizerError", e.what()); }
                     jsonSet(videoReports[i], "clockMapping", "Prepared ASIO/QPC first-frame anchor + absolute MF PTS deltas; fixed O0; native discontinuities stop/mark gap; physical drift unverified");
-                    if (videos[i]->failed()) { cameraFailures[i] = true; cameraPartial = true; }
                     const auto path = folder().getChildFile("cam" + juce::String(i + 1) + ".mp4");
                     ranges(assets[i], path.existsAsFile() ? videos[i]->availableSamples() : 0);
+                    const auto signalLost = videos[i]->applyCaptureGaps(assets[i]);
+                    if (videos[i]->failed() || signalLost) { cameraFailures[i] = true; cameraPartial = true; }
                     if (path.existsAsFile()) assets[i].relativePath = path.getRelativePathFrom(config.projectDirectory).replaceCharacter('\\', '/');
                 }
                 const auto written = Sample(audioReport["wav"]["writtenSamplesPerMic"]);
@@ -492,9 +492,14 @@ DubbingController::DubbingController(RecorderDocument& d, RecorderAudioEngine& a
     : impl(std::make_unique<Impl>(d, a, t, std::move(f), std::move(af))) {}
 DubbingController::~DubbingController() = default;
 std::unique_ptr<IPlaybackBlockProvider> DubbingController::prepareReferenceAudio(const RecorderProject& p, const juce::File& dir, const Id& track)
-{ need(track.isNotEmpty(), "Select a completed audio track for dubbing"); return std::make_unique<SelectedAudio>(p, dir, track); }
-std::unique_ptr<IPlaybackBlockProvider> DubbingController::prepareTimelineAudio(const RecorderProject& p, const juce::File& dir, Sample at)
-{ return std::make_unique<SelectedAudio>(p, dir, Id{}, at); }
+{
+    need(track.isNotEmpty(), "Select a completed audio track for dubbing");
+    ImportedAudioCache imports;
+    return std::make_unique<SelectedAudio>(p, dir, imports, track);
+}
+std::unique_ptr<IPlaybackBlockProvider> DubbingController::prepareTimelineAudio(const RecorderProject& p, const juce::File& dir,
+                                                                              Sample at, ImportedAudioCache& imports)
+{ return std::make_unique<SelectedAudio>(p, dir, imports, Id{}, at); }
 juce::Result DubbingController::prepare(Config c)
 {
     auto& s = *impl;

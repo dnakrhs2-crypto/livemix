@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 
 namespace gocue::recorder
@@ -14,6 +15,24 @@ using Stage = AudioImportControl::Stage;
 void require(bool ok, const juce::String& reason) { if (!ok) throw std::runtime_error(reason.toStdString()); }
 void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); } // UTF-8 literal bytes stay intact
 void checked(const juce::Result& r) { require(r.wasOk(), r.getErrorMessage()); }
+
+// Last-write time alone can survive a replacement or be restored after an
+// edit. Check the file identity and change time as well, at native precision.
+using FileVersion = std::array<std::int64_t, 7>;
+std::optional<FileVersion> fileVersion(const juce::File& file)
+{
+    const auto handle = CreateFileW(file.getFullPathName().toWideCharPointer(), GENERIC_READ, FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION id{};
+    FILE_BASIC_INFO basic{};
+    const bool ok = GetFileInformationByHandle(handle, &id)
+        && GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic));
+    CloseHandle(handle);
+    if (!ok || !basic.ChangeTime.QuadPart) return {};
+    return FileVersion{id.dwVolumeSerialNumber, id.nFileIndexHigh, id.nFileIndexLow, id.nFileSizeHigh, id.nFileSizeLow,
+                       basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart};
+}
 
 class TrimmedSource final : public juce::AudioSource
 {
@@ -103,6 +122,38 @@ bool reuse(const juce::File& directory, const juce::File& manifest, const Import
     }
     catch (const std::exception&) { if (control.cancelled.load()) throw; return false; }
 }
+}
+struct ImportedAudioCache::Entry
+{
+    Sample generation = 0;
+    juce::File original, manifest;
+    CachedImportedAudio cache;
+    using Versions = std::array<std::optional<FileVersion>, 4>;
+    Versions verified;
+    Versions versions() const
+    { return {fileVersion(original), fileVersion(manifest), fileVersion(cache.pcmFile), fileVersion(cache.peaksFile)}; }
+};
+const CachedImportedAudio& ImportedAudioCache::open(const juce::File& directory, const MediaAsset& asset,
+                                                   std::uint32_t Fs, AudioImportControl& control)
+{
+    const auto info = AudioImport::loadInfo(directory, asset);
+    const auto key = keyFor(info, Fs);
+    const auto original = directory.getChildFile(asset.relativePath);
+    auto& entry = entries[asset.assetId];
+    if (entry && entry->generation == asset.mediaGeneration && entry->original == original && entry->cache.key == key
+        && std::all_of(entry->verified.begin(), entry->verified.end(), [](const auto& v) { return v.has_value(); })
+        && entry->verified == entry->versions())
+        return entry->cache;
+
+    // Missing or changed files take the usual SHA-256 validation/rebuild path.
+    auto next = std::make_shared<Entry>();
+    next->original = original;
+    next->manifest = directory.getChildFile("cache/imported-audio").getChildFile(key + ".json");
+    next->generation = asset.mediaGeneration;
+    checked(build(directory, asset, info, Fs, control, next->cache));
+    next->verified = next->versions();
+    entry = std::move(next);
+    return entry->cache;
 }
 juce::String ImportedAudioCache::keyFor(const ImportedAudioInfo& info, std::uint32_t Fs)
 {

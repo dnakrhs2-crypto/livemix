@@ -335,7 +335,7 @@ struct RecorderAudioEngine::Impl final : juce::AudioIODeviceCallback
     {
         bridge.drain(); BlockStamp stamp{};
         while (originalClockStamps.pop(stamp))
-            try { robustClock.observe(stamp); } catch (...) { /* bounded extrapolation expires; coordinator aborts */ }
+            try { robustClock.observe(stamp, stamp.samplePosition); } catch (...) { /* bounded extrapolation expires; coordinator aborts */ }
     }
     bool busy() const { return dubbingOutput.load() || (session && !session->journalClosed.load()); }
     void detach()
@@ -394,14 +394,16 @@ struct RecorderAudioEngine::Impl final : juce::AudioIODeviceCallback
     {
         callbacksInFlight.fetch_add(1);
         if (closing.load()) { callbacksInFlight.fetch_sub(1); return; }
-        // Preserve the driver's validity bits for the round-04 quality/epoch
-        // model. The legacy adapter below may synthesize a software position.
-        originalClockStamps.push(stamp);
         auto* take = active.load();
         const bool hadPrevious = haveBlock.load(std::memory_order_relaxed);
         const bool nativePosition = (stamp.flags & samplePositionValid) != 0;
+        // Save the recording cursor in the unused position field, keeping
+        // the driver's validity bits intact for the clock worker's quality
+        // grade. Only the legacy adapter below marks that position valid.
+        if (!nativePosition) stamp.samplePosition = cursor.load();
+        originalClockStamps.push(stamp);
         if (nativePosition) ++nativeClockBlocks;
-        else { stamp.samplePosition = cursor.load(); stamp.flags |= samplePositionValid; ++softwareClockBlocks; }
+        else { stamp.flags |= samplePositionValid; ++softwareClockBlocks; }
         Error boundary = Error::none;
         if (stamp.sampleRate != callbackRate.load()) boundary = Error::sampleRateChanged;
         else if (!stamp.numSamples || stamp.numSamples > callbackBlock.load() || stamp.samplePosition < 0

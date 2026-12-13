@@ -2,6 +2,7 @@
 #include "media/AudioImport.h"
 #include "media/PeakCache.h"
 #include <array>
+#include <map>
 #include <thread>
 
 namespace gocue::recorder
@@ -35,6 +36,12 @@ public:
     static Sample sourceSampleFor(Sample projectSourceSample, const ImportedAudioInfo&, std::uint32_t projectFs);
     static PeakSnapshot peakSnapshot(const CachedImportedAudio&); // bounded L/R envelope for one timeline lane
 
+    // Session-local index, shared by the mutually exclusive playback and
+    // listening preparation workers. Each renderer opens its own PCM reader.
+    const CachedImportedAudio& open(const juce::File& projectDirectory, const MediaAsset&,
+                                    std::uint32_t projectFs, AudioImportControl&);
+    void clear() { entries.clear(); }
+
     // One import/cache job, below-normal CPU and background I/O priority on Windows.
     // The document is deliberately excluded: take the prepared value on its owner thread.
     class Worker
@@ -55,5 +62,8 @@ public:
         std::unique_ptr<PreparedAudioImport> prepared;
         CachedImportedAudio cached;
     };
+private:
+    struct Entry;
+    std::map<Id, std::shared_ptr<const Entry>> entries;
 };
 }

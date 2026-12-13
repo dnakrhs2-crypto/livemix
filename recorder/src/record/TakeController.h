@@ -31,6 +31,8 @@ public:
     virtual void finish() = 0; // finalization worker only
     virtual bool failed() const noexcept = 0;
     virtual std::int64_t availableSamples() const noexcept = 0;
+    // After finish(), return true if signal outages removed any of the durable video prefix.
+    virtual bool applyCaptureGaps(MediaAsset&) const { return false; }
     virtual bool thumbnailReady() const noexcept = 0;
     virtual juce::var report() const = 0; // after finish
     virtual TakeVideoQueues queues() const noexcept { return {}; }
