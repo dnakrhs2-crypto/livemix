@@ -13,6 +13,7 @@
 namespace recorder_test
 {
 void connectAuditDevices(gocue::recorder::RecorderSession&, gocue::recorder::UserSettings&);
+void releaseAuditPreview(gocue::recorder::RecorderSession&, unsigned);
 }
 namespace gocue::recorder::exception_test
 {
@@ -84,23 +85,23 @@ struct FixtureAccess
                 "Expected one live camera and a second synthetic selection");
         // The shared fixture creates its live slot at index zero.
         slots[1].swap(slots[0]);
+        // The moved live slot still presents into cam1's window. Release that preview so the session
+        // presents each slot into its own window, as after a real camera reconnect.
+        recorder_test::releaseAuditPreview(session, 1);
         recorder_test::connectAuditDevices(session, s);
         require(session.cameraReady(0) && session.cameraReady(1), "Missing synthetic camera");
     }
     friend void completeDeviceOpen(RecorderSession& session)
     {
-        // As in T4v, only replace the missing synthetic driver's open result.
-        // The dialog and session own validation, application and persistence.
+        // A camera-only Apply leaves the running ASIO engine and its clock as they were (12/13 TU fix),
+        // so there is no audio open result to replace. The dialog and session own validation,
+        // application and persistence.
         auto& work = session.*Work;
         require(work.valid(), "Settings did not submit the device change");
         auto result = work.get();
         const auto& s = result.settings;
-        require(s.cameraEnabled[1] && s.asioDeviceId == "synthetic-native-PCM" && result.result.failed()
-                && result.result.getErrorMessage().contains(ko("선택한 ASIO 장치가 없습니다")),
-                "Expected only the synthetic audio device to need reopening");
-        result.result = session.audioEngine().openSynthetic(s.preferredSampleRate, s.bufferSize, 1, 2);
-        check(result.result);
-        check(session.audioEngine().arm(0, true));
+        const auto failure = "A camera-only Apply must keep the running audio device: " + result.result.getErrorMessage();
+        require(s.cameraEnabled[1] && s.asioDeviceId == "synthetic-native-PCM" && !result.result.failed(), failure.toRawUTF8());
         std::promise<decltype(result)> done;
         work = done.get_future();
         done.set_value(std::move(result));
@@ -250,11 +251,11 @@ struct App
         require(!RecorderAudioEngine::deviceNames().contains(selected.asioDeviceId), "Synthetic name collision");
         // Present both selected synthetic cameras as connected before Apply,
         // so the session keeps them and never opens physical capture devices.
-        feed.reset();
+        // Keep feeding audio through Apply, as an ASIO driver keeps calling back: a gap here
+        // would be a real clock discontinuity that the engine must report.
         attachSecond(session, selected);
         click(button(form, "적용"));
         completeDeviceOpen(session);
-        feed = std::make_unique<AudioFeed>(audio);
         until([&] { return !session.configuring(); });
         require(settings.get().cameraEnabled[1] && session.cameraReady(1), "Cam2 setting was not applied");
         click(button(form, "닫기"));
@@ -267,8 +268,20 @@ struct App
         CameraFeed cam1(take, 0);
         std::unique_ptr<CameraFeed> cam2;
         if (settings.get().cameraEnabled[1]) cam2 = std::make_unique<CameraFeed>(take, 1);
-        until([&] { return cam1.stats->decoded && (!cam2 || cam2->stats->decoded)
-                           && session.readyToRecord() && controls.startButton.isEnabled(); });
+        try
+        {
+            until([&] { return cam1.stats->decoded && (!cam2 || cam2->stats->decoded)
+                               && session.readyToRecord() && controls.startButton.isEnabled(); });
+        }
+        catch (const std::exception&)
+        {
+            std::cout << "  record not ready: cam1 decoded=" << cam1.stats->decoded.load() << ", cam2="
+                      << (cam2 ? int(cam2->stats->decoded.load()) : -1) << ", readyToRecord=" << session.readyToRecord()
+                      << ", start enabled=" << controls.startButton.isEnabled() << ", cam ready=" << session.cameraReady(0)
+                      << "/" << session.cameraReady(1) << ", audio clock=" << session.audioEngine().clockReady()
+                      << ", reopen=" << session.audioEngine().requiresDeviceReopen() << ", error=" << session.error << std::endl;
+            throw;
+        }
         click(controls.startButton);
         require(take.state() == State::preparing, "Record button did not start preparation");
         until([&]

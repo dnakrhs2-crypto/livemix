@@ -27,6 +27,7 @@ constexpr Sample sec(int n) { return Sample(n) * rate; }
 // Explicit instantiation keeps test access local to this file. No changes
 // to product headers or alternate definitions of the other suites' friends.
 void connectDevices(RecorderSession&, UserSettings&);
+void releasePreview(RecorderSession&, unsigned);
 TransportSnapshot transportState(RecorderSession&);
 ExportDialog& exportDialog(MainComponent&);
 ExportController& exportController(ExportDialog&);
@@ -55,6 +56,8 @@ struct FixtureAccess
         session.*Device = session.audioEngine().deviceInfo();
         session.*Settings = s;
     }
+    friend void releasePreview(RecorderSession& session, unsigned slot)
+    { if (auto& cam = (session.*Cameras)[slot]) cam->presenter.reset(); }
     friend TransportSnapshot transportState(RecorderSession& session) { return (session.*Playback)->transport.snapshot(); }
     friend ExportDialog& exportDialog(MainComponent& main) { return *(main.*Dialog); }
     friend ExportController& exportController(ExportDialog& dialog) { return dialog.*Controller; }
@@ -596,6 +599,10 @@ namespace recorder_test
 void connectAuditDevices(gocue::recorder::RecorderSession& session, gocue::recorder::UserSettings& settings)
 {
     connectDevices(session, settings);
+}
+void releaseAuditPreview(gocue::recorder::RecorderSession& session, unsigned slot)
+{
+    releasePreview(session, slot);
 }
 }
 
