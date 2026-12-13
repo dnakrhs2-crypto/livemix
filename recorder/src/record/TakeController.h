@@ -103,7 +103,13 @@ public:
     State state() const noexcept;
     bool structureEditingLocked() const noexcept;
     juce::String statusText() const;
-    juce::String warning() const;
+    struct Warning
+    {
+        juce::String text;
+        bool liveInputLoss = false;
+    };
+    Warning warningInfo() const;
+    juce::String warning() const { return warningInfo().text; }
     juce::String error() const;
     bool inputLossOnly() const noexcept;
     std::int64_t scheduledStart() const noexcept;

@@ -1441,7 +1441,7 @@ juce::String TakeController::statusText() const
 }
 bool TakeController::inputLossOnly() const noexcept
 { return state() == State::partialFailure && impl->inputLossMask != 0 && !impl->partial; }
-juce::String TakeController::warning() const
+TakeController::Warning TakeController::warningInfo() const
 {
     const bool live = state() == State::recording;
     unsigned lost = inputLossOnly() ? impl->inputLossMask : 0;
@@ -1453,9 +1453,9 @@ juce::String TakeController::warning() const
             if (video && !video->failed() && video->signalLost()) lost |= 1u << i;
         }
     }
-    if (!lost) return impl->warning;
-    return juce::String::fromUTF8(lost == 3 ? "두 카메라의" : lost == 2 ? "캠2" : "캠1")
-        + juce::String::fromUTF8(live ? " 영상 입력이 끊겼습니다." : " 영상 입력이 끊긴 구간이 있습니다.");
+    if (!lost) return {impl->warning};
+    return {juce::String::fromUTF8(lost == 3 ? "두 카메라의" : lost == 2 ? "캠2" : "캠1")
+        + juce::String::fromUTF8(live ? " 영상 입력이 끊겼습니다." : " 영상 입력이 끊긴 구간이 있습니다."), live};
 }
 juce::String TakeController::error() const { return impl->failure; }
 std::int64_t TakeController::scheduledStart() const noexcept { return impl->requestedN0; }

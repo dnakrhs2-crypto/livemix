@@ -24,6 +24,7 @@ template<class F> void until(F f, int timeoutMs = 12000)
 struct Faults : FileIoFaultAdapter
 {
     std::atomic<bool> armed{false}, fired{false}, released{false};
+    std::atomic<bool> cam1SignalLost{false};
     juce::String selected;
     ~Faults() override { released = true; }
     juce::Result beforeIo(FileIoOperation op, const juce::File& path, std::uint64_t offset, std::size_t) override
@@ -50,7 +51,10 @@ class Camera final : public ITakeVideoStream
 public:
     explicit Camera(Faults& f) : faults(f) {}
     void prepare(const juce::File& file, NvencProfile, Rational, const AVCodecContext&) override
-    { writer = std::make_unique<crashFixture::Camera>(file, &faults); }
+    {
+        cam1 = file.getFileName() == "cam1.mp4";
+        writer = std::make_unique<crashFixture::Camera>(file, &faults);
+    }
     void startAt(ClockMapping, std::int64_t, unsigned, std::function<std::int64_t()>) override {}
     void offer(const VideoSurface&) noexcept override { ++offers; }
     void audioPacket(const AVPacket&) override {} // fixture video owns a separately labelled synthetic reference
@@ -66,12 +70,14 @@ public:
         writer.reset();
     }
     bool failed() const noexcept override { return failedFlag.load(); }
+    bool signalLost() const noexcept override { return cam1 && faults.cam1SignalLost.load(); }
     std::int64_t availableSamples() const noexcept override { return available.load(); }
     bool thumbnailReady() const noexcept override { return false; }
     juce::var report() const override
     { auto r = jsonObject(); jsonSet(r, "source", "synthetic CPU libopenh264 + fixture AAC; no NVENC/camera hardware"); jsonSet(r, "offers", int(offers.load())); return r; }
 private:
     Faults& faults;
+    bool cam1 = false;
     std::unique_ptr<crashFixture::Camera> writer;
     std::atomic<bool> failedFlag{false};
     std::atomic<std::int64_t> available{0};

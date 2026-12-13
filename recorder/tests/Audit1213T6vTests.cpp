@@ -301,12 +301,17 @@ struct ShortcutExceptionTestAccess
     {
         return control<juce::Label>(view, [](const auto& label) { return label.getText().contains(ko("남은 공간")); }).getText();
     }
-    juce::String notice()
+    juce::Label* noticeLabel()
     {
         for (auto* c : view.getChildren())
             if (auto* l = dynamic_cast<juce::Label*>(c); l && !l->getBounds().isEmpty() && l->getBounds() == view.noticeBounds())
-                return l->getText();
-        return {};
+                return l;
+        return nullptr;
+    }
+    juce::String notice()
+    {
+        const auto* label = noticeLabel();
+        return label ? label->getText() : juce::String();
     }
     juce::Label& name(unsigned slot)
     {
@@ -514,6 +519,33 @@ void missingCameraBadge()
     require(app.folder().getChildFile("cam1.mp4").getSize() > 0 && t.cam2AssetId.isEmpty() && files == 0
             && live1 > idle1, "Expected only camera 1 to record");
     require(live2 == idle2 && !disabled, "Missing camera displayed REC or the disabled caption");
+}
+
+void liveInputWarning(bool disconnectDuringRecording)
+{
+    Project project(true);
+    MfCameraCapture::c920Connected = disconnectDuringRecording;
+    App app(project);
+    require(app.settings.get().cameraEnabled[1] && app.session.cameraReady(1) == disconnectDuringRecording,
+            "Expected saved dual-camera settings and the requested cam2 connection");
+    app.start();
+    if (disconnectDuringRecording) app.disconnectSecond();
+    const auto previous = disconnectDuringRecording ? ko("캠2 연결이 끊겼습니다. 캠1과 원본 녹음은 계속됩니다.")
+                                                    : ko("캠2 연결을 확인하세요. 캠1으로 녹화합니다.");
+    require(app.notice() == previous && app.take.cameraRecording(0), "Expected cam2 guidance while cam1 records");
+
+    app.faults.cam1SignalLost = true;
+    app.display();
+    const auto* label = app.noticeLabel();
+    require(app.session.cameraReady(0) && !app.take.cameraRecording(0) && label
+            && label->getText() == ko("캠1 영상 입력이 끊겼습니다.")
+            && label->findColour(juce::Label::textColourId) == noticeColour(NoticeKind::failure),
+            "Live cam1 input loss must replace cam2 guidance with a failure notice");
+
+    app.faults.cam1SignalLost = false;
+    app.display();
+    require(app.take.cameraRecording(0) && app.notice() == previous, "Restored cam1 must bring back cam2 guidance");
+    app.stop();
 }
 
 void reconnectAfterBusy()
@@ -761,6 +793,8 @@ int runAudit1213T6vTests()
     tests.test("audit1213 T6v-1: retry preserves marker and undo", retryEdits);
     tests.test("audit1213 T6v-2: buffer edit keeps mic 2 armed", micWhileSettingsOpen);
     tests.test("audit1213 T6v-3: REC only on recorded cameras", missingCameraBadge);
+    tests.test("Cam1 signal loss overrides and restores the missing cam2 notice", [] { liveInputWarning(false); });
+    tests.test("Cam1 signal loss overrides and restores the cam2 disconnect error", [] { liveInputWarning(true); });
     tests.test("audit1213 T6v-5: Apply retries released ASIO", reconnectAfterBusy);
     tests.test("audit1213 T6v-6: idle reset updates device status", idleReset);
     tests.test("audit1213 T6v-8: reassign disabled camera", swapCameras);

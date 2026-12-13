@@ -211,7 +211,7 @@ void MainComponent::refresh()
     recordView.importButton.setTooltip(ko("WAV · MP3 · M4A · AAC / 모노 · 스테레오 · 타임라인: 요청 시 재생헤드, 녹화 화면: 타임라인 끝"));
     const auto& take = session.takeController();
     ui.cameraRecording = {take.cameraRecording(0), take.cameraRecording(1)};
-    const auto takeWarning = take.state() == TakeController::State::done ? juce::String() : take.warning();
+    const auto [takeWarning, liveInputLoss] = take.state() == TakeController::State::done ? TakeController::Warning{} : take.warningInfo();
     const bool needsReopen = session.audioNeedsReopen();
     const auto audioFault = session.configuring() || closeAction ? RecorderAudioEngine::Error::none : session.audioEngine().error();
     using E = RecorderAudioEngine::Error;
@@ -221,9 +221,11 @@ void MainComponent::refresh()
         : audioFault == E::asioReset ? recorderFaultText(RecorderFault::audioReset)
         : audioFault != E::none && audioFault != E::cancelled ? recorderFaultText(RecorderFault::audioInput) : juce::String();
     auto message = originalFailure.isNotEmpty() ? originalFailure : document.getError().isNotEmpty() ? recorderFaultText(RecorderFault::save) + " " + document.getError()
+        : liveInputLoss ? takeWarning
         : session.error.isNotEmpty() ? session.error : banner.isNotEmpty() ? banner : session.notice.isNotEmpty() ? session.notice
         : takeWarning.isNotEmpty() ? takeWarning : document.getRecoveryMessage();
-    const auto messageKind = originalFailure.isNotEmpty() || needsReopen || document.getError().isNotEmpty() || session.error.isNotEmpty() || exceptionBanner.isNotEmpty()
+    const auto messageKind = originalFailure.isNotEmpty() || needsReopen || document.getError().isNotEmpty() || liveInputLoss
+        || session.error.isNotEmpty() || exceptionBanner.isNotEmpty()
         ? NoticeKind::failure : banner.isNotEmpty() ? bannerKind
         : session.notice.isNotEmpty() ? NoticeKind::information
         : takeWarning.isNotEmpty() ? (take.state() == TakeController::State::partialFailure ? NoticeKind::failure : NoticeKind::information)
