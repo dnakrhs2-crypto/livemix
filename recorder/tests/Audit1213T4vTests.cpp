@@ -232,7 +232,18 @@ struct App
         seek(seconds);
         click(view.transport.play);
         lifecycleFixture::until([&] { return nextBlock(); });
-        for (int i = 0; i < rate / block; ++i) require(nextBlock(), "Missing audio before edit");
+        // 12/13: one full-run failure here did not repeat alone. On a silent block, say whether this
+        // test thread fell behind its block clock (then it pulls blocks back to back) or the engine went quiet.
+        double behindMs = 0;
+        for (int i = 0; i < rate / block; ++i)
+        {
+            const auto due = epoch + position * qpcFrequency() / rate;
+            behindMs = std::max(behindMs, double(qpcNow() - due) * 1000.0 / double(qpcFrequency()));
+            if (nextBlock()) continue;
+            std::cout << "  silent block " << i << "/" << rate / block << ", test thread up to " << behindMs
+                      << " ms behind its block clock\n";
+            require(false, "Missing audio before edit");
+        }
         require(session.playing() && session.showingPlayback(), "Playback not running before edit");
     }
 };
