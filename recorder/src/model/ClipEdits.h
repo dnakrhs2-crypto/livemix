@@ -1,5 +1,6 @@
 #pragma once
 #include "RecorderModel.h"
+#include <functional>
 #include <optional>
 
 namespace gocue::recorder
@@ -20,6 +21,9 @@ class ClipEdits
 {
 public:
     enum class Placement { before, after };
+    enum class Drag { move, trimIn, trimOut };
+    using Preview = std::function<ClipEditResult(Sample, bool)>;
+    static Preview startPreview(std::shared_ptr<const RecorderProject>, const std::vector<Id>&, Drag);
     // Clip edges are exact cut points, even when they fall between project frames.
     static Sample videoCutPosition(const RecorderProject&, Sample);
     static ClipEditResult split(const RecorderProject&, const std::vector<Id>& clipIds, Sample timelineSample);

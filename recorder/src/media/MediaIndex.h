@@ -1,6 +1,7 @@
 #pragma once
 #include "model/RecorderModel.h"
 #include <atomic>
+#include <deque>
 
 namespace gocue::recorder
 {
@@ -20,6 +21,17 @@ struct VideoPacket
     bool keyframe = false, idr = false;
     Sample sample = 0, endSample = 0;
 };
+// Disposable, process-local evidence from complete fragments. A deque avoids
+// copying earlier packets on the mux thread as the recording grows.
+struct RecordedVideoPackets
+{
+    juce::File file;
+    std::int64_t size = 0;
+    std::uint64_t fileId = 0;
+    juce::Time modified;
+    int track = 0, timeBaseNum = 0, timeBaseDen = 0, lengthBytes = 0;
+    std::deque<VideoPacket> packets;
+};
 struct VideoIndex : IndexedSource
 {
     juce::File file;
@@ -30,6 +42,7 @@ struct VideoIndex : IndexedSource
     Sample length = 0;
     std::vector<VideoPacket> packets;
     std::vector<std::size_t> idrs;
+    bool reusedPackets = false;
     // Sample containment (floor), never nearest-frame rounding across a cut.
     std::size_t frameAt(Sample) const;
     std::size_t previousIdr(Sample) const;
@@ -55,8 +68,11 @@ class MediaIndex
 public:
     std::uint64_t generation() const noexcept { return epoch->value.load(std::memory_order_acquire); }
     void invalidate() noexcept { epoch->value.fetch_add(1, std::memory_order_acq_rel); }
-    // Worker only. Scans final MP4 packets once; does not read a growing file or AAC.
-    std::shared_ptr<const VideoIndex> openVideo(const juce::File&, std::uint32_t Fs) const;
+    // Worker only. A fresh take can avoid the payload scan if the final
+    // sample table and confirmed range agree with every captured packet.
+    std::shared_ptr<const VideoIndex> openVideo(const juce::File&, std::uint32_t Fs,
+        const RecordedVideoPackets* = nullptr, Sample confirmed = 0) const;
+    static bool hasIdr(const std::uint8_t*, std::size_t size, int lengthBytes);
     // Schema-1 fixture/standalone manifest: state="complete", sampleRate,
     // audioTracks:[{trackId, chunks:[{path,firstSample,validSamples,validBytes}]}].
     // Paths are relative to mediaDirectory. No unspecified take.json schema guessed.

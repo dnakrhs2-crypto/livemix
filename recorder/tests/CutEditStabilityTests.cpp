@@ -147,6 +147,34 @@ int runCutEditStabilityTests()
         require(document.addMarker({}).wasOk() && visited, "publication"); document.onChanged = {};
         require(document.getProject().markers.size() == 1 && document.getHistory().undoDepth() == 1, "history changed under reentry");
     });
+    suite.test("idle scheduling follows media revisions, thumbnail consumers and project replacement", []
+    {
+        juce::TemporaryFile scratch;
+        RecorderDocument document;
+        require(document.adopt(makeTimelineUiFixture(), scratch.getFile().getChildFile("project.recorder"), {}).wasOk(), "fixture");
+        RecorderSession session(document);
+        session.projectChanged(); session.tick();
+        const auto requests = [&] { return StabilityTestAccess::derivedRequests(session); };
+        require(requests() == 2, "Expected the two peak requests");
+        require(document.addMarker({}).wasOk(), "marker");
+        session.tick(); require(requests() == 2, "Edit repeated peak work");
+        auto mic = *document.getProject().media->findAsset(document.getProject().media->takes.front().microphoneAssetIds.front());
+        ++mic.mediaGeneration;
+        require(document.updateMediaAsset(mic).wasOk(), "New microphone generation");
+        session.tick(); require(requests() == 3, "Updated waveform was skipped");
+        session.onThumbnails = [](const auto&, auto) {};
+        session.tick(); require(requests() == 7, "New consumer did not get the four camera requests");
+        session.projectChanged();
+        // A running job retains its key until it returns. The owner retries
+        // rejected requests on subsequent ticks, including on reopening.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (requests() != 6 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::yield();
+            session.tick();
+        }
+        require(requests() == 6, "Reopened project retained stale requests");
+    });
     suite.test("late derived results require current project request and media generation", []
     {
         RecorderDocument document; require(document.adopt(makeTimelineUiFixture(), {}, {}).wasOk(), "fixture");

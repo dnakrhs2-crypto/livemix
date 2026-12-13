@@ -318,13 +318,17 @@ bool TimelineEditController::beginDrag(TimelineAction a)
 {
     cancelDrag(); reconcileSelection();
     if (isLocked() || targets().empty() || (a != TimelineAction::move && a != TimelineAction::trimIn && a != TimelineAction::trimOut)) return false;
-    document.endGesture(); dragBase = document.snapshot(); dragIds = targets(); dragSelection = document.getSelection(); dragKind = a; return true;
+    document.endGesture(); dragBase = document.snapshot(); dragIds = targets(); dragSelection = document.getSelection(); dragKind = a;
+    const auto action = a == TimelineAction::move ? ClipEdits::Drag::move
+        : a == TimelineAction::trimIn ? ClipEdits::Drag::trimIn : ClipEdits::Drag::trimOut;
+    previewGeometry = ClipEdits::startPreview(dragBase, dragIds, action);
+    return true;
 }
 const ClipEditResult* TimelineEditController::dragTo(Sample at, bool exact)
 {
     if (!dragBase || isLocked()) return nullptr;
     dragAt = at; dragExact = exact;
-    dragResult = std::make_unique<ClipEditResult>(apply(*dragBase, dragKind, dragIds, at, exact)); return dragResult.get();
+    dragResult = std::make_unique<ClipEditResult>(previewGeometry(at, exact)); return dragResult.get();
 }
 std::optional<Sample> TimelineEditController::dragNeighbourGuide() const
 {
@@ -349,7 +353,7 @@ juce::Result TimelineEditController::commitDrag()
     const auto result = document.performEdit(editName(dragKind), {}, [&](const RecorderProject& p) { return apply(p, dragKind, dragIds, dragAt, dragExact); });
     cancelDrag(); document.endGesture(); reconcileSelection(); return result;
 }
-void TimelineEditController::cancelDrag() { dragResult.reset(); dragBase.reset(); dragIds.clear(); dragSelection.clear(); }
+void TimelineEditController::cancelDrag() { dragResult.reset(); previewGeometry = {}; dragBase.reset(); dragIds.clear(); dragSelection.clear(); }
 bool TimelineEditController::parseSample(const juce::String& input, Sample& value)
 {
     const auto s = input.trim().toStdString(); Sample parsed = 0; const auto r = std::from_chars(s.data(), s.data() + s.size(), parsed);

@@ -42,12 +42,21 @@ def report(folder):
     log = (folder / "measure.log").read_text(encoding="utf-8-sig")
     if "RUN_EXIT=0 " not in log:
         raise ValueError(f"{folder} needs a successful trial")
-    if folder.name.split("+")[0] in {"dual", "dual10"}:
+    if folder.name.split("+")[0] in {"dual", "dual10", "dual128", "dual256"}:
         raw = read(folder / "dual.json")
         take = raw["takes"][0]
         info["result"] = raw["result"]
+        info["bufferFrames"] = raw["bufferFrames"]
+        for line in log.splitlines():
+            if line.startswith("pcm-ok,"):
+                info["pcmVerified"] = list(map(int, line.split(",")[1:]))
         info["timing"] = {k: v for k, v in take.items() if k.endswith("Ms") or k in {"timingDefinition", "headerCount"}}
+        if "recordedIndexMs" in take:
+            info["recordedIndex"] = summary(take["recordedIndexMs"])
         info["audio"] = {k: take["audio"][k] for k in ("convertedSamples", "xruns", "rawOverflow", "rawInvalid", "errorCode", "timingQueueDrops")}
+        info["capture"] = [{"overflow": c["video"]["surfaceOverflow"], "failed": c["video"]["failed"],
+                            "maxSubmitMs": c["video"]["encoder"]["maxSubmitReceiveMs"],
+                            "highWater": c["video"]["surfaceHighWater"]} for c in take["cameras"]]
         info["video"] = [{k: lane[k] for k in ("camera", "decodedFrames", "result", "pixelOrPtsErrors")}
                          for lane in raw["pixelOracles"]]
         for lane in raw["sources"]:
@@ -64,6 +73,8 @@ def report(folder):
             ticks.setdefault(row[1], []).append(list(map(float, row[2:])))
         if row[0] == "seek-info":
             seeks.setdefault(row[1], []).append(list(map(float, row[2:])))
+        if row[0] == "rapid-seek":
+            info["rapidSeek"] = list(map(int, row[1:]))
         if row[0] == "colour":
             colour.append(list(map(float, row[1:])))
         if row[0] == "mute":
@@ -74,7 +85,7 @@ def report(folder):
             info.setdefault("short-bank-"+row[1], []).append(int(row[2]))
         if row[0] in {"change", "callback"}:
             info[row[0]+"-"+row[1]] = list(map(float, row[2:]))
-        if row[0] in {"audio-info", "paint-info", "index-info"}:
+        if row[0] in {"audio-info", "paint-info", "index-info", "mix-delay", "device"}:
             info.setdefault(row[0], []).append(list(map(float, row[1:])))
     phases = "validate delta equality plan links tidy wave scan wav derived gpuMap headerOpen headerCheck".split()
     for key, data in rows.items():
@@ -95,11 +106,14 @@ def report(folder):
                                                    for at, _, _ in data))
     for key, data in seeks.items():
         info[f"seek-{key}"] = {name: summary(col) for name, col in zip(
-            ["ready", "decoder", "decode", "convert", "frames", "hit"], zip(*data))}
+            ["ready", "decoder", "decode", "convert", "frames", "hit", "prefix", "converted", "gpuWait", "videoMHz"], zip(*data))}
+        if key == "0":
+            info["coldSeek"] = data[0]
+            info["warmSeek"] = summary(r[0] for r in data[1:])
     for key, data in ticks.items():
         info[f"service-{key}"] = dict(gaps=summary(r[1] for r in data[1:]),
                                       targets=len({r[2] for r in data if r[2]<360}),
-                                      paints=summary(r[3] for r in data if r[3]>.5))
+                                      paints=summary(r[3] for r in data if (r[4] if len(r)>4 else r[3]>.5)))
     return info
 
 

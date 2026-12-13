@@ -9,6 +9,7 @@
 namespace gocue::recorder
 {
 class ClockMapper;
+struct RecordedVideoPackets;
 struct TakeVideoQueues
 {
     unsigned surfaces = 0, surfaceHighWater = 0, surfaceCapacity = 0;
@@ -36,6 +37,7 @@ public:
     virtual bool applyCaptureGaps(MediaAsset&) const { return false; }
     virtual bool thumbnailReady() const noexcept = 0;
     virtual juce::var report() const = 0; // after finish
+    virtual std::shared_ptr<const RecordedVideoPackets> recordedVideo() const { return {}; }
     virtual TakeVideoQueues queues() const noexcept { return {}; }
     // Preparation worker, before prepare/start. The audio owner outlives the stream.
     virtual void configureClock(const ClockMapper&, std::int64_t /* Lcam100ns */) {}
@@ -131,6 +133,7 @@ public:
     bool cameraDisconnected(unsigned) const noexcept;
     TakeVideoQueues cameraQueues(unsigned) const noexcept;
     juce::var report() const; // done/partialFailure only
+    std::shared_ptr<const RecordedVideoPackets> recordedVideo(unsigned camera) const; // owner, completed take only
     static std::int64_t frameCount(std::int64_t samples, unsigned Fs, FrameRate fps);
     static const char* stateName(State) noexcept;
     void requestShutdown(); // owner, idempotent; tick continues durable finalization

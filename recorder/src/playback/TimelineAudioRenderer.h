@@ -8,6 +8,7 @@
 namespace gocue::recorder
 {
 struct CachedImportedAudio;
+struct WavStreamCache;
 struct AudioSourceMask
 {
     enum class Kind { listeningMix, microphoneMix, microphone, completedAudio, materialTrack };
@@ -65,6 +66,7 @@ public:
     // Fades are in absolute timeline coordinates, so arbitrary block sizes are identical.
     void renderAudio(const CompiledRenderPlan&, SampleRange, const AudioSourceMask&, float*, float*) const;
 private:
+    void render(const CompiledRenderPlan&, SampleRange, const AudioSourceMask&, float*, float*, WavStreamCache*) const;
     void startWorker(Sample, std::uint64_t, bool replacement);
     void validate(const CompiledRenderPlan&, const std::vector<AudioSourceBinding>&, const AudioSourceMask&) const;
     const std::uint32_t rate;

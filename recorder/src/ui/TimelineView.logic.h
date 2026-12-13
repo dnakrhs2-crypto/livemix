@@ -72,6 +72,7 @@ private:
     Sample cursor = 0;
     std::optional<SampleRange> range;
     RecorderDocument::Snapshot dragBase;
+    ClipEdits::Preview previewGeometry;
     std::vector<Id> dragIds, dragSelection;
     std::unique_ptr<ClipEditResult> dragResult;
     TimelineAction dragKind = TimelineAction::move;

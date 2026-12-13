@@ -9,6 +9,7 @@
 #include "export/FinalVideoExporter.h"
 #endif
 #include "media/AudioImport.h"
+#include "media/MediaIndex.h"
 #include "storage/RecoveryScanner.h"
 #include "model/RenderPlanCompiler.h"
 #include "video/PreviewPresenter.h"
@@ -31,6 +32,7 @@ namespace
 struct Options
 {
     bool synthetic = false, syntheticAudio = false, headroom = false, help = false;
+    unsigned syntheticBlock = 480;
     unsigned fps = 60, seconds = 60, stallMs = 0, contention = 0;
     int asioDevice = 0;
     bool cam2Synthetic = false;
@@ -49,7 +51,7 @@ Options parse(int argc, wchar_t** argv)
 {
     Options o; std::set<std::string> seen;
     const std::set<std::string> flags{"--synthetic", "--synthetic-audio", "--headroom", "--help", "--toggle-camera2", "--headless", "--product", "--measure-headroom"};
-    const std::set<std::string> values{"--devices", "--cam2", "--project-fps", "--seconds", "--stall-ms", "--cpu-contention", "--report", "--asio-device", "--cam1-format", "--cam2-format", "--scenario", "--project-dir", "--inputs"};
+    const std::set<std::string> values{"--devices", "--cam2", "--project-fps", "--seconds", "--stall-ms", "--cpu-contention", "--report", "--asio-device", "--cam1-format", "--cam2-format", "--scenario", "--project-dir", "--inputs", "--synthetic-block"};
     for (int i = 1; i < argc; ++i)
     {
         const auto key = juce::String(argv[i]).toStdString();
@@ -68,6 +70,7 @@ Options parse(int argc, wchar_t** argv)
         else if (key == "--cam2") { if (value != "synthetic") throw std::invalid_argument("--cam2 only accepts synthetic"); o.cam2Synthetic = true; }
         else if (key == "--project-fps") { o.fps = integer(value, 30, 60); if (o.fps != 30 && o.fps != 60) throw std::invalid_argument("Project FPS must be 30 or 60"); }
         else if (key == "--seconds") o.seconds = integer(value, 1, 3600);
+        else if (key == "--synthetic-block") o.syntheticBlock = integer(value, 1, 4096);
         else if (key == "--stall-ms") o.stallMs = integer(value, 0, 30000);
         else if (key == "--cpu-contention") o.contention = integer(value, 0, 256);
         else if (key == "--asio-device") o.asioDevice = static_cast<int>(integer(value, 0, 1024));
@@ -78,6 +81,8 @@ Options parse(int argc, wchar_t** argv)
         }
     }
     if (o.help) return o;
+    if (seen.count("--synthetic-block") && !(o.product && o.syntheticAudio))
+        throw std::invalid_argument("--synthetic-block requires dual-load --synthetic-audio");
     if (!o.inputSelection.empty() && !o.product) throw std::invalid_argument("--inputs requires --product / RecorderProbe dual-load or integration");
     if(o.measureHeadroom && (!o.product || o.integration))throw std::invalid_argument("--measure-headroom requires product dual-load");
     if (o.headless && !o.toggleCamera2 && !o.product) throw std::invalid_argument("--headless requires a product pipeline");
@@ -274,11 +279,12 @@ public:
         worker = std::thread([this]
         {
             ScopedRecorderPriority priority(RecorderThreadRole::capturePreview);
-            constexpr unsigned frames = 480;
+            const auto frames = audio.deviceInfo().bufferFrames;
             const auto origin = qpcNow(); const auto start = std::chrono::steady_clock::now();
             std::int64_t sample = 0; std::uint64_t sequence = 0;
-            std::array<std::array<std::uint8_t, frames * 3>, 8> pcm{};
-            std::array<NativeInputView, 8> views{}; std::array<float, frames> input{}, left{}, right{};
+            std::array<std::vector<std::uint8_t>, 8> pcm;
+            for (auto& channel : pcm) channel.resize(frames * 3);
+            std::array<NativeInputView, 8> views{}; std::vector<float> input(frames), left(frames), right(frames);
             std::array<const float*, 8> inputs{}; float* outputs[]{left.data(), right.data()};
             const auto mapping = audio.deviceInfo().activeToPhysical;
             for (unsigned i = 0; i < mapping.size(); ++i) { views[i] = {pcm[unsigned(mapping[i])].data(), int(i), mapping[i], nativeFormatForAsio(17)}; inputs[i] = input.data(); }
@@ -416,7 +422,7 @@ void productDualLoad(const Options& o, juce::var& report)
     juce::Array<juce::var> selectedInputs; for (const auto channel : inputs) if (channel >= 0) selectedInputs.add(channel + 1);
     jsonSet(report, "physicalInputsOneBased", selectedInputs);
     ok(audio.setInputMap(inputs)); OutputMapping output; output.left=0; output.right=1; ok(audio.setOutputMap(output));
-    if (syntheticAudio) ok(audio.openSynthetic(48000,480,8,2));
+    if (syntheticAudio) ok(audio.openSynthetic(48000,o.syntheticBlock,8,2));
     else
     {
         const auto names=RecorderAudioEngine::deviceNames(); check(o.asioDevice<names.size(),"Selected ASIO device unavailable");
@@ -577,6 +583,12 @@ void productDualLoad(const Options& o, juce::var& report)
             inspectTake(config.takeId);
             check(take.logicalLength() == length, "Take logical length differs from common Nstop-N0");
             const auto& project = document.getProject(); const auto* t = project.media->findTake(config.takeId.toString()); check(t != nullptr, "Take was not placed");
+#if defined(RECORDER_PERF1213)
+            if (o.synthetic && o.syntheticAudio && !o.integration && !o.toggleCamera2 && take.state() == TakeController::State::done)
+            {
+#include "RecordedIndex.inc"
+            }
+#endif
             const auto* first = project.media->findAsset(t->cam1AssetId); check(first && first->gaps.empty(), "Healthy cam1 was truncated or failed");
             for (const auto& id : t->microphoneAssetIds) check(project.media->findAsset(id)->gaps.empty(), "Raw WAV was truncated");
             check(cameras[0]->telemetry->latestReadyFrame.load() > cam1BeforeToggle, "Cam1 preview stopped during cam2 toggle");

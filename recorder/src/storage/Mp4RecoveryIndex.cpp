@@ -1,4 +1,5 @@
 #include "Mp4RecoveryIndex.h"
+#include "media/MediaIndex.h"
 #include "StorageEncoding.h"
 #include <algorithm>
 #include <array>
@@ -139,8 +140,9 @@ juce::File Mp4RecoveryIndex::pathFor(const juce::File& mp4)
 {
     return mp4.getParentDirectory().getChildFile("index/" + mp4.getFileNameWithoutExtension().replace(".recording", "") + ".packets.log");
 }
-void Mp4RecoveryIndex::start(const juce::File& path, const AVFormatContext& format, const juce::File& initialMp4)
+void Mp4RecoveryIndex::start(const juce::File& path, const AVFormatContext& format, const juce::File& initialMp4, bool keepVideo)
 {
+    video.reset();
     // The muxer may transform Annex B encoder extradata to avcC. Capture the
     // initial serialized moov's parameters, because indexed payload is AVCC.
     // This runs on the sole mux owner, paused after the initial header flush.
@@ -159,6 +161,16 @@ void Mp4RecoveryIndex::start(const juce::File& path, const AVFormatContext& form
         set(x, "timeNum", s.time_base.num); set(x, "timeDen", s.time_base.den); set(x, "fpsNum", s.avg_frame_rate.num); set(x, "fpsDen", s.avg_frame_rate.den);
         set(x, "padding", c.initial_padding); set(x, "frameSize", c.frame_size);
         set(x, "extra", juce::MemoryBlock(c.extradata, std::size_t(c.extradata_size)).toBase64Encoding()); streams.add(x);
+        if (keepVideo && initial.p && c.codec_id == AV_CODEC_ID_H264 && c.extradata_size >= 5 && c.extradata[0] == 1)
+        {
+            try
+            {
+                video = std::make_shared<RecordedVideoPackets>();
+                video->track = s.id; video->timeBaseNum = s.time_base.num; video->timeBaseDen = s.time_base.den;
+                video->lengthBytes = (c.extradata[4] & 3) + 1;
+            }
+            catch (...) { video.reset(); } // optional, never fail a durable write for the playback cache
+        }
     }
     set(v, "streams", streams); log.append(Kind::codec, v);
 }
@@ -176,6 +188,15 @@ void Mp4RecoveryIndex::fragment(const juce::File& source, std::uint64_t moofStar
     {
         std::vector<std::uint8_t> data(pkt.size); readAt(in, pkt.offset, data.data(), int(data.size()));
         checksums.add(integer(storageEncoding::crc32(data.data(), data.size())));
+        if (video && pkt.track == unsigned(video->track))
+        {
+            try
+            {
+                video->packets.push_back({pkt.pts, pkt.dts, std::int64_t(pkt.offset), pkt.duration, int(pkt.size),
+                    !(pkt.flags & 0x10000u), MediaIndex::hasIdr(data.data(), data.size(), video->lengthBytes)});
+            }
+            catch (...) { video.reset(); }
+        }
     }
     auto v = object(); set(v, "moof", moof.toBase64Encoding()); set(v, "start", integer(std::int64_t(moofStart)));
     set(v, "data", integer(std::int64_t(mdat + header))); set(v, "end", integer(std::int64_t(end))); set(v, "packetCrc", checksums);

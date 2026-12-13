@@ -23,21 +23,60 @@ Sample integer(const juce::var& v)
     demand(v.isInt() || v.isInt64(), "Missing integer media coordinate");
     const auto n = static_cast<juce::int64>(v); demand(n >= 0, "Negative media coordinate"); return n;
 }
-bool hasIdr(const AVPacket& packet, int lengthBytes)
+}
+bool MediaIndex::hasIdr(const std::uint8_t* data, std::size_t size, int lengthBytes)
 {
     // Recorder's final MP4 contains length-prefixed AVC. Key flags alone do not
     // prove a closed-GOP IDR; inspect the NAL types while doing the one packet scan.
-    std::size_t at = 0, size = static_cast<std::size_t>(packet.size);
+    std::size_t at = 0;
     bool idr = false;
     while (at < size)
     {
         demand(size - at >= static_cast<std::size_t>(lengthBytes), "AVC NAL 길이 정보가 잘렸습니다.");
         std::uint32_t n = 0;
-        for (int i = 0; i < lengthBytes; ++i) n = (n << 8) | packet.data[at++];
+        for (int i = 0; i < lengthBytes; ++i) n = (n << 8) | data[at++];
         demand(n > 0 && n <= size - at, "AVC NAL 크기가 올바르지 않습니다.");
-        idr |= (packet.data[at] & 31) == 5; at += n;
+        idr |= (data[at] & 31) == 5; at += n;
     }
     return idr;
+}
+namespace
+{
+bool reusePackets(VideoIndex& video, AVStream& stream, int lengthBytes,
+                  const RecordedVideoPackets& recorded, Sample confirmed)
+{
+    const int count = avformat_index_get_entries_count(&stream);
+    if (confirmed <= 0 || count <= 0 || count != stream.nb_frames || size_t(count) != recorded.packets.size()
+        || stream.id != recorded.track || stream.start_time != 0 || stream.duration <= 0
+        || stream.codecpar->video_delay != 0 || lengthBytes != recorded.lengthBytes
+        || video.timeBaseNum != recorded.timeBaseNum || video.timeBaseDen != recorded.timeBaseDen
+        || recorded.file != video.file || !recorded.fileId || recorded.fileId != video.file.getFileIdentifier()
+        || recorded.size != video.file.getSize() || recorded.modified != video.file.getLastModificationTime()) return false;
+    // Recorder muxes progressive AVC without B frames. Require an exact
+    // zero-based decode/presentation timeline in the final non-fragmented file.
+    std::int64_t end = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const auto& p = recorded.packets[i];
+        const auto* e = avformat_index_get_entry(&stream, i);
+        if (!e || e->timestamp != end || p.pts != end || p.dts != end || p.duration <= 0
+            || p.duration > stream.duration - end || e->pos != p.offset || p.offset < 0
+            || p.bytes <= 0 || e->size != p.bytes || p.offset > recorded.size - p.bytes
+            || (e->flags & AVINDEX_DISCARD_FRAME) || bool(e->flags & AVINDEX_KEYFRAME) != p.keyframe) return false;
+        end += p.duration;
+    }
+    if (end != stream.duration) return false;
+    video.packets.assign(recorded.packets.begin(), recorded.packets.end());
+    try
+    {
+        video.validateAndBuild();
+        // A stop can fall inside the last CFR slot.
+        if (video.packets.back().sample < confirmed && confirmed <= video.length)
+            return true;
+    }
+    catch (const std::invalid_argument&) {}
+    video.packets.clear(); video.idrs.clear();
+    return false;
 }
 WavChunk manifestChunk(const juce::File& root, const juce::var& v)
 {
@@ -90,7 +129,8 @@ std::pair<std::size_t, std::size_t> VideoIndex::gopAt(Sample sample) const
     if (next == idrs.begin()) throw std::runtime_error("앞쪽 IDR 프레임이 없습니다.");
     return {*std::prev(next), next == idrs.end() ? packets.size() : *next};
 }
-std::shared_ptr<const VideoIndex> MediaIndex::openVideo(const juce::File& file, std::uint32_t Fs) const
+std::shared_ptr<const VideoIndex> MediaIndex::openVideo(const juce::File& file, std::uint32_t Fs,
+                                                       const RecordedVideoPackets* recorded, Sample confirmed) const
 {
     demand(Fs > 0 && Fs <= 768000 && file.hasFileExtension("mp4") && !file.getFileName().containsIgnoreCase(".recording."),
            "마무리된 MP4 파일만 열 수 있습니다. 녹화 중인 소재는 지원하지 않습니다.");
@@ -101,7 +141,7 @@ std::shared_ptr<const VideoIndex> MediaIndex::openVideo(const juce::File& file, 
     ffCheckLocalized(avformat_find_stream_info(input.value, nullptr), "MP4 스트림 정보를 읽을 수 없습니다.");
     result->stream = av_find_best_stream(input.value, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     ffCheckLocalized(result->stream, "H.264 스트림을 찾을 수 없습니다.");
-    const auto* stream = input.value->streams[result->stream]; const auto* codec = stream->codecpar;
+    auto* stream = input.value->streams[result->stream]; const auto* codec = stream->codecpar;
     demand(codec->width > 0 && codec->height > 0 && codec->width <= 1920 && codec->height <= 1080
         && codec->width % 2 == 0 && codec->height % 2 == 0, "H.264 재생은 가로·세로가 짝수이고 1920×1080 이하인 소재만 지원합니다.");
     demand(codec->codec_id == AV_CODEC_ID_H264 && codec->extradata_size >= 5 && codec->extradata[0] == 1, "MP4의 AVC/H.264 설정이 올바르지 않습니다.");
@@ -109,13 +149,19 @@ std::shared_ptr<const VideoIndex> MediaIndex::openVideo(const juce::File& file, 
     result->timeBaseNum = stream->time_base.num; result->timeBaseDen = stream->time_base.den;
     result->startPts = stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
     result->width = codec->width; result->height = codec->height; result->rotation = displayRotation(*codec);
+    if (recorded && reusePackets(*result, *stream, lengthBytes, *recorded, confirmed))
+    {
+        if (!result->current()) throw std::runtime_error("색인을 읽은 뒤 소재가 교체되었습니다.");
+        result->reusedPackets = true;
+        return result;
+    }
     auto packet = ffPacket(); int code = 0;
     while ((code = av_read_frame(input.value, packet.get())) >= 0)
     {
         if (!result->current()) throw std::runtime_error("색인을 읽는 중 소재가 교체되었습니다.");
         if (packet->stream_index == result->stream)
             result->packets.push_back({packet->pts, packet->dts, packet->pos, packet->duration, packet->size,
-                (packet->flags & AV_PKT_FLAG_KEY) != 0, hasIdr(*packet, lengthBytes)});
+                (packet->flags & AV_PKT_FLAG_KEY) != 0, hasIdr(packet->data, packet->size, lengthBytes)});
         av_packet_unref(packet.get());
     }
     if (code != AVERROR_EOF) ffCheckLocalized(code, "MP4 패킷의 색인을 만들 수 없습니다.");

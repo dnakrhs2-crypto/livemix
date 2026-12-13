@@ -430,7 +430,8 @@ void RecorderSession::preparePlayback(bool refresh)
     planImportControl = std::make_shared<AudioImportControl>();
     try
     {
-    planWork = std::async(std::launch::async, [this, snapshot, compiled, folder, generation, importControl = planImportControl]
+    const std::array recorded{take.recordedVideo(0), take.recordedVideo(1)};
+    planWork = std::async(std::launch::async, [this, snapshot, compiled, folder, generation, recorded, importControl = planImportControl]
     {
         auto plan = std::make_unique<PreparedPlan>(); plan->timeline = compiled;
         plan->generation = generation;
@@ -450,7 +451,9 @@ void RecorderSession::preparePlayback(bool refresh)
                         auto& source = videoIndexes[key];
                         if (!source)
                         {
-                            auto video = std::make_shared<VideoIndex>(*index.openVideo(folder.getChildFile(asset->relativePath), snapshot->Fs));
+                            const auto file = folder.getChildFile(asset->relativePath);
+                            const auto& recent = recorded[track.kind == TrackKind::cam2 ? 1 : 0];
+                            auto video = std::make_shared<VideoIndex>(*index.openVideo(file, snapshot->Fs, recent.get(), asset->logicalLength));
                             video->epoch = std::make_shared<MediaEpoch>(); video->generation = std::uint64_t(asset->mediaGeneration);
                             video->epoch->value.store(video->generation); source = std::move(video);
                         }
@@ -606,13 +609,17 @@ void RecorderSession::projectChanged()
     clearPlayback(); take.reset(); cursor = document.getProject().activeTimelineEnd(); wantPlay = false; pendingLatest = false; peaksPublished.clear(); error.clear(); notice.clear();
     if (planImportControl) planImportControl->cancelled.store(true);
     if (planWork.valid()) planWork.wait(); // project replacement is disabled while plan preparation is pending
-    videoIndexes.clear(); wavIndexes.clear(); importedIndexes.clear(); derivedKeys.clear(); derivedProject = document.getProject().projectId;
+    videoIndexes.clear(); wavIndexes.clear(); importedIndexes.clear(); derivedKeys.clear(); scheduledMedia.reset();
     scheduleDerived();
 }
 void RecorderSession::scheduleDerived()
 {
     if (document.getFile() == juce::File() || recording()) return;
+    const auto& project = document.getProject();
+    if (scheduledMedia == project.media && derivedProject == project.projectId && scheduledFile == document.getFile()
+        && scheduledRate == project.Fs && scheduledThumbs == bool(onThumbnails)) return;
     const auto p = document.snapshot(); const auto folder = document.getFile().getParentDirectory();
+    bool complete = true;
     const auto generation = derivedGeneration.load();
     for (const auto& asset : p->media->assets) if (asset.kind == AssetKind::importAudio)
     {
@@ -631,7 +638,7 @@ void RecorderSession::scheduleDerived()
             const std::lock_guard<std::mutex> lock(derivedMutex);
             if (generation == derivedGeneration.load()) derivedResults.push_back({asset.assetId, {}, std::move(peaks), 0, generation, p->projectId, asset.mediaGeneration});
         });
-        if (accepted) derivedKeys.insert(key);
+        if (accepted) derivedKeys.insert(key); else complete = false;
     }
     for (const auto& takeItem : p->media->takes)
     {
@@ -651,7 +658,7 @@ void RecorderSession::scheduleDerived()
                 if (const auto* asset = p->media->findAsset(takeItem.microphoneAssetIds[i]))
                     derivedResults.push_back({asset->assetId, {}, peaks, i, generation, p->projectId, asset->mediaGeneration});
         });
-        if (accepted) derivedKeys.insert(key);
+        if (accepted) derivedKeys.insert(key); else complete = false;
     }
     // Camera thumbnails are decoded only for a consumer (the 0.1.6 timeline no longer shows them).
     if (onThumbnails) for (const auto& asset : p->media->assets) if (asset.kind == AssetKind::camera && !asset.relativePath.contains(".recording.") && !asset.availableRanges.empty())
@@ -665,8 +672,15 @@ void RecorderSession::scheduleDerived()
             if (!frames.empty() && !cancelled())
             { const std::lock_guard<std::mutex> lock(derivedMutex); derivedResults.push_back({asset.assetId, std::move(frames), {}, 0, generation, project, asset.mediaGeneration}); }
         });
-        if (accepted) derivedKeys.insert(key);
+        if (accepted) derivedKeys.insert(key); else complete = false;
     }
+    // A full worker queue must be retried even if the registry stays unchanged.
+    if (complete)
+    {
+        scheduledMedia = p->media; derivedProject = p->projectId; scheduledFile = document.getFile();
+        scheduledRate = p->Fs; scheduledThumbs = bool(onThumbnails);
+    }
+    else scheduledMedia.reset();
 }
 void RecorderSession::tick()
 {

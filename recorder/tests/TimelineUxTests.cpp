@@ -58,6 +58,29 @@ struct TimelineUxTestAccess
         juce::Image image(juce::Image::ARGB, view.rows.getWidth(), view.rows.getHeight(), true, juce::SoftwareImageType{});
         juce::Graphics g(image); view.rows.paint(g); return image;
     }
+    static void comparePaint(TimelineView& v, bool ruler, float scale)
+    {
+        auto& component = ruler ? static_cast<juce::Component&>(v.ruler) : static_cast<juce::Component&>(v.rows);
+        const auto image = [&](bool cached)
+        {
+            juce::Image result(juce::Image::ARGB, int(std::ceil(component.getWidth()*scale)),
+                               int(std::ceil(component.getHeight()*scale)), true, juce::SoftwareImageType{});
+            juce::Graphics g(result); g.addTransform(juce::AffineTransform::scale(scale));
+            if (cached) component.paint(g);
+            else
+            {
+                if (ruler) v.ruler.paintContent(g); else v.rows.paintContent(g);
+                v.paintHead(g, component.getHeight(), ruler);
+            }
+            return result;
+        };
+        const auto expected = image(false), actual = image(true);
+        juce::Image::BitmapData a(expected, juce::Image::BitmapData::readOnly), b(actual, juce::Image::BitmapData::readOnly);
+        for (int y = 0; y < a.height; ++y)
+            recorder_test::require(std::memcmp(a.getLinePointer(y), b.getLinePointer(y), size_t(a.width) * 4) == 0,
+                                   ruler ? "Ruler cache pixels differ" : "Clip cache pixels differ");
+    }
+    static juce::Image layer(TimelineView& v) { return v.rowLayer.image; }
     static juce::Component& ruler(TimelineView& view) { return view.ruler; }
     static juce::Image rulerImage(TimelineView& view)
     {
@@ -186,6 +209,43 @@ RecorderProject extremeProject()
     }
     require(p.validate().wasOk(), "Extreme project must be valid"); return p;
 }
+}
+int runTimelineCacheTests()
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    Suite suite;
+    suite.test("cached rows and ruler match direct pixels after playback, selection, peaks, edits, zoom, resize and theme", []
+    {
+        RecorderDocument doc; adopt(doc); TimelineView view(doc);
+        view.setSize(1310, 760); view.refresh(false, 0, {}); view.zoomToFit();
+        using Access = TimelineUxTestAccess;
+        auto compare = [&](float scale = 1.0f)
+        {
+            Access::comparePaint(view, false, scale); Access::comparePaint(view, true, scale);
+        };
+        compare();
+        const auto original = Access::layer(view);
+        view.refresh(false, 48200, {}); compare();
+        require(original.isValid() && original == Access::layer(view), "Playhead rebuilt static layer");
+        const auto id = doc.getProject().tracks.front().clips.items().front().clipId;
+        view.edits.clickClip(id); view.selectionChanged(); compare();
+        view.edits.setRange(1000, 24000); view.selectionChanged(); compare();
+        view.edits.clearRange(); view.selectionChanged();
+        PeakSnapshot peak; peak.sampleRate = 48000; peak.channels = 2; peak.samplesPerBin = 480;
+        peak.samples = 480000; peak.complete = true; peak.bins.resize(1000);
+        for (auto& bin : peak.bins) bin[0] = {-.45f, .65f};
+        view.setLoadedPeaks(doc.getProject().media->takes.front().microphoneAssetIds.front(), std::move(peak), 0);
+        compare(); view.changeWaveformScale(true); compare();
+        require(view.edits.addMarker("Cache marker").wasOk(), "Add marker");
+        view.refresh(false, 96000, "Status"); compare();
+        view.zoomAt(.5, 550); compare(); view.setSize(1100, 680); compare();
+        const auto beforeTheme = Access::layer(view);
+        view.sendLookAndFeelChange(); compare();
+        require(beforeTheme != Access::layer(view), "Theme retained old pixels");
+        compare(1.5f); compare(2.0f); compare();
+        view.clearCaches(); view.refresh(false, 12000, {}); compare();
+    });
+    return suite.result("timeline-pixel-cache");
 }
 int runTimelineUxTests()
 {

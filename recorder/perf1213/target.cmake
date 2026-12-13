@@ -41,7 +41,7 @@ endfunction()
 instrument(model/RecorderModel "RecorderProject::validate() const\n{" "RecorderProject::validate() const\n{\n    timing::Scope measure{timing::validate};")
 instrument(app/RecorderDocument
     "EditDelta delta; delta.projectId" "timing::Scope measure{timing::delta}; EditDelta delta; delta.projectId"
-    "if (addHistory && json(" "{timing::Scope measure{timing::equality}; if (addHistory && json("
+    "if (addHistory && sameEdit(" "{timing::Scope measure{timing::equality}; if (addHistory && sameEdit("
     "&& next.media == project->media) return juce::Result::ok();" "&& next.media == project->media) return juce::Result::ok();}"
     "RecorderDocument::preparePlan(const RecorderProject& next, std::shared_ptr<const CompiledRenderPlan>& plan)\n{"
     "RecorderDocument::preparePlan(const RecorderProject& next, std::shared_ptr<const CompiledRenderPlan>& plan)\n{\n    timing::Scope measure{timing::plan};")
@@ -52,17 +52,23 @@ instrument(ui/TimelineView "juce::Rectangle<float> box)\n{" "juce::Rectangle<flo
 instrument(media/MediaIndex
     "while ((code = av_read_frame" "{timing::Scope measure{timing::scan}; while ((code = av_read_frame"
     "if (code != AVERROR_EOF)" "} if (code != AVERROR_EOF)")
+instrument(playback/VideoPlaybackEngine
+    "namespace\n{\nstruct FormatInput" "#include \"SeekCheck.inc\"\nnamespace\n{\nstruct FormatInput")
 instrument(playback/TimelineAudioRenderer "const auto count = static_cast<int>((b - a) * align);"
     "timing::Scope measure{timing::wav}; const auto count = static_cast<int>((b - a) * align);")
 instrument(playback/PlaybackBlockQueue
-    "|| !next->prepared.load(std::memory_order_acquire)"
-    "|| (!next->prepared.load(std::memory_order_acquire) && (timing::unpreparedFrames = int(next->queued.load()), true))")
-instrument(app/RecorderSession "void RecorderSession::scheduleDerived()\n{" "void RecorderSession::scheduleDerived()\n{\n    timing::Scope measure{timing::derived};")
+    "if (!next->prepared.load(std::memory_order_acquire) ||"
+    "if ((!next->prepared.load(std::memory_order_acquire) && (timing::unpreparedFrames = int(next->queued.load()), true)) ||")
+instrument(app/RecorderSession
+    "RecorderSession::RecorderSession(RecorderDocument&" "#include \"SessionAccess.inc\"\nRecorderSession::RecorderSession(RecorderDocument&"
+    "void RecorderSession::scheduleDerived()\n{" "void RecorderSession::scheduleDerived()\n{\n    timing::Scope measure{timing::derived};")
 instrument(video/GpuColourConverter
     "checkHr(s.context->Map(s.readback" "{timing::Scope measure{timing::gpuMap}; checkHr(s.context->Map(s.readback"
     "std::memcpy(surface.nv12.data(), mapped.pData" "} std::memcpy(surface.nv12.data(), mapped.pData")
 
 # Cross-check the isolated header benchmark on actual RecorderProbe output.
+target_compile_definitions(RecorderDualProbe PRIVATE RECORDER_PERF1213=1)
+target_include_directories(RecorderDualProbe PRIVATE "${audit}")
 instrument(record/TakeController
     "double placementMs = 0,"
     "double confirmMs=0, headerOpenMs=0, documentMs=0; int headerCount=0; double placementMs = 0,"
@@ -70,12 +76,12 @@ instrument(record/TakeController
     "auto opened=timing::Clock::now(); juce::FileInputStream input(file); timing::finish(timing::headerOpen,opened); std::uint8_t header[44]{};"
     "const auto durable = std::clamp(std::min(std::int64_t(audioReport"
     "timing::counters={}; auto checking=timing::Clock::now(); const auto durable = std::clamp(std::min(std::int64_t(audioReport"
-    "for (auto& asset : assets) ++asset.mediaGeneration;"
-    "confirmMs=timing::elapsed(checking); headerOpenMs=timing::counters.times[timing::headerOpen]; headerCount=int(timing::counters.calls[timing::headerOpen]); for (auto& asset : assets) ++asset.mediaGeneration;"
-    "for (const auto& asset : assets) requireResult(document.updateMediaAsset(asset));"
-    "auto updating=timing::Clock::now(); for (const auto& asset : assets) requireResult(document.updateMediaAsset(asset));"
-    "return document.updateTakeState(take.takeId, take.state);"
-    "auto status=document.updateTakeState(take.takeId, take.state); documentMs=timing::elapsed(updating); return status;"
+    "partial = partial || !asset.gaps.empty();"
+    "partial = partial || !asset.gaps.empty(); confirmMs=timing::elapsed(checking); headerOpenMs=timing::counters.times[timing::headerOpen]; headerCount=int(timing::counters.calls[timing::headerOpen]);"
+    "const auto published = s.finalizeAssets(true);"
+    "auto updating=timing::Clock::now(); const auto published = s.finalizeAssets(true);"
+    "s.work = launchTakeWorker(\"save\","
+    "s.documentMs=timing::elapsed(updating); s.work = launchTakeWorker(\"save\","
     "jsonSet(v, \"stopToPlacementMs\", s.placementMs);"
     "jsonSet(v,\"headerCount\",s.headerCount); jsonSet(v,\"headerOpenMs\",s.headerOpenMs); jsonSet(v,\"confirmMs\",s.confirmMs); jsonSet(v,\"documentMs\",s.documentMs); jsonSet(v, \"stopToPlacementMs\", s.placementMs);")
 set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/timed/TakeController.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES "${audit}")
@@ -86,7 +92,7 @@ set(take "${CMAKE_CURRENT_SOURCE_DIR}/src/record/TakeController.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${take}")
 file(READ "${take}" source)
 string(FIND "${source}" "    void setChunks(MediaAsset&" start)
-string(FIND "${source}" "    juce::Result finalizeAssets()" end)
+string(FIND "${source}" "    // Only the finalizer touches" end)
 if(start LESS 0 OR end LESS_EQUAL start)
     message(FATAL_ERROR "Cannot find audio asset confirmation routines")
 endif()

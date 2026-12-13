@@ -208,6 +208,71 @@ struct FailWavTailFlush final : FileIoFaultAdapter
 };
 }
 #include "TimelineRecordingTests.h"
+int runTakePublicationTests()
+{
+    recorder_test::Suite suite;
+    for (bool failSave : {false, true})
+        suite.test(failSave ? "failed save retains the confirmed partial take without a final record"
+                            : "missing mic publishes one partial registry after TakeStopped", [failSave]
+        {
+            Fixture f(2);
+            const auto owner = std::this_thread::get_id();
+            f.video->afterFinish = [&](const juce::File& camera)
+            {
+                if (!failSave) camera.getParentDirectory().getChildFile("audio/mic06/000001.wav").deleteFile();
+            };
+            const auto start = f.begin();
+            std::unique_ptr<FailTakeLaunch> fault;
+            if (failSave) fault = std::make_unique<FailTakeLaunch>("save");
+            struct RegistrySink : IEditJournalSink
+            {
+                std::vector<RecorderDocument::Snapshot> changes;
+                juce::Result enqueue(const EditDelta&) override { return juce::Result::ok(); }
+                juce::Result enqueueRegistry(RecorderDocument::Snapshot p) override
+                { changes.push_back(std::move(p)); return juce::Result::ok(); }
+            } registry;
+            f.document.setJournalSink(&registry);
+            unsigned publications = 0;
+            bool coherent = true;
+            f.document.onChanged = [&]
+            {
+                const auto& media = *f.document.getProject().media;
+                if (media.takes.empty() || media.takes.back().state == TakeState::finalising) return;
+                const auto& take = media.takes.back();
+                const auto* a = media.findAsset(take.microphoneAssetIds.front());
+                const auto* b = media.findAsset(take.microphoneAssetIds.back());
+                coherent &= std::this_thread::get_id() == owner && a && b && a->mediaGeneration == b->mediaGeneration
+                    && !b->availableRanges.empty() && a->availableRanges.empty() == !failSave;
+                ++publications;
+            };
+            ok(f.controller.stop(start + 401));
+            while (f.audio.stopSample() < 0) { f.feed(); f.controller.tick(); }
+            f.complete(); f.document.onChanged = nullptr;
+            f.document.setJournalSink(nullptr);
+            if (!failSave)
+                require(registry.changes.size() == 1 && registry.changes.front()->media->takes.back().state == TakeState::partial,
+                    "Final assets and take state must reach the journal in one publication");
+            require(coherent && publications && f.controller.state() == TakeController::State::partialFailure,
+                "Partial assets were published individually or lost");
+            const auto& take = f.document.getProject().media->takes.back();
+            require(take.state == TakeState::partial, "Failed take left complete");
+            JournalReplay replay; ok(RecordingJournal::replay(f.config.projectDirectory.getChildFile("journal"), replay));
+            unsigned starts = 0, stops = 0;
+            for (const auto& entry : replay.records)
+            {
+                if (entry.kind == JournalKind::TakeStarted) ++starts;
+                if (entry.kind == JournalKind::TakeStopped)
+                {
+                    require(starts == 1 && entry.payload["placementEditId"].toString()
+                        == juce::Uuid(f.document.lastEditTransaction()).toDashedString(), "Missing placement before stop");
+                    ++stops;
+                }
+                require(entry.kind != JournalKind::TakeFinalized, "Partial take marked durable");
+            }
+            require(starts == 1 && stops == 1, "Wrong journal order");
+        });
+    return suite.result("take-publication");
+}
 int runTakeControllerTests()
 {
     recorder_test::Suite suite;

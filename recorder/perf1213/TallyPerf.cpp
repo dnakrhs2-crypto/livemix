@@ -1,6 +1,7 @@
 #include "Timing.h"
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "app/RecorderSession.h"
+#include "audio/RecorderAudioEngine.h"
 #include "ui/TimelineView.h"
 #include "playback/TimelineAudioRenderer.h"
 #include "playback/VideoPlaybackEngine.h"
@@ -15,6 +16,9 @@
 
 namespace gocue::recorder
 {
+int checkSeekPixels(const PlaybackTexture&, const juce::File&);
+void bindSyntheticDevice(RecorderSession&);
+std::pair<TimelineTransport*, PlaybackBlockQueue*> liveOutput(RecorderSession&);
 struct TimelineUxTestAccess
 {
     static juce::Component& rows(TimelineView& v) { return v.rows; }
@@ -174,12 +178,9 @@ void timeline(const juce::File& tmp)
             auto& last=registry->takes.back();last.state=TakeState::finalising;
             check(doc.adopt(data,file,{}));
             measure("finalize",clips,[&]{
-                for(int j=0;j<8;++j)
-                {
-                    auto a=registry->assets.at(registry->assets.size()-8+j);
-                    ++a.mediaGeneration;check(doc.updateMediaAsset(a));
-                }
-                check(doc.updateTakeState(last.takeId,TakeState::complete));
+                std::vector<MediaAsset> confirmed(registry->assets.end()-8,registry->assets.end());
+                for(auto& a:confirmed)++a.mediaGeneration;
+                check(doc.updateTakeState(last.takeId,TakeState::complete,confirmed));
             });
         }
         std::cout<<std::flush;
@@ -274,17 +275,48 @@ void cadence(const juce::File& tmp,VideoPlaybackEngine& engine)
             require(engine.requestFrames(at,gen),"Playback generation");
             session.tick();
             const auto paintStart=Clock::now();
-            if(zoom && ms>=nextPaint)
+            const bool painted=zoom && ms>=nextPaint;
+            if(painted)
             {
                 view.refresh(false,at,{});rows.paint(g);nextPaint=ms+33;
             }
-            std::cout<<"tick,"<<zoom<<","<<ms<<","<<ms-last<<","<<at/800<<","<<elapsed(paintStart)<<'\n';
+            const auto paintMs=elapsed(paintStart);
+            std::cout<<"tick,"<<zoom<<","<<ms<<","<<ms-last<<","<<at/800<<","<<paintMs<<","<<painted<<'\n';
             last=ms;next=ms+10;
         }
         check(engine.status());
     }
     CloseHandle(timer);
 }
+
+// Optional, read-only video clock sample after each completed request. The
+// NVDEC clock can drop during the 200 ms gaps between these isolated seeks.
+struct VideoClock
+{
+    juce::DynamicLibrary library;
+    void* device=nullptr;
+    using Init=int (*)();
+    using Device=int (*)(unsigned,void**);
+    using ClockInfo=int (*)(void*,int,unsigned*);
+    Init shutdown=nullptr;
+    ClockInfo info=nullptr;
+    VideoClock()
+    {
+        if(!library.open(juce::File::getSpecialLocation(juce::File::windowsSystemDirectory).getChildFile("nvml.dll").getFullPathName()))return;
+        const auto init=reinterpret_cast<Init>(library.getFunction("nvmlInit_v2"));
+        const auto get=reinterpret_cast<Device>(library.getFunction("nvmlDeviceGetHandleByIndex_v2"));
+        auto close=reinterpret_cast<Init>(library.getFunction("nvmlShutdown"));
+        if(!init || !get || !close || init()!=0)return;
+        shutdown=close;
+        if(get(0,&device)==0)info=reinterpret_cast<ClockInfo>(library.getFunction("nvmlDeviceGetClockInfo"));
+    }
+    ~VideoClock(){if(shutdown)shutdown();}
+    unsigned mhz()const
+    {
+        unsigned value=0;
+        return info && !info(device,3,&value)?value:0; // NVML_CLOCK_VIDEO on this single NVIDIA adapter
+    }
+};
 
 void indexFiles(const juce::File& tmp,bool seek)
 {
@@ -304,8 +336,48 @@ void indexFiles(const juce::File& tmp,bool seek)
         });
         std::cout<<"index-info,"<<clips[0].source->packets.size()<<","<<clips[0].source->file.getSize()<<std::endl;
     }
-    if(!seek)return;
+    if(!seek)
+    {
+        if(tmp.getChildFile("take").isDirectory())return; // dual10 measures real mux evidence in RecorderProbe
+        // Separate control for the external high-bitrate fixture. The product
+        // never trusts external tables. Simulate identical mux metadata from
+        // the completed scan, outside the timed interval, for a cost estimate.
+        std::array<RecordedVideoPackets,2> tables;
+        for(unsigned camera=0;camera<2;++camera)
+        {
+            const auto& source=*clips[camera].source;
+            auto& table=tables[camera];
+            table.track=1;table.lengthBytes=4; // single libx264 track made by measure.py
+            table.file=source.file;table.fileId=source.file.getFileIdentifier();
+            table.size=source.file.getSize();table.modified=source.file.getLastModificationTime();
+            table.timeBaseNum=source.timeBaseNum;table.timeBaseDen=source.timeBaseDen;
+            table.packets.assign(source.packets.begin(),source.packets.end());
+        }
+        for(int n=0;n<10;++n)
+            measure("simulatedIndex",10,[&]{
+                for(unsigned camera=0;camera<2;++camera)
+                {
+                    const auto& source=*clips[camera].source;
+                    const auto opened=index.openVideo(source.file,48000,&tables[camera],source.length);
+                    require(opened->reusedPackets && opened->idrs==source.idrs,"Simulated mux metadata mismatch");
+                }
+            });
+        return;
+    }
     VideoPlaybackEngine engine;engine.prepare(clips);
+    const auto verify=[&](Sample target,auto gen){
+        for(unsigned camera=0;camera<2;++camera)
+        {
+            const auto& source=*clips[camera].source;
+            const auto f=engine.displaySelection(camera).frame;
+            require(f && f->current(gen) && f->source.get()==&source &&
+                    f->pts==source.packets[source.frameAt(target)].pts,"Wrong seek picture");
+            const auto t=engine.seekTiming(camera);
+            require(t.generation==gen && (t.cacheHit || (t.decode.convertedFrames==1 &&
+                    t.decode.decodeOnlyFrames+1==t.decode.receivedFrames)),"Unexpected prefix conversion");
+        }
+    };
+    VideoClock videoClock;
     for(int k=0;k<24;++k)
     {
         const Sample target=(54-2*k)*rate+(k%2?45:5)*800;
@@ -317,16 +389,37 @@ void indexFiles(const juce::File& tmp,bool seek)
             std::this_thread::yield();
         }
         const auto wall=elapsed(begin);
+        verify(target,gen);
         auto t=engine.seekTiming(0);
         if(engine.seekTiming(1).readyQpc>t.readyQpc)t=engine.seekTiming(1);
         require(t.generation==gen,"Wrong seek generation");
         const auto toMs=[](auto ticks){return ticks*1000./qpcFrequency();};
         std::cout<<"seek-info,"<<(k%2)<<","<<wall<<","<<toMs(t.decoderEndQpc-t.decoderBeginQpc)<<","
                  <<toMs(t.decodeEndQpc-t.decodeBeginQpc)<<","<<toMs(t.decode.convertTicks)<<","
-                 <<t.decode.receivedFrames<<","<<t.cacheHit<<std::endl;
+                 <<t.decode.receivedFrames<<","<<t.cacheHit<<","<<t.decode.decodeOnlyFrames<<","
+                 <<t.decode.convertedFrames<<","<<toMs(t.decode.gpuCompleteQpc-t.decode.gpuSubmittedQpc)<<","
+                 <<videoClock.mhz()<<std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     cadence(tmp,engine);
+    int worst=0;
+    for(int group=0;group<6;++group)
+    {
+        const auto begin=Clock::now();
+        for(int i=10;i>0;--i)
+        {
+            engine.seek((50-6*group)*rate+i*4000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+        const auto target=(50-6*group)*rate+800;
+        const auto gen=engine.seek(target);
+        while(!engine.ready(target,gen)){check(engine.status());require(elapsed(begin)<5000,"Rapid seek timeout");}
+        verify(target,gen);
+        for(unsigned camera=0;camera<2;++camera)
+            worst=std::max(worst,checkSeekPixels(*engine.displaySelection(camera).frame->texture,tmp.getChildFile("expected.yuv")));
+    }
+    std::cout<<"rapid-seek,6,2,"<<worst<<std::endl;
+    require(worst<=2,"Reverse seek BT.709 pixel mismatch");
     engine.stop();
 }
 
@@ -374,6 +467,7 @@ int main(int argc,char** argv)
         else if(mode=="colour")colour();
         else if(mode=="headers")checkHeaders(tmp);
         else if(mode=="switch")for(int block:{128,256,512})switchMix(tmp,block);
+        else if(mode=="live")switchMix(tmp,128,true);
         else throw std::runtime_error("Unknown mode");
         return 0;
     }

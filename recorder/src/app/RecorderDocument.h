@@ -35,6 +35,13 @@ public:
     // Queue acceptance does NOT mean durable storage. Call acknowledgeJournal after append + flush.
     virtual juce::Result enqueue(const EditDelta&) = 0;
     virtual juce::Result enqueue(const EditDelta& delta, std::shared_ptr<const RecorderProject>) { return enqueue(delta); }
+    virtual juce::Result enqueueEdit(const Id& transaction, const juce::String& name,
+                                     std::shared_ptr<const RecorderProject> before, std::shared_ptr<const RecorderProject> after)
+    {
+        auto delta = deltaFor(*before, *after, name);
+        delta.transactionId = transaction;
+        return enqueue(delta, std::move(after));
+    }
     virtual juce::Result enqueueRegistry(std::shared_ptr<const RecorderProject>) { return juce::Result::ok(); }
     virtual bool ownsCheckpoint(const juce::File&) const { return false; }
     virtual juce::Result checkpointAndWait(std::shared_ptr<const RecorderProject>) { return juce::Result::fail("No checkpoint worker"); }
@@ -101,7 +108,8 @@ public:
     // Assets/takes persist through undo. Registration is atomic and creates no undo step.
     juce::Result registerMedia(std::vector<MediaAsset>, std::vector<Take> = {});
     juce::Result updateMediaAsset(MediaAsset); // higher generation, same source identity/format
-    juce::Result updateTakeState(const Id&, TakeState); // finalisation/availability is outside undo
+    // Publish confirmed availability and take state together, outside undo.
+    juce::Result updateTakeState(const Id&, TakeState, const std::vector<MediaAsset>& confirmed = {});
     juce::Result placeTake(Take, std::vector<MediaAsset>);
     juce::Result placeTake(const Id& registeredTakeId);
     void setJournalSink(IEditJournalSink* sink, bool waitForCheckpoint = false)
@@ -155,5 +163,6 @@ private:
     std::function<void(EditState&)> placementMetadata;
     Id lastTransaction;
     void enqueueRegistry();
+    juce::Result updateRegistry(const Id* takeId, TakeState, const std::vector<MediaAsset>&);
 };
 }

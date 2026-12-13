@@ -117,6 +117,7 @@ void TimelineTransport::updatePlan(TimelineAudioRenderer& audio, std::shared_ptr
         send({Kind::length, requestedGeneration, 0, 0});
     }
     if (videoChanged) pendingVideo = VideoChange{boundary, std::move(videos)};
+    if (audioChanged && pendingVideo) pendingVideo->audioRevision = plan->editRevision;
 }
 void TimelineTransport::scrub(Sample sample, bool released, std::int64_t now)
 {
@@ -350,7 +351,8 @@ void TimelineTransport::service(TimelineAudioRenderer& audio, VideoPlaybackEngin
         if (s.generation != requestedGeneration || s.state == TransportState::preparing) cursor = requestedSample;
         const bool advancing = s.generation == requestedGeneration && (s.state == TransportState::playing
             || s.state == TransportState::draining || s.state == TransportState::buffering);
-        if (pendingVideo && cursor >= pendingVideo->boundary)
+        if (pendingVideo && cursor >= pendingVideo->boundary && (pendingVideo->audioRevision < 0
+            || (queue.activeRevision() == pendingVideo->audioRevision && cursor >= queue.activeStart())))
         {
             video.handoff(std::move(pendingVideo->clips), cursor, videoGeneration + 1);
             ++videoGeneration;

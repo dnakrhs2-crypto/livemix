@@ -34,6 +34,7 @@ struct StabilityTestAccess
     }
     static bool preparing(const RecorderSession& session) { return session.pendingLatest || session.wantPlay || session.planWork.valid(); }
     static std::uint64_t derivedGeneration(RecorderSession& session) { return session.derivedGeneration.load(); }
+    static size_t derivedRequests(const RecorderSession& session) { return session.derivedKeys.size(); }
     static void queueDerived(RecorderSession& session, const RecorderProject& origin, const Id& asset, std::uint64_t generation)
     {
         PeakSnapshot peaks; peaks.sampleRate = origin.Fs;

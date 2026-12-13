@@ -71,7 +71,7 @@ private:
         AudioSourceMask mask;
     };
     std::unique_ptr<PendingPlan> pendingPlan; // control owner only
-    struct VideoChange { Sample boundary; std::vector<PlaybackVideoClip> clips; };
+    struct VideoChange { Sample boundary; std::vector<PlaybackVideoClip> clips; Sample audioRevision = -1; };
     std::optional<VideoChange> pendingVideo;
     const std::shared_ptr<PlaybackWakeEvent> wake = std::make_shared<PlaybackWakeEvent>();
     BoundedSpscQueue<Command, 64> commands;

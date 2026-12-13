@@ -247,6 +247,7 @@ public:
         if (overflow.load()) failedFlag = true;
     }
     bool failed() const noexcept override { return failedFlag.load(); }
+    std::shared_ptr<const RecordedVideoPackets> recordedVideo() const override { return recorded; }
     bool signalLost() const noexcept override { return gapOpen.load(); }
     bool storageFailed() const noexcept override { return muxFailed.load(); }
     bool processingDelayed() const noexcept override { return ioHealth.delayed(); }
@@ -332,6 +333,7 @@ private:
     std::atomic<std::uint64_t> overflow{0};
     std::thread encoderWorker, muxWorker;
     juce::var encoderReport, muxReport, cfrReport, inspection;
+    std::shared_ptr<const RecordedVideoPackets> recorded;
     std::string encoderError, muxError;
     bool thumbnailQueued = false; // encoder worker only
     IoHealth ioHealth;
@@ -367,7 +369,7 @@ private:
         std::unique_ptr<Mp4TakeWriter> writer;
         try
         {
-            writer = std::make_unique<Mp4TakeWriter>(finalFile, video, audio, &ioHealth, recovery::Hook{}, profile.displayRotation);
+            writer = std::make_unique<Mp4TakeWriter>(finalFile, video, audio, &ioHealth, recovery::Hook{}, profile.displayRotation, true);
             prepared.set_value(); signalled = true;
             Sample videoThrough = 0; // in AAC ticks
             for (;;)
@@ -412,6 +414,7 @@ private:
             {
                 ScopedRecorderPriority finalizerPriority(RecorderThreadRole::background);
                 writer->finalize(); inspection = Mp4TakeWriter::inspect(finalFile);
+                recorded = writer->takeVideo();
             }
         }
         catch (const std::exception& e)
@@ -727,7 +730,7 @@ struct TakeController::Impl
         cleanupFailedWork(); document.setRecordingStructureLock(false);
         if (ownerProject == document.getProject().projectId)
         {
-            const auto published = finalizeAssets();
+            const auto published = finalizeAssets(false);
             if (published.failed()) failure += "; " + published.getErrorMessage();
             if (saving && savedSnapshot) document.checkpointFinished(savedSnapshot, config.projectDirectory.getChildFile("project.recorder"), result);
         }
@@ -1016,15 +1019,34 @@ struct TakeController::Impl
         if (end < length) asset.gaps.push_back({end, length - end});
         asset.relativePath = asset.chunks.empty() ? WavTrackWriter::chunkPath(config.takeId, mic, 1) : juce::String();
     }
-    juce::Result finalizeAssets()
+    // Only the finalizer touches the microphone entries until work.get().
+    // The document owns a separate copy of the provisional placement.
+    void confirmAudioAssets()
+    {
+        if (length <= 0) return;
+        const auto durable = std::clamp(std::min(std::int64_t(audioReport["wav"]["writtenSamplesPerMic"]),
+            std::int64_t(audioReport["wav"]["mediaDurableSamplesPerMic"])), std::int64_t(0), length);
+        for (std::size_t i = 0; i < logicalMics.size(); ++i)
+        {
+            auto& asset = assets[i + cameraCount]; confirmAudioAsset(asset, logicalMics[i], durable);
+            partial = partial || !asset.gaps.empty();
+        }
+    }
+    juce::Result finalizeAssets(bool workerConfirmed)
     {
         // Owner thread, after either normal joins or failed-worker cleanup. Never
         // publish the pre-drain promise of a full take as finalized availability.
         if (length <= 0) return juce::Result::ok();
         try
         {
-            audioReport = juce::var();
-            try { audioReport = audio.telemetry(); } catch (...) { partial = true; }
+            if (!workerConfirmed)
+            {
+                // A failed launch or thrown worker goes through cleanup first.
+                // Re-read its final durable watermark, even if no worker ran.
+                audioReport = juce::var();
+                try { audioReport = audio.telemetry(); } catch (...) { partial = true; }
+                confirmAudioAssets();
+            }
             peakSnapshot = audio.peaks(); placementMetadata.peaks = peakSnapshot; placementMetadata.peaksComplete = true;
             partial = partial || audio.referenceFailed();
             for (unsigned i = 0; i < cameraCount; ++i)
@@ -1055,13 +1077,6 @@ struct TakeController::Impl
                 partial = partial || !c.video || c.video->failed() || !asset.gaps.empty();
                 if (c.video && c.video->applyCaptureGaps(asset)) inputLossMask |= 1u << i;
             }
-            const auto durable = std::clamp(std::min(std::int64_t(audioReport["wav"]["writtenSamplesPerMic"]),
-                std::int64_t(audioReport["wav"]["mediaDurableSamplesPerMic"])), std::int64_t(0), length);
-            for (std::size_t i = 0; i < logicalMics.size(); ++i)
-            {
-                auto& asset = assets[i + cameraCount]; confirmAudioAsset(asset, logicalMics[i], durable);
-                partial = partial || !asset.gaps.empty();
-            }
             for (auto& asset : assets) ++asset.mediaGeneration;
             take.state = incomplete() ? TakeState::partial : TakeState::complete;
             if (!document.getProject().media->findTake(take.takeId))
@@ -1070,8 +1085,7 @@ struct TakeController::Impl
                 placementMetadata.ready = result.wasOk();
                 return result;
             }
-            for (const auto& asset : assets) requireResult(document.updateMediaAsset(asset));
-            return document.updateTakeState(take.takeId, take.state);
+            return document.updateTakeState(take.takeId, take.state, assets);
         }
         catch (...) { return takeException("녹화 소재 저장을 완료할 수 없습니다."); }
     }
@@ -1126,7 +1140,9 @@ struct TakeController::Impl
                 if (audioResult.failed()) partial = true;
                 audioReport = audio.telemetry(); peakSnapshot = audio.peaks();
                 finishVideos(length);
-                mediaFinalizationMs = elapsedMs(start); return audioResult;
+                mediaFinalizationMs = elapsedMs(start);
+                confirmAudioAssets();
+                return audioResult;
             }
             catch (...) { partial = true; mediaFinalizationMs = elapsedMs(start); throw; }
         });
@@ -1322,7 +1338,7 @@ void TakeController::tick()
             }
             s.placementMetadata.peaks = s.peakSnapshot; s.placementMetadata.peaksComplete = true;
             if (s.cameras[0].video && s.cameras[0].video->thumbnailReady()) s.placementMetadata.firstThumbnail = s.takeFolder().getChildFile("index/first-thumbnail.bmp");
-            const auto published = s.finalizeAssets();
+            const auto published = s.finalizeAssets(true);
             if (published.failed()) { s.failedWorker(published); return; }
             s.savedSnapshot = s.document.snapshot(); s.saving = true;
             try
@@ -1423,6 +1439,20 @@ void TakeController::tick()
     }
 }
 TakeController::State TakeController::state() const noexcept { return impl->current; }
+std::shared_ptr<const RecordedVideoPackets> TakeController::recordedVideo(unsigned camera) const
+{
+    const auto& s = *impl;
+    if (s.current != State::done || camera >= s.cameraCount || camera >= s.assets.size()
+        || s.take.state != TakeState::complete || !s.cameras[camera].video) return {};
+    const auto& p = s.document.getProject();
+    if (p.projectId != s.ownerProject || p.Fs != s.deviceSnapshot.sampleRate) return {};
+    const auto& saved = s.assets[camera];
+    const auto* asset = p.media->findAsset(saved.assetId);
+    if (!asset || asset->mediaGeneration != saved.mediaGeneration || asset->relativePath != saved.relativePath
+        || asset->logicalLength != s.length || !asset->gaps.empty() || asset->availableRanges.size() != 1
+        || asset->availableRanges.front().start != 0 || asset->availableRanges.front().length != s.length) return {};
+    return s.cameras[camera].video->recordedVideo();
+}
 bool TakeController::structureEditingLocked() const noexcept { return impl->document.isRecordingStructureLocked(); }
 juce::String TakeController::statusText() const
 {
