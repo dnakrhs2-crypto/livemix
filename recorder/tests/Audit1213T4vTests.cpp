@@ -146,13 +146,27 @@ struct App
 
     // Pace the native callbacks at the device rate. Let the message thread
     // service its normal import, session and UI timers between callbacks.
+    // 12/13 T4v-3 diagnosis: where this thread lost time (longest single call of each kind).
+    double maxProcessMs = 0, maxPumpMs = 0, maxOutsideMs = 0;
+    std::int64_t lastReturn = 0;
+    static double ms(std::int64_t ticks) { return double(ticks) * 1000.0 / double(qpcFrequency()); }
+    double lateMs() const { return epoch ? ms(qpcNow() - (epoch + position * qpcFrequency() / rate)) : 0.0; }
+    void timedPump()
+    {
+        const auto started = qpcNow();
+        pump();
+        maxPumpMs = std::max(maxPumpMs, ms(qpcNow() - started));
+    }
+
     bool nextBlock()
     {
-        if (!epoch) epoch = qpcNow();
+        const auto entered = qpcNow();
+        if (lastReturn) maxOutsideMs = std::max(maxOutsideMs, ms(entered - lastReturn));
+        if (!epoch) epoch = entered;
         const auto due = epoch + position * qpcFrequency() / rate;
         while (qpcNow() < due)
         {
-            pump();
+            timedPump();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         NativeInputView native{pcm.data(), 0, 0, nativeFormatForAsio(17)};
@@ -165,12 +179,15 @@ struct App
         stamp.callbackQpc = due;
         stamp.sampleRate = rate;
         stamp.numSamples = block;
+        const auto beforeProcess = qpcNow();
         audio.processBlock(stamp, &native, 1, inputs, outputs, 2);
+        maxProcessMs = std::max(maxProcessMs, ms(qpcNow() - beforeProcess));
         position += block;
-        pump();
-        for (int i = 0; i < block; ++i)
-            if (left[i] != 0 || right[i] != 0) return true;
-        return false;
+        timedPump();
+        bool audible = false;
+        for (int i = 0; i < block && !audible; ++i) audible = left[i] != 0 || right[i] != 0;
+        lastReturn = qpcNow();
+        return audible;
     }
 
     void importTone(int seconds)
@@ -230,18 +247,27 @@ struct App
     void playFrom(int seconds)
     {
         seek(seconds);
+        // 12/13: full runs failed here three times, never alone. The block clock starts at the first block
+        // of the test, so time spent on import and seek made this thread pull ~60 blocks back to back after
+        // Play (late at Play 1500 ms; afterwards processBlock <0.1 ms, pump <8 ms) and the playback reader
+        // fell behind that burst. A device never makes up earlier time in a burst: report it and re-base.
+        std::cout << "  before Play: " << lateMs() << " ms behind the block clock; longest pump " << maxPumpMs
+                  << " ms, processBlock " << maxProcessMs << " ms, gap outside nextBlock " << maxOutsideMs << " ms\n";
+        epoch = qpcNow() - position * qpcFrequency() / rate;
+        const auto lateAtPlay = lateMs();
+        maxProcessMs = maxPumpMs = maxOutsideMs = 0;
         click(view.transport.play);
         lifecycleFixture::until([&] { return nextBlock(); });
-        // 12/13: one full-run failure here did not repeat alone. On a silent block, say whether this
-        // test thread fell behind its block clock (then it pulls blocks back to back) or the engine went quiet.
+        const auto lateAtSound = lateMs();
         double behindMs = 0;
         for (int i = 0; i < rate / block; ++i)
         {
-            const auto due = epoch + position * qpcFrequency() / rate;
-            behindMs = std::max(behindMs, double(qpcNow() - due) * 1000.0 / double(qpcFrequency()));
+            behindMs = std::max(behindMs, lateMs());
             if (nextBlock()) continue;
             std::cout << "  silent block " << i << "/" << rate / block << ", test thread up to " << behindMs
-                      << " ms behind its block clock\n";
+                      << " ms behind its block clock (late at Play " << lateAtPlay << " ms, at first sound "
+                      << lateAtSound << " ms; since Play the longest processBlock " << maxProcessMs
+                      << " ms, pump " << maxPumpMs << " ms, gap outside nextBlock " << maxOutsideMs << " ms)\n";
             require(false, "Missing audio before edit");
         }
         require(session.playing() && session.showingPlayback(), "Playback not running before edit");
