@@ -1304,6 +1304,14 @@ std::shared_ptr<VideoSurfacePool> TakeController::previewPool(unsigned camera) c
 { return camera < 2 && !(state() == State::preparing && impl->work.valid()) ? impl->cameras[camera].preview : nullptr; }
 bool TakeController::cameraActive(unsigned camera) const noexcept
 { return camera < 2 && impl->cameras[camera].active.load(); }
+bool TakeController::cameraRecording(unsigned camera) const noexcept
+{
+    // On the owner thread the streams are stable between preparation and finalization.
+    // An allocated lane can still have failed to prepare, start or keep encoding.
+    if (state() != State::recording || !cameraActive(camera) || cameraDisconnected(camera)) return false;
+    const auto* stream = impl->cameras[camera].sink.load();
+    return stream && !stream->failed();
+}
 bool TakeController::cameraDisconnected(unsigned camera) const noexcept
 { return camera < 2 && impl->cameras[camera].disconnected.load(); }
 TakeVideoQueues TakeController::cameraQueues(unsigned camera) const noexcept

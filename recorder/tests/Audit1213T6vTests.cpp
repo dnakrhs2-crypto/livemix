@@ -39,6 +39,7 @@ struct RecorderAudioEngine : ::gocue::recorder::RecorderAudioEngine
 {
     static juce::StringArray deviceNames() { return {pcm, exclusive}; }
     bool unplugged = false, occupied = false;
+    unsigned forcedRate = 0;
     int attempts = 0;
     juce::String driver;
     juce::Result openDevice(const juce::String& name, unsigned rate, int frames)
@@ -47,7 +48,7 @@ struct RecorderAudioEngine : ::gocue::recorder::RecorderAudioEngine
         if (unplugged) return juce::Result::fail("ASIO disconnected");
         if (name == exclusive && occupied) return juce::Result::fail("ASIO device in use");
         driver = name;
-        return openSynthetic(rate, unsigned(frames), 2, 2);
+        return openSynthetic(forcedRate ? forcedRate : rate, unsigned(frames), 2, 2);
     }
     DeviceInfo deviceInfo() const
     {
@@ -397,6 +398,55 @@ void micWhileSettingsOpen()
             "Buffer edit lost the current microphone 2 selection or its WAV");
 }
 
+void swapOutputs()
+{
+    Project project;
+    App app(project);
+    auto& form = app.openSettings();
+    app.main.toFront(true);
+    click(control<juce::ToggleButton>(*app.name(2).getParentComponent(),
+        [](const auto& b) { return b.getButtonText() == ko("녹음"); }));
+    app.settle();
+    auto& name = app.name(1);
+    name.showEditor();
+    auto* editor = name.getCurrentTextEditor();
+    require(editor && editor->hasKeyboardFocus(false), "Open microphone editor with modeless settings");
+    editor->insertTextAtCaret("Mina");
+    editor->keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+    app.settle();
+    form.getTopLevelComponent()->toFront(true);
+    auto& left = control<juce::ComboBox>(form.audio, [](const auto& b) { return b.getText().endsWith("Out 1"); });
+    auto& right = control<juce::ComboBox>(form.audio, [](const auto& b) { return b.getText().endsWith("Out 2"); });
+    auto& mono = control<juce::ToggleButton>(form.audio, [](const auto& b) { return b.getButtonText() == ko("모노 출력"); });
+    const auto checkPair = [&](int l, int r)
+    {
+        app.settle();
+        const auto& out = app.settings.get().output;
+        require(!out.mono && out.left == l && out.right == r && left.getSelectedId() == l + 2 && right.getSelectedId() == r + 2,
+                "Displayed and applied stereo pair must agree");
+        require(!app.settings.get().microphoneArmed[1] && app.audio.armedMicrophones() == std::vector<unsigned>{1},
+                "Output edit rearmed the second microphone");
+        require(app.settings.get().microphoneNames[0] == "Mina", "Output edit discarded the microphone name");
+    };
+    select(left, 3);
+    checkPair(1, 0);
+    click(mono);
+    app.settle();
+    require(app.settings.get().output.mono && app.settings.get().output.monoChannel == 1, "Mono uses the left output");
+    click(mono);
+    checkPair(1, 0);
+    select(right, 3);
+    checkPair(0, 1);
+    click(form.close);
+    app.start();
+    require(!name.isEditableOnDoubleClick(), "Microphone name can be edited during recording");
+    app.stop();
+    const auto& tracks = app.doc.getProject().tracks;
+    require(std::any_of(tracks.begin(), tracks.end(), [](const auto& t)
+            { return t.kind == TrackKind::mic && t.microphoneIndex == 0 && t.name == "Mina"; }),
+            "Recording lost the microphone name from the main window");
+}
+
 // Both the placeholder and REC are painted directly onto the camera cards.
 std::vector<juce::Component*> cards(RecordView& view)
 {
@@ -483,6 +533,51 @@ void reconnectAfterBusy()
               << " message=" << retry.error.getText() << '\n';
     require(info.name == exclusive && info.sampleRate && app.settings.get().output.left == 0 && app.settings.get().output.right == 1,
             "Apply could not reopen the released device and select its outputs");
+    require(app.audio.armedMicrophones() == std::vector<unsigned>{1} && info.activeToPhysical == std::vector<int>{0},
+            "First successful open must also default to input 1");
+    select(control<juce::ComboBox>(retry.audio, [](const auto& b) { return b.getComponentID() == "microphoneInput1"; }), 1);
+    app.settle();
+    app.audio.occupied = true;
+    click(retry.apply);
+    app.settle();
+    require(!app.session.deviceInfo().sampleRate, "Lose the configured device");
+    app.audio.occupied = false;
+    click(retry.apply);
+    app.settle();
+    require(app.session.deviceInfo().sampleRate && app.session.deviceInfo().activeToPhysical.empty()
+            && app.audio.armedMicrophones().empty(), "Reopening restored an explicitly disabled input");
+}
+
+void applyWithOtherDeviceMissing()
+{
+    Project project(true);
+    MfCameraCapture::c920Connected = false;
+    App app(project);
+    app.start();
+    app.stop(); // Media fixes the project's sample rate.
+    auto& form = app.openSettings();
+    app.audio.forcedRate = 44100;
+    click(form.apply);
+    app.settle();
+    require(form.error.getText().contains("48000") && form.error.getText().contains("44100")
+            && !app.session.readyToRecord(), "Fixed-rate mismatch did not show both rates");
+    app.audio.forcedRate = 0;
+    const auto attempts = app.audio.attempts;
+    click(form.apply);
+    app.settle();
+    require(app.audio.attempts == attempts + 1 && app.session.deviceInfo().sampleRate == 48000
+            && app.session.cameraReady(0) && !app.session.cameraReady(1)
+            && app.settings.get().cameraEnabled[1], "Missing camera blocked audio Apply or changed camera settings");
+    app.audio.occupied = true;
+    select(control<juce::ComboBox>(form.audio, [](const auto& b) { return b.getComponentID() == "audioDevice"; }), 2);
+    app.settle();
+    require(!app.session.deviceInfo().sampleRate, "First ASIO open must fail");
+    form.tabs.setCurrentTabIndex(1);
+    click(control<juce::ToggleButton>(form.camera, [](const auto& b) { return b.getButtonText() == ko("캠2 사용"); }));
+    click(form.apply);
+    app.settle();
+    require(!app.settings.get().cameraEnabled[1] && app.session.cameraReady(0) && app.audio.attempts == attempts + 2,
+            "Unavailable ASIO blocked camera Apply or was opened again");
 }
 
 void idleReset()
@@ -501,6 +596,15 @@ void idleReset()
     const auto guidance = banner.contains(ko("연결")) || banner.contains(ko("설정")) || banner.contains(ko("적용"));
     require((ready && !app.audio.requiresDeviceReopen() && footer.contains("256"))
             || (!ready && guidance && footer != old), "Idle reset left a disabled Start with no reconnect guidance or stale device details");
+    if (!ready)
+    {
+        auto& form = app.openSettings();
+        click(form.apply);
+        app.settle();
+        app.awaitRecordButton();
+        require(!app.audio.requiresDeviceReopen() && app.audioFooter().contains(pcm) && app.notice().isEmpty(),
+                "Successful reapply did not restore the device and clear the reset notice");
+    }
 }
 
 void swapCameras()
@@ -524,10 +628,26 @@ void swapCameras()
     std::cout << "  cam1=" << first.getText() << " cam2=" << second.getText() << " checked=" << enabled.getToggleState()
               << " selectorEnabled=" << second.isEnabled() << " reason=" << (reason ? reason->getText() : juce::String()) << '\n';
     require(enabled.getToggleState() && second.isEnabled(), "Cannot select a different camera for slot 2");
+    require(!second.getSelectedId() && form.camera.read(app.settings.get()).cameraDeviceIds[1].isEmpty(),
+            "The old duplicate is still in the editable selection");
+    click(form.apply);
+    require(!app.session.configuring() && !app.settings.get().cameraEnabled[1], "Applied an incomplete camera pair");
     select(second, 1);
     click(form.apply);
     app.settle();
     require(app.session.cameraReady(1) && app.settings.get().cameraDeviceIds[1] == streamCam, "Apply StreamCam to slot 2");
+    auto& firstEnabled = control<juce::ToggleButton>(form.camera, [](const auto& b) { return b.getButtonText() == ko("캠1 사용"); });
+    click(firstEnabled);
+    select(second, 2);
+    click(form.apply);
+    app.settle();
+    click(firstEnabled);
+    require(firstEnabled.getToggleState() && first.isEnabled() && !first.getSelectedId(), "Cannot replace a duplicate in slot 1");
+    select(first, 1);
+    click(form.apply);
+    app.settle();
+    require(app.session.cameraReady(0) && app.session.cameraReady(1) && app.settings.get().cameraDeviceIds[0] == streamCam,
+            "Cannot apply reassigned camera 1");
 }
 
 void editMicrophoneName()
@@ -601,6 +721,26 @@ void dirtyAfterStop()
               << "] status=[" << before << "]->[" << after << "]\n";
     require(after.contains(app.doc.getStatusText()), "Status does not show the unsaved edit");
 }
+void rearmAfterSilentTake()
+{
+    Project project;
+    App app(project);
+    const auto arm = [&](unsigned slot)
+    {
+        click(control<juce::ToggleButton>(*app.name(slot).getParentComponent(),
+            [](const auto& b) { return b.getButtonText() == ko("녹음"); }));
+        app.settle();
+    };
+    arm(1); arm(2);
+    app.start();
+    require(app.notice().contains(ko("녹음 중인 마이크가 없습니다")), "Silent take warning missing");
+    app.stop();
+    require(app.take.state() == State::done, "Complete a camera-only recording");
+    click(app.view.recordTab);
+    app.settle();
+    arm(1);
+    require(!app.notice().contains(ko("녹음 중인 마이크가 없습니다")), "Completed take hid the current microphone selection");
+}
 }
 
 int runAudit1213T6vTests()
@@ -617,5 +757,8 @@ int runAudit1213T6vTests()
     tests.test("audit1213 T6v-9: edit mic name across refresh", editMicrophoneName);
     tests.test("audit1213 T6v-10: offline Play stays stopped", playOffline);
     tests.test("audit1213 T6v-12: show unsaved edit after Done", dirtyAfterStop);
+    tests.test("Swap either stereo output and keep mic 2 disarmed", swapOutputs);
+    tests.test("Apply each device tab while the other device is missing", applyWithOtherDeviceMissing);
+    tests.test("Rearm after a camera-only take", rearmAfterSilentTake);
     return tests.result("audit1213-t6v");
 }

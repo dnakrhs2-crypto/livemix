@@ -21,7 +21,8 @@ public:
     explicit RecorderSession(RecorderDocument&, TakeController::VideoFactory = {});
     ~RecorderSession();
     void setHosts(std::array<void*, 2>);
-    juce::Result configure(UserSettings); // completion through onConfigured
+    enum class Devices { all, audio, cameras };
+    juce::Result configure(UserSettings, Devices = Devices::all); // completion through onConfigured
     void enterTimeline(bool);
     juce::Result record();
     juce::Result setCalibrationProfiles(std::vector<CalibrationProfile>); // outside an active take
@@ -46,6 +47,7 @@ public:
     bool configuring() const;
     bool recording() const;
     bool readyToRecord() const;
+    bool audioNeedsReopen() const;
     bool playbackDeviceReady() const;
     bool playing() const;
     Sample playhead() const;
@@ -63,7 +65,8 @@ public:
     // release it only after their callback/worker checkpoint barrier has completed.
     juce::Result beginExclusive(RecorderLifecycle::Activity, std::function<void()> requestStop = {});
     void endExclusive(RecorderLifecycle::Activity);
-    bool cameraReady(unsigned) const;
+    CameraSlotStatus cameraStatus(unsigned) const;
+    bool cameraReady(unsigned n) const { return cameraStatus(n) == CameraSlotStatus::ready; }
     juce::String cameraCaption(unsigned) const;
     bool showingPlayback() const { return playback != nullptr; }
     juce::String error, notice;

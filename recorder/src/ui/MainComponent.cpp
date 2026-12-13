@@ -51,16 +51,11 @@ MainComponent::MainComponent(RecorderDocument& d, RecorderSettings& s, TakeContr
     {
         auto applied = s; applied.shortcuts = settings.get().shortcuts;
         settings.set(applied); persistSettings(); if (result.failed()) showError(result.getErrorMessage()); else banner.clear();
-        if (audioPanel && !pendingConfigure) { audioPanel->setSettings(s); audioPanel->setDeviceInfo(session.deviceInfo()); } // a queued edit keeps the user's latest choices on screen
+        if (audioPanel && !pendingAudio) { audioPanel->setSettings(applied); audioPanel->setDeviceInfo(session.deviceInfo()); }
         if (cameraPanel) cameraPanel->setSettings(s);
         if (settingsError) setNoticeText(*settingsError, result.wasOk() ? ko("설정을 적용했습니다.") : result.getErrorMessage(), result.wasOk() ? NoticeKind::success : NoticeKind::failure);
         refreshPending = true;
-        if (pendingConfigure)
-        {
-            const auto next = *pendingConfigure; pendingConfigure.reset();
-            const auto queued = audioPanel ? audioPanel->configure(session, next, s) : session.configure(next);
-            if (settingsError) setNoticeText(*settingsError, queued.failed() ? queued.getErrorMessage() : ko("장치를 연결하는 중입니다."), queued.failed() ? NoticeKind::failure : NoticeKind::information);
-        }
+        if (pendingAudio || pendingCameras) applyDeviceSettings();
     };
     session.onPeaks = [this](const Id& id, auto peaks, unsigned channel) { timelineView.setPeaks(id, peaks, channel); };
     session.onLoadedPeaks = [this](const Id& id, auto peaks, unsigned channel) { timelineView.setLoadedPeaks(id, std::move(peaks), channel); };
@@ -211,6 +206,9 @@ void MainComponent::refresh()
     recordView.importButton.setEnabled(canImportAudio());
     recordView.importButton.setTooltip(ko("WAV · MP3 · M4A · AAC / 모노 · 스테레오 · 타임라인: 요청 시 재생헤드, 녹화 화면: 타임라인 끝"));
     const auto& take = session.takeController();
+    ui.cameraRecording = {take.cameraRecording(0), take.cameraRecording(1)};
+    const auto takeWarning = take.state() == TakeController::State::done ? juce::String() : take.warning();
+    const bool needsReopen = session.audioNeedsReopen();
     const auto audioFault = session.configuring() || closeAction ? RecorderAudioEngine::Error::none : session.audioEngine().error();
     using E = RecorderAudioEngine::Error;
     const auto originalFailure = audioFault == E::writeFailed ? recorderFaultText(RecorderFault::storageWrite)
@@ -220,23 +218,29 @@ void MainComponent::refresh()
         : audioFault != E::none && audioFault != E::cancelled ? recorderFaultText(RecorderFault::audioInput) : juce::String();
     auto message = originalFailure.isNotEmpty() ? originalFailure : document.getError().isNotEmpty() ? recorderFaultText(RecorderFault::save) + " " + document.getError()
         : session.error.isNotEmpty() ? session.error : banner.isNotEmpty() ? banner : session.notice.isNotEmpty() ? session.notice
-        : take.warning().isNotEmpty() ? take.warning() : document.getRecoveryMessage();
-    const auto messageKind = originalFailure.isNotEmpty() || document.getError().isNotEmpty() || session.error.isNotEmpty() || exceptionBanner.isNotEmpty()
+        : takeWarning.isNotEmpty() ? takeWarning : document.getRecoveryMessage();
+    const auto messageKind = originalFailure.isNotEmpty() || needsReopen || document.getError().isNotEmpty() || session.error.isNotEmpty() || exceptionBanner.isNotEmpty()
         ? NoticeKind::failure : banner.isNotEmpty() ? bannerKind
         : session.notice.isNotEmpty() ? NoticeKind::information
-        : take.warning().isNotEmpty() ? (take.state() == TakeController::State::partialFailure ? NoticeKind::failure : NoticeKind::information)
+        : takeWarning.isNotEmpty() ? (take.state() == TakeController::State::partialFailure ? NoticeKind::failure : NoticeKind::information)
         : document.getRecoveryMessage().isNotEmpty() ? NoticeKind::success : NoticeKind::information;
     const auto delayed = recorderFaultText(RecorderFault::processingDelay);
+    if (needsReopen && !closeAction && originalFailure.isEmpty())
+        message = ko("ASIO 장치를 다시 연결하세요.") + " " + ko("설정에서 적용을 누르세요.")
+            + (message.isEmpty() ? juce::String() : ko(" · ") + message);
     if (document.getFile() == juce::File() && !closeAction)
         message = ko("프로젝트 > 새 프로젝트에서 저장할 폴더를 선택하세요.")
             + (message.isNotEmpty() ? ko(" · ") + message : juce::String());
     if (exceptionBanner.isNotEmpty()) message = exceptionBanner + (message.isNotEmpty() ? ko(" · ") + message : juce::String());
     if (session.notice == delayed && !message.contains(delayed)) message = delayed + " · " + message;
-    const auto takeStatus = session.takeController().statusText();
-    const auto status = importBusy() ? ko("오디오 불러오는 중") : session.takeController().state() == TakeController::State::idle ? (fileWork.valid() ? ko("저장 중") : document.getStatusText()) : takeStatus;
+    const auto takeStatus = take.statusText();
+    const bool showDocument = take.state() == TakeController::State::idle
+        || (take.state() == TakeController::State::done && (document.isDirty() || document.getError().isNotEmpty() || fileWork.valid()));
+    const auto status = importBusy() ? ko("오디오 불러오는 중") : !showDocument ? takeStatus
+        : fileWork.valid() ? ko("저장 중") : document.getStatusText();
     const auto& device = session.deviceInfo();
     const juce::String footerText[] = {
-        device.name.isEmpty() ? ko("ASIO · 장치 연결 안 됨") : ko("ASIO · ") + device.name + ko(" · ")
+        needsReopen || device.name.isEmpty() ? ko("ASIO · 장치 연결 안 됨") : ko("ASIO · ") + device.name + ko(" · ")
             + juce::String(double(device.sampleRate) / 1000, device.sampleRate % 1000 ? 1 : 0) + ko(" kHz · ") + juce::String(device.bufferFrames),
         session.cameraCaption(0), session.cameraCaption(1), ui.live ? ko("녹화 중") : takeStatus};
     bool footerChanged = footerLive != session.recording(); footerLive = session.recording(); // the state pill outline follows the recording state
@@ -259,17 +263,23 @@ void MainComponent::refresh()
     retryButton.setVisible((message.contains(ko("MP4 마무리 실패")) || take.state() == TakeController::State::partialFailure || (closeAction && closeCommitRequested)) && !session.busy() && !fileWork.valid());
     if (closeAction) { recordView.setEnabled(false); timelineView.setEnabled(false); }
     if (settingsWindow) settingsWindow->getContentComponent()->setEnabled(!session.recording()); // edits made while applying are queued
-    if (audioPanel) audioPanel->setBusy(session.configuring());
+    if (audioPanel) audioPanel->setBusy(session.configuring(), needsReopen);
     for (unsigned i = 0; i < 2; ++i)
     {
         const bool enabled = settings.get().cameraEnabled[i]; bool hasPlayback = false;
         if (session.showingPlayback()) for (const auto& track : document.getProject().tracks) if (track.kind == (i ? TrackKind::cam2 : TrackKind::cam1) && !track.clips.items().empty()) hasPlayback = true;
-        recordView.setCamera(i, session.cameraCaption(i), i && !enabled && !hasPlayback ? ko("캠2 사용 안 함 · 설정에서 연결")
-            : session.showingPlayback() ? ko("영상 없음") : ko("카메라 연결 준비 전"), session.showingPlayback() ? hasPlayback : session.cameraReady(i));
+        const auto camera = session.cameraStatus(i);
+        auto placeholder = ko("카메라 연결 준비 전");
+        if (!enabled && !hasPlayback) placeholder = ko(i ? "캠2 사용 안 함 · 설정에서 연결" : "사용 안 함");
+        else if (session.showingPlayback()) placeholder = ko("영상 없음");
+        else if (camera == CameraSlotStatus::disconnected) placeholder = ko(i ? "캠2 연결 끊김" : "캠1 연결 안 됨 · 설정에서 연결");
+        else if (camera == CameraSlotStatus::missing && !session.configuring() && settings.get().cameraDeviceIds[i].isNotEmpty())
+            placeholder = ko("저장된 카메라 · 연결 안 됨");
+        recordView.setCamera(i, session.cameraCaption(i), placeholder, session.showingPlayback() ? hasPlayback : camera == CameraSlotStatus::ready);
     }
     if (!session.configuring() && !closeAction) recordView.updateMeters(session.audioEngine().inputPeaks());
     timelineView.setRecordingPreview(ui.live, take.placementSample(), session.elapsed(),
-        {{session.cameraReady(0), session.cameraReady(1)}, ui.live ? session.audioEngine().armedMicrophones() : std::vector<unsigned>{}}, settings.get());
+        {ui.cameraRecording, ui.live ? session.audioEngine().armedMicrophones() : std::vector<unsigned>{}}, settings.get());
     timelineView.refresh(ui.structureLocked, session.recording() ? session.takeController().placementSample() + session.elapsed() : session.playhead(), takeStatus == ko("대기") ? juce::String() : takeStatus);
     timelineView.transport.setState(ui.canTransport, ui.canPlay && !session.playing(), session.playhead(), document.getProject().Fs);
     timelineView.setVisible(timeline); resized(); refreshPending = false;

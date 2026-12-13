@@ -123,11 +123,8 @@ std::array<void*, 2> RecordView::nativeHosts()
 void RecordView::setCamera(unsigned i, const juce::String& caption, const juce::String& placeholder, bool visible)
 {
     auto& c = cameras.at(i);
-    if (visible && placeholder != ko("영상 없음")) c.liveSeen = true;
-    const auto state = i == 1 && placeholder == ko("카메라 연결 준비 전")
-        ? (c.liveSeen ? ko("캠2 연결 끊김") : ko("캠2 사용 안 함 · 설정에서 연결")) : placeholder;
-    if (c.caption == caption && c.placeholder == state && c.showVideo == visible) return;
-    c.caption = caption; c.placeholder = state; c.showVideo = visible; c.host.setVisible(visible); c.repaint();
+    if (c.caption == caption && c.placeholder == placeholder && c.showVideo == visible) return;
+    c.caption = caption; c.placeholder = placeholder; c.showVideo = visible; c.host.setVisible(visible); c.repaint();
 }
 void RecordView::update(const RecorderUiState& ui, const RecorderProject& p, const UserSettings& s, const juce::String& status,
                         const juce::String& banner, Sample elapsed, juce::int64 remaining, bool isTimeline, NoticeKind kind)
@@ -135,9 +132,7 @@ void RecordView::update(const RecorderUiState& ui, const RecorderProject& p, con
     const auto oldCount = stripCount; const auto wasTimeline = timeline; timeline = isTimeline;
     for (unsigned i = 0; i < 2; ++i)
     {
-        const auto key = s.cameraEnabled[i] ? s.cameraDeviceIds[i] + "\n" + s.cameraModes[i] : juce::String();
-        if (cameraConfiguration[i] != key) { cameraConfiguration[i] = key; cameras[i].liveSeen = false; }
-        const bool recording = ui.live && s.cameraEnabled[i];
+        const bool recording = ui.cameraRecording[i];
         if (cameras[i].recording != recording) { cameras[i].recording = recording; cameras[i].repaint(); }
         // Record tab only: a take keeps the rotation it was recorded with, so the timeline has nothing to turn.
         auto& rotate = cameras[i].rotate; const bool turned = s.cameraRotation[i] != 0, shown = !timeline && s.cameraEnabled[i];
@@ -166,7 +161,10 @@ void RecordView::update(const RecorderUiState& ui, const RecorderProject& p, con
     for (unsigned i = 0; i < 8; ++i)
     {
         auto& mic = microphones[i]; const auto input = i < s.physicalInputs.size() ? s.physicalInputs[i] : -1;
-        mic.setVisible(i < stripCount); mic.name.setText(s.microphoneNames[i].isEmpty() ? ko("마이크 ") + juce::String(i + 1) : s.microphoneNames[i], juce::dontSendNotification);
+        mic.setVisible(i < stripCount);
+        const auto name = s.microphoneNames[i].isEmpty() ? ko("마이크 ") + juce::String(i + 1) : s.microphoneNames[i];
+        if (ui.structureLocked && mic.name.isBeingEdited()) mic.name.hideEditor(true);
+        if (!mic.name.isBeingEdited() && mic.name.getText() != name) mic.name.setText(name, juce::dontSendNotification);
         mic.name.setEditable(false, !ui.structureLocked); mic.physical.setText(input >= 0 ? ko("물리 입력 ") + juce::String(input + 1)
             + (s.stereoSlots[i] ? "+" + juce::String(input + 2) + ko(" (스테레오)") : juce::String()) : ko("입력 선택 안 함"), juce::dontSendNotification);
         mic.physical.setTooltip(s.stereoSlots[i] ? ko("입력 미터: L/R 중 큰 값") : ko("입력 미터: 모노"));

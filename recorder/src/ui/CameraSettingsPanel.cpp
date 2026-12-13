@@ -75,7 +75,17 @@ void CameraSettingsPanel::modesFor(unsigned i)
 }
 void CameraSettingsPanel::selectionChanged(unsigned i, bool enabling)
 {
-    const auto selection = read(initial); CameraCatalog model;
+    auto selection = read(initial);
+    if (enabling && selection.cameraEnabled[0] && selection.cameraEnabled[1]
+        && CameraCatalog::sameDevice(selection.cameraDeviceIds[0].toStdString(), selection.cameraDeviceIds[1].toStdString()))
+    {
+        // The other slot claimed this device while this one was off. Leave the new slot editable.
+        devices[i].setSelectedId(0, juce::dontSendNotification);
+        modes[i].clear(juce::dontSendNotification);
+        ids[i].setText({}, juce::dontSendNotification); ids[i].setTooltip({});
+        selection = read(initial);
+    }
+    CameraCatalog model;
     const auto valid = model.configure(selection);
     if (valid.failed())
     {
@@ -98,6 +108,7 @@ UserSettings CameraSettingsPanel::read(UserSettings s) const
     {
         s.cameraEnabled[i] = enabled[i].getToggleState(); const auto n = devices[i].getSelectedId() - 1, m = modes[i].getSelectedId() - 1;
         if (n >= 0 && n < int(cameras.size())) { s.cameraDeviceIds[i] = cameras[std::size_t(n)].symbolicLink; s.cameraModes[i] = m >= 0 && m < int(cameras[std::size_t(n)].modes.size()) ? juce::String(cameras[std::size_t(n)].modes[std::size_t(m)].text()) : juce::String(); }
+        else if (s.cameraEnabled[i] && devices[i].getText().isEmpty()) { s.cameraDeviceIds[i].clear(); s.cameraModes[i].clear(); }
     }
     return s;
 }

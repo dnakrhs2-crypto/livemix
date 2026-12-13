@@ -146,6 +146,39 @@ void MainComponent::initialiseProject(const juce::File& explicitPath, bool promp
         connectDevicesFromSettings();
     }
 }
+void MainComponent::applyDeviceSettings()
+{
+    if (session.configuring())
+    {
+        setNoticeText(*settingsError, ko("이전 변경을 적용한 뒤 이어서 적용합니다."), NoticeKind::information);
+        return;
+    }
+    // Each tab owns only its device choices. Rebase queued edits on the latest microphone cards and other tab.
+    auto next = settings.get();
+    if (pendingAudio)
+    {
+        next.asioDeviceId = pendingAudio->asioDeviceId;
+        next.preferredSampleRate = pendingAudio->preferredSampleRate;
+        next.bufferSize = pendingAudio->bufferSize;
+        next.physicalInputs = pendingAudio->physicalInputs;
+        next.stereoSlots = pendingAudio->stereoSlots;
+        next.output = pendingAudio->output;
+        next.audioDefaultsApplied = pendingAudio->audioDefaultsApplied;
+    }
+    if (pendingCameras)
+    {
+        next.cameraEnabled = pendingCameras->cameraEnabled;
+        next.cameraDeviceIds = pendingCameras->cameraDeviceIds;
+        next.cameraModes = pendingCameras->cameraModes;
+    }
+    using Devices = RecorderSession::Devices;
+    const auto scope = !pendingCameras ? Devices::audio : !pendingAudio ? Devices::cameras : Devices::all;
+    pendingAudio.reset(); pendingCameras.reset();
+    const auto result = audioPanel->configure(session, std::move(next), settings.get(), scope);
+    setNoticeText(*settingsError, result.failed() ? result.getErrorMessage() : ko("장치를 연결하는 중입니다."),
+                  result.failed() ? NoticeKind::failure : NoticeKind::information);
+    if (result.wasOk()) banner.clear();
+}
 void MainComponent::showSettings()
 {
     if (session.busy() || importBusy() || closeAction) return; session.enterTimeline(false); audioPanel = nullptr; cameraPanel = nullptr; settingsError = nullptr; settingsWindow.reset();
@@ -159,29 +192,26 @@ void MainComponent::showSettings()
     // The audio tab lays out four microphone slots per page (588 px); make them visible without scrolling.
     settingsWindow->centreAroundComponent(this, 720, (std::min)(724, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr
         ? juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea.getHeight() - 60 : 724));
-    const auto configure = [this, content](UserSettings s)
-    {
-        s.shortcuts = settings.get().shortcuts; s.cameraRotation = settings.get().cameraRotation; // the card buttons own rotation
-        if (session.configuring()) { pendingConfigure = s; setNoticeText(content->error, ko("이전 변경을 적용한 뒤 이어서 적용합니다."), NoticeKind::information); return; }
-        const auto result = content->audio.configure(session, s, settings.get()); setNoticeText(content->error, result.failed() ? result.getErrorMessage() : ko("장치를 연결하는 중입니다."), result.failed() ? NoticeKind::failure : NoticeKind::information); if (result.wasOk()) banner.clear();
-    };
-    // Audio edits apply immediately with the saved camera choices, so running previews are left alone.
-    content->audio.onChanged = [configure](UserSettings s) { configure(s); };
+    content->audio.onChanged = [this](UserSettings s) { pendingAudio = std::move(s); applyDeviceSettings(); };
     content->audio.onControlPanel = [this, content]
-    { session.stopPlayback(); const auto result = session.audioEngine().showControlPanel(); if (result.failed()) setNoticeText(content->error, result.getErrorMessage(), NoticeKind::failure); else session.configure(settings.get()); };
-    content->apply.onClick = [this, content, configure]
+    { session.stopPlayback(); const auto result = session.audioEngine().showControlPanel(); if (result.failed()) setNoticeText(content->error, result.getErrorMessage(), NoticeKind::failure); else session.configure(settings.get(), RecorderSession::Devices::audio); };
+    content->apply.onClick = [this, content]
     {
         if (content->tabs.getCurrentTabIndex() == 2)
         {
             const auto next = content->shortcuts.read(settings.get()); const auto result = settings.set(next);
             setNoticeText(content->error, result.failed() ? result.getErrorMessage() : ko("단축키를 적용했습니다."), result.failed() ? NoticeKind::failure : NoticeKind::success);
-            if (result.wasOk()) { if (pendingConfigure) pendingConfigure->shortcuts = next.shortcuts; persistSettings(); refreshPending = true; }
+            if (result.wasOk()) { persistSettings(); refreshPending = true; }
             return;
         }
-        const auto s = content->camera.read(content->audio.read(settings.get()));
-        auto result = s.asioDeviceId.isEmpty() ? juce::Result::ok() : validateAudioSettings(s, session.deviceInfo(), document.getProject()); // cameras apply without an ASIO device
-        if (result.wasOk()) result = content->camera.scanning() ? juce::Result::fail(ko("카메라 목록을 확인하는 중입니다.")) : validateCameraSettings(s, content->camera.catalog());
-        if (result.failed()) setNoticeText(content->error, result.getErrorMessage(), NoticeKind::failure); else configure(s);
+        const bool cameraTab = content->tabs.getCurrentTabIndex() == 1;
+        const auto s = cameraTab ? content->camera.read(settings.get()) : content->audio.read(settings.get());
+        const auto result = cameraTab
+            ? (content->camera.scanning() ? juce::Result::fail(ko("카메라 목록을 확인하는 중입니다.")) : validateCameraSettings(s, content->camera.catalog()))
+            : validateAudioSettings(s, session.deviceInfo(), document.getProject());
+        if (result.failed()) { setNoticeText(content->error, result.getErrorMessage(), NoticeKind::failure); return; }
+        (cameraTab ? pendingCameras : pendingAudio) = s;
+        applyDeviceSettings();
     };
     content->close.onClick = [this] { settingsWindow->closeButtonPressed(); }; settingsWindow->setVisible(true); styleRecorderWindow(*settingsWindow);
     if (auto* device = content->audio.findChildWithID("audioDevice"); device && device->isEnabled()) device->grabKeyboardFocus();

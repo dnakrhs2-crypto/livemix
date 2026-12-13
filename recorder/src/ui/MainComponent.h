@@ -64,6 +64,7 @@ private:
     void promptMarker(); void dismissMarkerPrompt();
     void projectMenu(); void newProjectDialog(); void chooseOpen(); void saveProject(); void saveTo(const juce::File&);
     void beforeSwitch(std::function<void()>); void showSettings(); void persistSettings(); void continueClose();
+    void applyDeviceSettings();
     void demoTick(); void finishDemo(const juce::String&, const juce::String&);
     void publishLifecycle();
     void retryFinalization();
@@ -97,7 +98,7 @@ private:
     std::function<void()> afterSave, closeAction;
     bool timeline = false, refreshPending = true, settingsPending = false;
     bool devicesEnabled = true, promptAfterStartupOpen = false;
-    std::optional<UserSettings> pendingConfigure; // a settings edit made while the previous one is still applying
+    std::optional<UserSettings> pendingAudio, pendingCameras;
     juce::Time launchedAt = juce::Time::getCurrentTime(), lastQuietCheck;
     juce::int64 remainingBytes = -1;
     std::uint64_t spaceGeneration = 0;

@@ -133,10 +133,15 @@ bool RecorderSession::recording() const { return activeTake(take.state()); }
 bool RecorderSession::busy() const
 { return configuring() || recording() || take.state() == TakeController::State::finalizing || planWork.valid()
     || (lifecycle->snapshot() & (RecorderLifecycle::exporting | RecorderLifecycle::dubbing | RecorderLifecycle::recovering)) != 0; }
-bool RecorderSession::cameraReady(unsigned n) const
-{ return !shuttingDown && lifecycle->acceptsCommands() && !configuring() && n < 2 && current.cameraEnabled[n]
-    && cameras[n] && !cameras[n]->failed && cameras[n]->capture
-    && !cameras[n]->capture->failureDetected() && !cameras[n]->capture->finished(); }
+CameraSlotStatus RecorderSession::cameraStatus(unsigned n) const
+{
+    if (n >= cameras.size() || !current.cameraEnabled[n]) return CameraSlotStatus::disabled;
+    if (shuttingDown || !lifecycle->acceptsCommands() || configuring() || !cameras[n] || !cameras[n]->capture)
+        return CameraSlotStatus::missing;
+    const auto& cam = *cameras[n];
+    return cam.failed || cam.capture->failureDetected() || cam.capture->finished()
+        ? CameraSlotStatus::disconnected : CameraSlotStatus::ready;
+}
 bool RecorderSession::readyToRecord() const
 {
     const auto exportStop = exclusiveStops.find(RecorderLifecycle::exporting);
@@ -153,7 +158,7 @@ juce::String RecorderSession::cameraCaption(unsigned n) const
     if (cameraReady(n)) text += k(" · 1080p ") + juce::String(cameras[n]->mode.fps.value(), cameras[n]->mode.fps.denominator == 1 ? 0 : 2) + k(" fps 입력");
     return text + k(" / 프로젝트 ") + juce::String(document.getProject().fps.numerator) + " fps";
 }
-juce::Result RecorderSession::configure(UserSettings settings)
+juce::Result RecorderSession::configure(UserSettings settings, Devices devices)
 {
     if (!lifecycle->acceptsCommands()) return juce::Result::fail(recorderFaultText(RecorderFault::updateBusy));
     if (busy()) return juce::Result::fail(k("녹화와 저장이 끝난 뒤 설정을 변경하세요."));
@@ -162,10 +167,15 @@ juce::Result RecorderSession::configure(UserSettings settings)
         && CameraCatalog::sameDevice(settings.cameraDeviceIds[0].toStdString(), settings.cameraDeviceIds[1].toStdString()))
         return juce::Result::fail(k("같은 카메라를 두 번 선택할 수 없습니다."));
     // No connect step: an unset device means "use the first ASIO driver on this PC".
-    if (settings.asioDeviceId.isEmpty()) { const auto names = RecorderAudioEngine::deviceNames(); if (!names.isEmpty()) settings.asioDeviceId = names[0]; }
-    // Camera choices that did not change keep their running capture: an audio-only change must not blank the previews.
-    bool camerasUnchanged = settings.cameraEnabled == current.cameraEnabled && settings.cameraDeviceIds == current.cameraDeviceIds && settings.cameraModes == current.cameraModes;
-    for (unsigned i = 0; i < 2 && camerasUnchanged; ++i) if (settings.cameraEnabled[i] && !cameraReady(i)) camerasUnchanged = false;
+    if (devices != Devices::cameras && settings.asioDeviceId.isEmpty()) { const auto names = RecorderAudioEngine::deviceNames(); if (!names.isEmpty()) settings.asioDeviceId = names[0]; }
+    // An audio edit leaves all previews alone, even when one of the saved cameras is missing.
+    bool camerasUnchanged = true;
+    if (devices != Devices::audio)
+    {
+        camerasUnchanged = settings.cameraEnabled == current.cameraEnabled && settings.cameraDeviceIds == current.cameraDeviceIds
+            && settings.cameraModes == current.cameraModes;
+        for (unsigned i = 0; i < 2 && camerasUnchanged; ++i) if (settings.cameraEnabled[i] && !cameraReady(i)) camerasUnchanged = false;
+    }
     clearPlayback(); lifecycle->invalidate(); lifecycle->set(RecorderLifecycle::configuring, true); error.clear(); notice = k("장치를 연결하는 중입니다.");
     const auto fixedFs = document.getProject().media->assets.empty() ? 0u : document.getProject().Fs;
     // ASIO drivers are COM objects and vendor drivers register them apartment-threaded: they can
@@ -173,7 +183,7 @@ juce::Result RecorderSession::configure(UserSettings settings)
     // worker. Negotiate audio here on the caller first. A failure travels with the completion and
     // does not stop the cameras.
     juce::Result audioResult = juce::Result::ok();
-    try
+    if (devices != Devices::cameras) try
     {
         checkResult(audio.closeDevice());
         std::array<int, 8> map; map.fill(-1);
@@ -187,6 +197,7 @@ juce::Result RecorderSession::configure(UserSettings settings)
                 map.fill(-1); for (std::size_t i = 0; i < settings.physicalInputs.size(); ++i) map[i] = settings.physicalInputs[i];
                 checkResult(audio.setInputMap(map, settings.stereoSlots)); checkResult(audio.setOutputMap(settings.output));
             }
+            checkResult(validateAudioSettings(settings, audio.deviceInfo(), document.getProject()));
             for (unsigned i = 0; i < 8; ++i) checkResult(audio.arm(i, map[i] >= 0 && settings.microphoneArmed[i]));
             settings.preferredSampleRate = audio.deviceInfo().sampleRate;
             settings.bufferSize = int(audio.deviceInfo().bufferFrames);
@@ -392,8 +403,10 @@ void RecorderSession::clearPlayback()
     if (playback) cursor = playhead();
     playback.reset();
 }
+bool RecorderSession::audioNeedsReopen() const
+{ return !configuring() && device.sampleRate && audio.requiresDeviceReopen(); }
 bool RecorderSession::playbackDeviceReady() const
-{ return !configuring() && device.sampleRate && device.sampleRate == document.getProject().Fs; }
+{ return !configuring() && device.sampleRate && !audio.requiresDeviceReopen() && device.sampleRate == document.getProject().Fs; }
 void RecorderSession::preparePlayback(bool refresh)
 {
     if (!lifecycle->acceptsCommands()) return;
@@ -401,7 +414,7 @@ void RecorderSession::preparePlayback(bool refresh)
     if (!playbackDeviceReady())
     {
         wantPlay = pendingLatest = false;
-        if (device.sampleRate) error = rateMismatchText(document.getProject().Fs, device.sampleRate);
+        if (device.sampleRate && device.sampleRate != document.getProject().Fs) error = rateMismatchText(document.getProject().Fs, device.sampleRate);
         return;
     }
     const auto snapshot = document.snapshot(); const auto folder = document.getFile().getParentDirectory();
@@ -662,11 +675,14 @@ void RecorderSession::tick()
         catch (...) { for (auto& cam : cameras) cam.reset(); configurationFailed(k("알 수 없는 장치 작업 오류")); }
         if (collected)
         {
-        current = result.settings; device = audio.deviceInfo(); applyCameraRotation();
-        lifecycle->end(RecorderLifecycle::configuring);
-        adoptDeviceSampleRate(document, device.sampleRate);
-        notice.clear(); if (result.result.failed()) error = result.result.getErrorMessage();
-        if (onConfigured) onConfigured(result.result, current);
+            current = result.settings; device = audio.deviceInfo(); applyCameraRotation();
+            lifecycle->end(RecorderLifecycle::configuring);
+            adoptDeviceSampleRate(document, device.sampleRate);
+            notice.clear();
+            if (result.result.failed()) error = result.result.getErrorMessage();
+            else if (device.sampleRate && !document.getProject().media->assets.empty() && device.sampleRate != document.getProject().Fs)
+                error = rateMismatchText(document.getProject().Fs, device.sampleRate); // camera-only Apply leaves ASIO as it was
+            if (onConfigured) onConfigured(result.result, current);
         }
     }
     if (configuring()) return;
@@ -696,7 +712,6 @@ void RecorderSession::tick()
         }
         return;
     }
-    if (take.warning().isNotEmpty()) notice = take.warning();
     if (audio.processingDelayed() || take.processingDelayed()) notice = recorderFaultText(RecorderFault::processingDelay);
     else if (notice == recorderFaultText(RecorderFault::processingDelay)) notice.clear();
     if (recording() && audio.error() == RecorderAudioEngine::Error::writeFailed) error = k("저장 장치에 쓸 수 없어 녹화를 멈췄습니다.");

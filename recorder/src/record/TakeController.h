@@ -117,6 +117,7 @@ public:
     void cameraDiscontinuity(unsigned camera, std::uint64_t generation = 0) noexcept;
     std::shared_ptr<VideoSurfacePool> previewPool(unsigned camera = 0) const;
     bool cameraActive(unsigned) const noexcept;
+    bool cameraRecording(unsigned) const noexcept;
     bool cameraDisconnected(unsigned) const noexcept;
     TakeVideoQueues cameraQueues(unsigned) const noexcept;
     juce::var report() const; // done/partialFailure only
