@@ -195,7 +195,7 @@ struct App
             tick();
             require(take.state() == State::recording, "Take stopped early");
             return session.elapsed() >= elapsed;
-        });
+        }, 60000); // T3v-8 feeds one block per 1 ms sleep: 2000 sleeps for 20 s, longer on a loaded PC
         require(session.elapsed() == elapsed, "Recording time is not on requested sample");
     }
 
