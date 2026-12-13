@@ -63,7 +63,7 @@ MainComponent::MainComponent(RecorderDocument& d, RecorderSettings& s, TakeContr
         if (markerWindow && markerProject != document.getProject().projectId) dismissMarkerPrompt();
         refreshPending = true; publishLifecycle();
     };
-    exportDialog = std::make_unique<ExportDialog>(document, session, recordView.exportButton, [this](const juce::String& text) { showError(text, NoticeKind::information); });
+    exportDialog = std::make_unique<ExportDialog>(timelineView.edits, session, recordView.exportButton, [this](const juce::String& text) { showError(text, NoticeKind::information); });
     exportDialog->onShortcut = [this](const juce::KeyPress& key, juce::Component* origin) { return routeShortcut(key, origin); };
     aboutButton.setButtonText(ko("앱 정보")); updateButton.setButtonText(ko("업데이트")); retryButton.setButtonText(ko("마무리 재시도"));
     for (auto* button : {&aboutButton, &updateButton, &retryButton})
@@ -315,7 +315,7 @@ bool MainComponent::routeShortcut(const juce::KeyPress& key, juce::Component* or
             if (!session.recording() && !fileWork.valid()) { if (session.playing()) session.stopPlayback(); else { if (!timeline) setTimeline(true); session.play(); } } break;
         case RecorderCommand::split: if (timeline && !fileWork.valid() && timelineView.edits.enabled(TimelineAction::split)) timelineView.invoke(TimelineAction::split); break;
         case RecorderCommand::marker: promptMarker(); break;
-        case RecorderCommand::saveProject: if (!session.busy() && !fileWork.valid()) saveProject(); break; // same path as the File menu
+        case RecorderCommand::saveProject: saveProject(); break;
         default: break;
     }
     refreshPending = true; return true;

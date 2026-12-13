@@ -39,9 +39,9 @@ struct ExportDialog::Preview final : IAudioOutputClient
         if (cursor >= end) ended.store(true);
     }
 };
-ExportDialog::ExportDialog(RecorderDocument& d, RecorderSession& s, juce::Button& button,
+ExportDialog::ExportDialog(const TimelineEditController& edits, RecorderSession& s, juce::Button& button,
                            std::function<void(const juce::String&)> n)
-    : document(d), session(s), exportButton(button), notice(std::move(n))
+    : timeline(edits), document(edits.document), session(s), exportButton(button), notice(std::move(n))
 {
     for (juce::Component* c : std::initializer_list<juce::Component*>{&materialsTab, &finalTab, &rangeLabel, &commonRange,
         &folderLabel, &listLabel, &videoLabel, &audioLabel, &referenceLabel, &sourceStatus, &progressLabel,
@@ -53,7 +53,7 @@ ExportDialog::ExportDialog(RecorderDocument& d, RecorderSession& s, juce::Button
     finalTab.onClick = [this] { stopPreview(); finalMode = true; refreshSelection(); };
     rangeLabel.setText(ko("범위"), juce::dontSendNotification); folderLabel.setText(ko("출력 폴더"), juce::dontSendNotification);
     rangeChoice.addItem(ko("전체"), 1); rangeChoice.addItem(ko("선택 구간"), 2); rangeChoice.setSelectedId(1);
-    rangeStart.setText("0"); rangeEnd.setText("0");
+    rangeStart.setText("0", false); rangeEnd.setText("0", false);
     rangeStart.setInputRestrictions(18, "0123456789."); rangeEnd.setInputRestrictions(18, "0123456789.");
     rangeStart.setTooltip(ko("선택 구간 시작 (초)")); rangeEnd.setTooltip(ko("선택 구간 끝 (초)"));
     for (auto* field : {&rangeStart, &rangeEnd}) { field->setFont(recorderMonoFont(14)); field->setJustification(juce::Justification::centredRight); }
@@ -64,11 +64,14 @@ ExportDialog::ExportDialog(RecorderDocument& d, RecorderSession& s, juce::Button
     audioChoice.addItem(ko("마이크 전체 믹스"), 1); audioChoice.addItem(ko("개별 마이크"), 2); audioChoice.addItem(ko("완성 오디오 파일"), 3); audioChoice.setSelectedId(1);
     for (auto* combo : {&rangeChoice, &videoChoice, &audioChoice, &micChoice, &importChoice, &referenceChoice})
         combo->onChange = [this] { if (!updating) { stopPreview(); refreshSelection(); } };
-    rangeStart.onTextChange = rangeEnd.onTextChange = [this] { if (!updating) { stopPreview(); refreshSelection(); } };
+    rangeStart.onTextChange = rangeEnd.onTextChange = [this]
+    {
+        if (!updating && showingSelectedRange) { manualRange = true; stopPreview(); refreshSelection(); }
+    };
     includeImports.onClick = [this] { refreshSelection(); };
     browse.onClick = [this] { chooseFolder(); }; exportNow.onClick = [this] { startExport(false); };
     retry.onClick = [this] { startExport(true); }; cancel.onClick = [this] { controller.cancel(); stopPreview(); };
-    listen.onClick = [this] { if (preview || previewWork.valid()) stopPreview(); else startPreview(); };
+    listen.onClick = [this] { if (previewActive()) stopPreview(); else startPreview(); };
     openFolder.onClick = [this] { const auto path = controller.status().outputDirectory; if (path.isDirectory()) path.startAsProcess(); };
     retry.setTooltip(ko("실패하거나 취소된 작업의 기존 소스·범위·편집 버전으로 다시 내보냅니다. 설정을 바꾸려면 내보내기를 누르세요."));
     exportButton.setEnabled(true); exportButton.setTooltip(ko("소재 뽑기 / 최종본 뽑기"));
@@ -104,12 +107,56 @@ bool ExportDialog::ownsShortcutOrigin(const juce::Component* origin) const
 { return origin && window && (origin == window.get() || window->isParentOf(origin)); }
 void ExportDialog::closeWindow()
 { stopPreview(); if (window) window->setVisible(false); }
+void ExportDialog::refreshRange()
+{
+    const auto& p = document.getProject();
+    Sample first = timelineRange.start, end = first + timelineRange.length;
+    if (!timelineRange.length)
+    {
+        for (const auto& id : selectedClips) if (const auto* clip = p.findClip(id))
+        {
+            first = end ? (std::min)(first, clip->timelineStartSample) : clip->timelineStartSample;
+            end = (std::max)(end, clip->timelineEnd());
+        }
+        if (!end) end = p.activeTimelineEnd();
+    }
+    selectedStartText = juce::String(double(first) / p.Fs, 9);
+    selectedEndText = juce::String(double(end) / p.Fs, 9);
+    showingSelectedRange = false;
+}
 void ExportDialog::refreshSources()
 {
-    if (controller.busy() || preview || previewWork.valid()) return;
+    if (controller.busy() || previewActive()) return;
     const auto& p = document.getProject();
-    if (displayedProject == p.projectId && displayedRevision == p.editRevision) return;
-    updating = true; const bool changedProject = displayedProject != p.projectId;
+    const bool changedProject = displayedProject != p.projectId;
+    const bool changedSources = changedProject || displayedRevision != p.editRevision;
+    // A drag, numeric selection or clip click does not advance the edit revision.
+    const auto range = timeline.selectedRange().value_or(SampleRange{});
+    const bool changedSelection = range.start != timelineRange.start || range.length != timelineRange.length
+        || (!range.length && selectedClips != document.getSelection());
+    if (!changedSources && !changedSelection) return;
+    if (changedProject || changedSelection) manualRange = false;
+    timelineRange = range;
+    selectedClips = document.getSelection();
+    if (!manualRange) refreshRange();
+    if (!changedSources) { refreshSelection(); return; }
+
+    // Only initialise a choice for a new project or a newly populated list.
+    // If an edit removed the selected source, later edits must not pick another.
+    const bool initVideo = changedProject || !videoChoice.getNumItems();
+    const bool initMic = changedProject || microphones.empty();
+    const bool initImport = changedProject || imports.empty();
+    const bool initReference = initImport || referenceChoice.getSelectedId() == 1;
+    const int cameraId = videoChoice.getSelectedId();
+    const auto previous = [](const auto& list, int id) -> AudioSourceMask
+    {
+        if (id <= 0) return {};
+        return list.at(std::size_t(id - 1));
+    };
+    const auto mic = previous(microphones, micChoice.getSelectedId());
+    const auto imported = previous(imports, importChoice.getSelectedId());
+    const auto reference = previous(imports, referenceChoice.getSelectedId() - 1);
+    updating = true;
     displayedProject = p.projectId; displayedRevision = p.editRevision;
     videoChoice.clear(juce::dontSendNotification); micChoice.clear(juce::dontSendNotification); importChoice.clear(juce::dontSendNotification); referenceChoice.clear(juce::dontSendNotification);
     imports.clear(); microphones.clear(); juce::StringArray listed;
@@ -136,20 +183,25 @@ void ExportDialog::refreshSources()
             importChoice.addItem(name, int(imports.size())); referenceChoice.addItem(ko("완성 오디오 파일: ") + name, int(imports.size()) + 1);
         }
     }
-    videoChoice.setSelectedItemIndex(0, juce::dontSendNotification); micChoice.setSelectedItemIndex(0, juce::dontSendNotification); importChoice.setSelectedItemIndex(0, juce::dontSendNotification);
+    // Combo IDs for microphones and imports are positions in the rebuilt lists.
+    const auto restore = [](const auto& list, const AudioSourceMask& source)
+    {
+        for (int i = 0; i < int(list.size()); ++i)
+            if (list[i].trackId == source.trackId && list[i].assetId == source.assetId) return i + 1;
+        return 0; // leave a removed source unselected for the usual validation
+    };
+    videoChoice.setSelectedId(initVideo ? videoChoice.getItemId(0) : cameraId, juce::dontSendNotification);
+    micChoice.setSelectedId(initMic ? micChoice.getItemId(0) : restore(microphones, mic), juce::dontSendNotification);
+    importChoice.setSelectedId(initImport ? importChoice.getItemId(0) : restore(imports, imported), juce::dontSendNotification);
     bool dub = false; for (const auto& take : p.media->takes) dub |= take.mode == TakeMode::dub;
     referenceChoice.setItemEnabled(1, !dub);
     for (int i = 0; i < int(imports.size()); ++i) referenceChoice.setItemEnabled(i + 2, dub);
-    referenceChoice.setSelectedId(dub ? (imports.size() == 1 ? 2 : 0) : 1, juce::dontSendNotification);
+    const int referenceId = initReference ? (imports.size() == 1 ? 1 : 0) : restore(imports, reference);
+    referenceChoice.setSelectedId(!dub ? 1 : (referenceId ? referenceId + 1 : 0), juce::dontSendNotification);
     referenceChoice.setTextWhenNothingSelected(ko("완성 오디오 파일을 선택하세요"));
-    if (dub && imports.size() == 1) audioChoice.setSelectedId(3, juce::dontSendNotification);
+    if (changedProject) audioChoice.setSelectedId(dub && imports.size() == 1 ? 3 : 1, juce::dontSendNotification);
     listLabel.setText(ko("존재하는 캠/마이크 목록\n") + listed.joinIntoString("   ·   "), juce::dontSendNotification);
     includeImports.setEnabled(!imports.empty());
-    Sample first = 0, end = p.activeTimelineEnd(); bool selected = false;
-    for (const auto& id : document.getSelection()) if (const auto* clip = p.findClip(id))
-    { if (!selected) { first = clip->timelineStartSample; end = clip->timelineEnd(); selected = true; } else { first = (std::min)(first, clip->timelineStartSample); end = (std::max)(end, clip->timelineEnd()); } }
-    selectedStartText = juce::String(double(first) / p.Fs, 9); selectedEndText = juce::String(double(end) / p.Fs, 9);
-    showingSelectedRange = false;
     if (changedProject || folder.getText().isEmpty()) folder.setText(document.getFile().getParentDirectory().getChildFile("exports").getFullPathName(), false);
     updating = false; refreshSelection();
 }
@@ -244,7 +296,7 @@ void ExportDialog::refreshSelection()
     referenceChoice.setVisible(!finalMode); referenceLabel.setVisible(!finalMode);
     videoLabel.setVisible(finalMode); videoChoice.setVisible(finalMode); audioLabel.setVisible(finalMode); audioChoice.setVisible(finalMode);
     micChoice.setVisible(finalMode && audioChoice.getSelectedId() == 2); importChoice.setVisible(finalMode && audioChoice.getSelectedId() == 3);
-    exportNow.setEnabled(false); listen.setEnabled(false);
+    exportNow.setEnabled(false);
     juce::String rangeError;
     if (!busy) try
     {
@@ -270,12 +322,20 @@ void ExportDialog::refreshSelection()
             text = mask.kind == AudioSourceMask::Kind::microphone ? ko("선택한 마이크가 음소거되어 있습니다") : ko("선택한 완성 오디오 파일이 음소거되어 있습니다");
         if (mask.kind == AudioSourceMask::Kind::microphoneMix && TimelineExporter::assetIds(job, mask).isEmpty()) text = ko("마이크 믹스에 포함할 트랙이 0개입니다. 무음으로 내보냅니다.");
         if (!finalMode) text += (text.isNotEmpty() ? "\n" : "") + ko("소재 WAV는 뮤트·솔로와 상관없이 24비트, 프로젝트 샘플레이트로 나갑니다. 마이크는 입력 그대로(모노는 모노, 스테레오는 스테레오 파일 1개), 불러온 스테레오 오디오는 왼쪽·오른쪽 2개 파일입니다.");
-        sourceStatus.setText(text, juce::dontSendNotification); exportNow.setEnabled(true); listen.setEnabled(session.deviceInfo().sampleRate == job.snapshot.Fs);
+        sourceStatus.setText(text, juce::dontSendNotification); exportNow.setEnabled(true);
     }
     catch (const std::exception& e) { commonRange.setText(ko("예상 공통 범위: 확인 필요"), juce::dontSendNotification); sourceStatus.setText(juce::String::fromUTF8(e.what()), juce::dontSendNotification); }
-    if (preview || previewWork.valid()) { listen.setEnabled(true); listen.setButtonText(ko("미리 듣기 정지")); }
-    else listen.setButtonText(ko("선택 소스 미리 듣기"));
+    refreshPreviewButtons();
     resized();
+}
+void ExportDialog::refreshPreviewButtons()
+{
+    const bool canStop = previewActive() && !(previewControl && previewControl->cancelled.load());
+    const bool canStart = !previewActive() && exportNow.isEnabled() && !session.busy()
+        && session.deviceInfo().sampleRate == document.getProject().Fs;
+    listen.setButtonText(canStop ? ko("미리 듣기 정지") : ko("선택 소스 미리 듣기"));
+    listen.setEnabled(canStop || canStart);
+    cancel.setEnabled(controller.busy() || canStop);
 }
 void ExportDialog::chooseFolder()
 {
@@ -319,7 +379,7 @@ void ExportDialog::startPreview()
     }
     catch (const std::exception& e) { sourceStatus.setText(juce::String::fromUTF8(e.what()), juce::dontSendNotification); stopPreview(); }
     catch (...) { sourceStatus.setText(ko("알 수 없는 미리 듣기 준비 오류"), juce::dontSendNotification); stopPreview(); }
-    refreshSelection();
+    refreshPreviewButtons();
 }
 void ExportDialog::stopPreview()
 {
@@ -327,6 +387,7 @@ void ExportDialog::stopPreview()
     if (preview) { if (previewAttached) session.audioEngine().setPlaybackClient(nullptr); previewAttached = false; preview.reset(); }
     if (window && window->isCurrentlyModal()) window->exitModalState(0);
     if (restoreTimeline && !previewWork.valid()) { restoreTimeline = false; session.enterTimeline(true); }
+    refreshPreviewButtons();
 }
 bool ExportDialog::beforeRecording(std::function<void()> resume)
 {
@@ -380,7 +441,7 @@ void ExportDialog::timerCallback()
         text += ko("\n재시도: ") + (state.mode == ExportController::Mode::materials ? ko("소재 뽑기") : ko("최종본 뽑기")) + ko(" · 편집 버전 ") + juce::String(state.editRevision) + ko("의 기존 설정");
     if (state.notice.isNotEmpty()) text += "\n" + state.notice;
     progressLabel.setText(text, juce::dontSendNotification);
-    cancel.setEnabled(controller.busy() || preview || previewWork.valid()); openFolder.setEnabled(state.state == S::completed);
+    refreshPreviewButtons(); openFolder.setEnabled(state.state == S::completed);
     retry.setEnabled(!controller.busy() && !session.busy() && !document.isRecordingStructureLocked() && state.projectId == document.getProject().projectId
         && finalMode == (state.mode == ExportController::Mode::finalVideo) && (state.state == S::failed || state.state == S::cancelled));
     if (window && window->isVisible())

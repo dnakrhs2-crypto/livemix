@@ -345,11 +345,12 @@ void MainComponent::openProjectFile(const juce::File& path, bool retry)
         refreshPending = true;
     });
 }
-void MainComponent::saveProject() { if (document.getFile() == juce::File()) newProjectDialog(); else saveTo(document.getFile()); }
-void MainComponent::saveTo(const juce::File& path)
+void MainComponent::saveProject()
 {
-    if (fileWork.valid() || importBusy() || session.busy()) return; const auto snapshot = document.snapshot();
-    FileResult context; context.file = path; context.written = snapshot;
+    if (fileWork.valid() || importBusy() || !session.canSaveDocument()) return;
+    const auto& path = document.getFile();
+    if (path == juce::File()) { newProjectDialog(); return; }
+    FileResult context; context.file = path; context.written = document.snapshot();
     startFileWork(context, [context, save = document.checkpointWriter(path)]() mutable { context.result = save(); return context; }); refreshPending = true;
 }
 }

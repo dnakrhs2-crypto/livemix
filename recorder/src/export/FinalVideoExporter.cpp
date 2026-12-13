@@ -10,6 +10,7 @@ extern "C"
 {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
+#include <libswscale/swscale.h>
 }
 #include <algorithm>
 #include <chrono>
@@ -139,13 +140,51 @@ void downloadNv12(const AVFrame& decoded, AVFrame& nv12)
     nv12.color_range = AVCOL_RANGE_MPEG; nv12.colorspace = AVCOL_SPC_BT709;
     nv12.color_primaries = AVCOL_PRI_BT709; nv12.color_trc = AVCOL_TRC_BT709;
 }
+
+// Rotate luma samples and interleaved UV pairs on their respective grids.
+// The destination starts black. A quarter turn only writes its centre strip.
+template<int plane>
+void rotatePlane(const AVFrame& src, AVFrame& dst, int clockwise)
+{
+    constexpr int bytes = plane == 0 ? 1 : 2;
+    const int w = src.width / bytes, h = src.height / bytes;
+    const int width = clockwise == 180 ? w : h;
+    const int left = (dst.width / bytes - width) / 2;
+    for (int y = 0; y < dst.height / bytes; ++y)
+    {
+        auto* row = dst.data[plane] + y * dst.linesize[plane] + left * bytes;
+        for (int x = 0; x < width; ++x)
+        {
+            const int sx = clockwise == 180 ? w - 1 - x : clockwise == 90 ? y : w - 1 - y;
+            const int sy = clockwise == 180 ? h - 1 - y : clockwise == 90 ? h - 1 - x : x;
+            std::memcpy(row + x * bytes, src.data[plane] + sy * src.linesize[plane] + sx * bytes, bytes);
+        }
+    }
+}
+
 // Round-11 index, containment and IDR/sequential-decode plan; an export-only
 // NV12 endpoint because IVideoFrameDecoder exposes opaque display BGRA textures.
 class ExportDecoder
 {
 public:
-    explicit ExportDecoder(std::shared_ptr<const VideoIndex> index) : source(std::move(index))
+    ExportDecoder(std::shared_ptr<const VideoIndex> index, int outputRotation, const AVFrame& black)
+        : source(std::move(index)), turn((source->rotation - outputRotation + 360) % 360)
     {
+        if (turn)
+        {
+            rotated.reset(av_frame_clone(&black));
+            if (!rotated) throw std::bad_alloc();
+            if (turn != 180)
+            {
+                // Fit 16:9 to the coded frame's height before turning it.
+                // 1080 * 9/16 rounds to 608 on the 4:2:0 chroma grid.
+                scaler.reset(sws_alloc_context());
+                if (!scaler) throw std::bad_alloc();
+                scaled = ffFrame();
+                scaled->format = black.format; scaled->width = black.height; scaled->height = 608;
+                ffCheckLocalized(av_frame_copy_props(scaled.get(), &black), "내보낼 NV12 영상의 구성이 올바르지 않습니다.");
+            }
+        }
         input.openCamera(*source);
         const auto* decoder = avcodec_find_decoder(AV_CODEC_ID_H264); exportRequire(decoder != nullptr, "H.264 디코더를 사용할 수 없습니다.");
         codec.reset(avcodec_alloc_context3(decoder)); if (!codec) throw std::bad_alloc();
@@ -157,7 +196,7 @@ public:
     const AVFrame& frame(std::size_t target, const ExportControl& control)
     {
         control.checkpoint(); exportRequire(source->current(), "내보낼 영상 소재가 변경되었습니다.");
-        if (last && *last == target) return *nv12;
+        if (last && *last == target) return rotated ? *rotated : *nv12;
         const auto plan = playbackDecodePlan(*source, target, last);
         if (plan.fromIdr)
         {
@@ -176,7 +215,15 @@ public:
                 if (plan.convert(pts, *source))
                 {
                     downloadNv12(*decoded, *nv12);
-                    last = target; av_frame_unref(decoded.get()); return *nv12;
+                    last = target; av_frame_unref(decoded.get());
+                    if (!rotated) return *nv12;
+                    if (scaled)
+                        ffCheckLocalized(sws_scale_frame(scaler.get(), scaled.get(), nv12.get()), "내보낼 NV12 영상의 구성이 올바르지 않습니다.");
+                    const auto& picture = scaled ? *scaled : *nv12;
+                    ffCheckLocalized(av_frame_make_writable(rotated.get()), "인코딩 화면 버퍼를 참조할 수 없습니다.");
+                    rotatePlane<0>(picture, *rotated, turn);
+                    rotatePlane<1>(picture, *rotated, turn);
+                    return *rotated;
                 }
                 av_frame_unref(decoded.get()); continue;
             }
@@ -195,6 +242,9 @@ public:
     }
 private:
     std::shared_ptr<const VideoIndex> source;
+    const int turn;
+    FramePtr scaled, rotated;
+    std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scaler{nullptr, sws_freeContext};
     ExportInput input; CodecPtr codec;
     FramePtr decoded = ffFrame(), nv12 = ffFrame(); PacketPtr packet = ffPacket();
     std::optional<std::size_t> last; bool draining = false;
@@ -215,18 +265,32 @@ struct VideoRun
     bool copy;
 };
 
-std::vector<VideoRun> planVideoRuns(const ExportJob& job, TrackKind cameraTrack, std::map<Id, CameraSource>& sources,
-                                    const ExportControl& control)
+struct VideoPlan
 {
     std::vector<VideoRun> runs;
+    int rotation;
+};
+
+VideoPlan planVideoRuns(const ExportJob& job, TrackKind cameraTrack, std::map<Id, CameraSource>& sources,
+                        const ExportControl& control)
+{
+    std::vector<VideoRun> runs;
+    std::optional<int> rotation;
     CameraSource* source = nullptr;
     std::size_t first = 0;
     Sample count = 0;
     const auto finishRun = [&]
     {
         Sample prefix = count;
-        if (source && source->copyIncompatibility.isEmpty())
-            prefix = Sample(framesBeforeIdr(*source->index, first, std::size_t(count)));
+        if (source)
+        {
+            // One MP4 matrix per camera. Only an actual output frame can set it.
+            if (!rotation) rotation = source->index->rotation;
+            if (source->index->rotation != *rotation)
+                source->copyIncompatibility = "Source display rotation differs from output";
+            if (source->copyIncompatibility.isEmpty())
+                prefix = Sample(framesBeforeIdr(*source->index, first, std::size_t(count)));
+        }
         if (prefix) runs.push_back({source, first, prefix, false});
         if (prefix < count) runs.push_back({source, first + std::size_t(prefix), count - prefix, true});
     };
@@ -246,7 +310,7 @@ std::vector<VideoRun> planVideoRuns(const ExportJob& job, TrackKind cameraTrack,
         ++count;
     }
     finishRun();
-    return runs;
+    return {std::move(runs), rotation.value_or(0)};
 }
 }
 AudioSourceMask FinalVideoExporter::audioSource(const ExportJob& job, const juce::String& choice)
@@ -437,7 +501,6 @@ juce::var FinalVideoExporter::run(const ExportJob& j, const FinalExportSelection
     ExportAudioRenderer pcm(j, std::move(bindings), selection.audio);
     NvencEncoder encoder({int(j.snapshot.fps.numerator), "p5"}); encoder.open();
     MediaIndex media; std::map<Id, CameraSource> sources;
-    int rotation = -1; // one file has one display rotation: the first take in the range decides (a camera keeps its mount)
     for (const auto& t : j.plan().tracks) if (t.kind == selection.video) for (const auto& s : t.spans)
     {
         const auto begin = (std::max)(s.timeline.start, j.range.startSample), end = (std::min)(s.timeline.start + s.timeline.length, j.range.startSample + j.range.sampleCount);
@@ -449,14 +512,13 @@ juce::var FinalVideoExporter::run(const ExportJob& j, const FinalExportSelection
             const auto* a = j.snapshot.media->findAsset(s.assetId);
             exportRequire(a && a->kind == AssetKind::camera && a->chunks.empty() && isProjectRelativePath(a->relativePath), "카메라를 내보내려면 마무리된 MP4 소재가 필요합니다.");
             source.index = media.openVideo(j.projectDirectory.getChildFile(a->relativePath), j.snapshot.Fs);
-            if (rotation < 0) rotation = source.index->rotation;
             ExportInput input; input.openCamera(*source.index);
             source.copyIncompatibility = h264CopyIncompatibility(*input.p->streams[source.index->stream]->codecpar, encoder.context(), *source.index);
         }
         const auto sourceEnd = s.sourceIn + (end - s.timeline.start);
         exportRequire(sourceEnd <= source.index->length && s.sourceIn + (begin - s.timeline.start) >= 0, "선택한 영상 편집 구간이 디코딩한 소재 길이를 넘었습니다.");
     }
-    const auto runs = planVideoRuns(j, selection.video, sources, control);
+    const auto [runs, rotation] = planVideoRuns(j, selection.video, sources, control);
     ReferenceMixWriter aac(j.snapshot.Fs);
     ExportPublication output(j); const auto finalFile = output.file("final.mp4"), partial = finalFile.getSiblingFile("final.mp4.partial");
     auto black = ffFrame(); black->format = AV_PIX_FMT_NV12; black->width = 1920; black->height = 1080;
@@ -481,7 +543,7 @@ juce::var FinalVideoExporter::run(const ExportJob& j, const FinalExportSelection
     double copySeconds = 0, encodeSeconds = 0;
     progress("render", prepareSeconds / totalEstimate);
     {
-        FinalMp4Writer mux(partial, encoder.context(), aac.context(), faults, (std::max)(rotation, 0));
+        FinalMp4Writer mux(partial, encoder.context(), aac.context(), faults, rotation);
         const PacketSink videoSink = [&](const AVPacket& p) { control.checkpoint(); mux.video(p); };
         const PacketSink audioSink = [&](const AVPacket& p) { control.checkpoint(); mux.audio(p); };
         const auto renderAudioThrough = [&](Sample audioEnd)
@@ -519,7 +581,7 @@ juce::var FinalVideoExporter::run(const ExportJob& j, const FinalExportSelection
             {
                 if (decoderAsset != run.source)
                 {
-                    decoder = std::make_unique<ExportDecoder>(run.source->index);
+                    decoder = std::make_unique<ExportDecoder>(run.source->index, rotation, *black);
                     decoderAsset = run.source;
                 }
                 run.source->encoded += run.frames;

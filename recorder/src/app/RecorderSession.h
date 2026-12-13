@@ -45,6 +45,7 @@ public:
     void projectChanged();
     void tick();
     bool busy() const;
+    bool canSaveDocument() const;
     bool configuring() const;
     bool recording() const;
     bool readyToRecord() const;

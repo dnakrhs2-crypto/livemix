@@ -420,6 +420,7 @@ void exportSave()
     auto& finalTab = button(form, "최종본 뽑기");
     require(finalTab.isShowing() && finalTab.isEnabled(), "Final export unavailable");
     finalTab.setToggleState(true, juce::sendNotificationSync);
+    const auto exportRevision = a.doc.getProject().editRevision;
     const auto start = IoHealth::now();
     click(button(form, "내보내기"));
     a.main.toFront(true);
@@ -427,13 +428,20 @@ void exportSave()
     runUiFor(1500);
     require(controller.status().state == ExportController::State::running, "Export not running before edit");
     a.marker("during-export");
-    require(controller.busy() && a.doc.isDirty(), "Expected an edit while exporting");
+    require(controller.busy() && a.doc.isDirty() && !filePending(a.main), "Expected an edit while exporting");
     const auto before = banner(a.main);
     const bool submitted = a.ctrlS();
+    // Automatic journal checkpoints do not submit the host's file worker.
+    require(submitted, "Ctrl+S must start a save while the export is running");
     const auto after = banner(a.main);
+    until([&] { return !filePending(a.main); });
+    require(!a.doc.isDirty() && a.doc.getError().isEmpty() && names(disk(file)) == "during-export",
+            "The requested save must commit the current document");
     until([&] { return !controller.busy() && !a.session.busy(); }, 180000);
     const auto result = controller.status();
     require(result.state == ExportController::State::completed, result.error.toRawUTF8());
+    require(result.editRevision == exportRevision && result.editRevision < a.doc.getProject().editRevision,
+            "The running export must keep its original revision");
     require(result.outputDirectory.isAChildOf(root) && result.outputDirectory.getChildFile("final.mp4").existsAsFile(),
             "Final MP4 not published in the disposable project");
     const auto duration = IoHealth::now() - start;
