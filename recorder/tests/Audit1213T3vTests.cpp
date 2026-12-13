@@ -30,10 +30,11 @@ void connectDevices(RecorderSession&, UserSettings&);
 TransportSnapshot transportState(RecorderSession&);
 ExportDialog& exportDialog(MainComponent&);
 ExportController& exportController(ExportDialog&);
+juce::Component& editToolbar(TimelineView&);
 void chooseMarkerFile(MarkerPanel&, const juce::File&);
 
 template<auto Cameras, auto Capture, auto Device, auto Settings, auto Playback,
-         auto Dialog, auto Controller, auto Picker>
+         auto Dialog, auto Controller, auto Picker, auto Toolbar>
 struct FixtureAccess
 {
     friend void connectDevices(RecorderSession& session, UserSettings& s)
@@ -57,12 +58,13 @@ struct FixtureAccess
     friend TransportSnapshot transportState(RecorderSession& session) { return (session.*Playback)->transport.snapshot(); }
     friend ExportDialog& exportDialog(MainComponent& main) { return *(main.*Dialog); }
     friend ExportController& exportController(ExportDialog& dialog) { return dialog.*Controller; }
+    friend juce::Component& editToolbar(TimelineView& view) { return view.*Toolbar; }
     friend void chooseMarkerFile(MarkerPanel& panel, const juce::File& file)
     { panel.*Picker = [file] { return file; }; }
 };
 template struct FixtureAccess<&RecorderSession::cameras, &MfCameraCapture::state,
     &RecorderSession::device, &RecorderSession::current, &RecorderSession::playback,
-    &MainComponent::exportDialog, &ExportDialog::controller, &MarkerPanel::chooseExportFileForTesting>;
+    &MainComponent::exportDialog, &ExportDialog::controller, &MarkerPanel::chooseExportFileForTesting, &TimelineView::toolbar>;
 
 void check(const juce::Result& result)
 {
@@ -109,6 +111,7 @@ struct App
     std::array<std::uint8_t, block * 3> pcm{};
     const std::int64_t epoch = qpcNow();
     Sample position = 0;
+    int blocksPerTick = 5;
 
     App()
     {
@@ -185,7 +188,7 @@ struct App
     {
         lifecycleFixture::until([&]
         {
-            for (int i = 0; i < 5 && session.elapsed() < elapsed; ++i) feed();
+            for (int i = 0; i < blocksPerTick && session.elapsed() < elapsed; ++i) feed();
             tick();
             require(take.state() == State::recording, "Take stopped early");
             return session.elapsed() >= elapsed;
@@ -439,6 +442,9 @@ Materials materials(App& app, bool selected)
 void selectedExport()
 {
     App app;
+    // Give the AAC worker time to consume the 20 s tone before the accelerated
+    // driver fills its four-second queue. Keep the original block and take sizes.
+    app.blocksPerTick = 1;
     app.record(sec(20));
     app.range(sec(3), sec(5));
     const auto [folder, first, last] = materials(app, true);
@@ -452,6 +458,45 @@ void selectedExport()
     require(first == 3 && last == 5 && start == sec(3) && end == sec(5)
             && Sample(wav.sampleCount) == sec(2) && camera->packets.size() == 60,
             "Unmodified selected-range fields must export only 3-5 seconds");
+}
+
+void reopenSelectedExport()
+{
+    App app;
+    app.record(sec(4));
+    click(app.controls.recordTab);
+    app.record(sec(6));
+    const auto revision = app.doc.getProject().editRevision;
+    const auto exportAndClose = [&](int from, int to)
+    {
+        const auto [folder, first, last] = materials(app, true);
+        const auto range = juce::JSON::parse(folder.getChildFile("export-manifest.json"))["range"];
+        require(first == from && last == to && Sample(range["requestedStartSample"]) == sec(from)
+                && Sample(range["requestedEndSample"]) == sec(to) && app.doc.getProject().editRevision == revision,
+                "Reopening must use the latest selection without an intervening edit");
+        auto& dialog = exportDialog(app.main);
+        auto* window = dialog.findParentComponentOfClass<juce::DocumentWindow>();
+        require(window, "Missing export window");
+        window->closeButtonPressed();
+        lifecycleFixture::until([&] { pump(); return !app.session.busy() && !dialog.isShowing(); });
+    };
+    app.select(sec(2));
+    exportAndClose(0, 4);
+    app.select(sec(7));
+    exportAndClose(4, 10);
+
+    auto* ruler = app.view.findChildWithID("timelineRuler");
+    require(ruler && ruler->isShowing(), "Timeline ruler unavailable");
+    App::gesture(*ruler, app.x(sec(3)), app.x(sec(6)), 15,
+                 juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+    require(!app.doc.getSelection().empty(), "Ruler range must take precedence over the selected clip");
+    exportAndClose(3, 6);
+
+    auto& toolbar = editToolbar(app.view);
+    child<juce::TextEditor>(toolbar, [](auto& e) { return e.getTooltip() == ko("선택 구간 시작 · 정수 샘플"); }).setText(juce::String(sec(1)));
+    child<juce::TextEditor>(toolbar, [](auto& e) { return e.getTooltip() == ko("선택 구간 끝 · 정수 샘플"); }).setText(juce::String(sec(8)));
+    click(child<juce::TextButton>(toolbar, [](auto& b) { return b.getButtonText() == ko("구간 선택"); }));
+    exportAndClose(1, 8);
 }
 
 void playbackAndWav()
@@ -565,6 +610,7 @@ int runAudit1213T3vTests()
     suite.test("audit1213 T3v-5: move Ctrl selection by linked mic", linkedMove);
     suite.test("audit1213 T3v-6: Delete at snapped 5.010 s seam", snappedDelete);
     suite.test("audit1213 T3v-8: export selected 3-5 seconds", selectedExport);
+    suite.test("Reopen export for another clip, a ruler selection and an entered sample range", reopenSelectedExport);
     suite.test("audit1213 T3v-9: playback and mic WAV at cut", playbackAndWav);
     suite.test("audit1213 T3v-11: default live marker numbers", liveMarkers);
     std::cout << "audit1213-t3v: " << suite.passed << " passed, " << suite.failed << " failed\n";

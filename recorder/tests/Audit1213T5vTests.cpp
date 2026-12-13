@@ -1,5 +1,6 @@
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "TestSupport.h"
+#include "AudioRenderFixtures.h"
 #include "StabilityTestAccess.h"
 #include "LifecycleFixtures.h"
 #include "FramePatternSource.h"
@@ -323,12 +324,13 @@ const Track* track(const RecorderProject& project, TrackKind kind)
 }
 
 // Read the published MP4, using the decoded NV12 observer from SmartExportTests.
-void decodeFinal(const ExportController::Status& result, const ExportVerificationObserver& observer)
+void decodeCamera(const ExportController::Status& result, const ExportVerificationObserver& observer,
+                  const char* name = "final.mp4")
 {
     require(result.state == ExportController::State::completed, result.error.toRawUTF8());
-    const auto file = result.outputDirectory.getChildFile("final.mp4");
+    const auto file = result.outputDirectory.getChildFile(name);
     const auto row = juce::JSON::parse(result.outputDirectory.getChildFile("export-manifest.json"))["files"][0];
-    require(file.existsAsFile() && row["verified"] == juce::var(true), "Missing verified final.mp4");
+    require(file.existsAsFile() && row["name"].toString() == name && row["verified"] == juce::var(true), "Missing verified MP4");
     ExportActivity gate;
     ExportControl control(gate);
     FinalVideoExporter::verify(file, Sample(row["frameCount"]), Sample(row["renderedPcmSampleCount"]),
@@ -352,17 +354,22 @@ int pixelRotation(const AVFrame& frame)
     return dy > 0 ? 90 : 270;
 }
 
-void rotateBetweenTakes()
+void rotateCam1(App& app, int turns)
 {
-    App app;
-    app.record();
-    click(app.controls.recordTab);
     juce::TextButton* rotate = nullptr;
     for (auto* card : app.controls.getChildren()) for (auto* c : card->getChildren())
         if (auto* b = dynamic_cast<juce::TextButton*>(c); b && b->isShowing() && b->getButtonText() == ko("90° 회전"))
             rotate = b;
     require(rotate, "Missing cam1 rotation control");
-    click(*rotate);
+    for (int i = 0; i < turns; ++i) click(*rotate);
+}
+
+void rotateBetweenTakes()
+{
+    App app;
+    app.record();
+    click(app.controls.recordTab);
+    rotateCam1(app, 1);
     require(app.settings.get().cameraRotation[0] == 90, "Rotation button did not turn cam1");
     app.record();
     const auto& p = app.doc.getProject();
@@ -390,7 +397,7 @@ void rotateBetweenTakes()
             if (n == Sample(output->frameAt(clips[i].timelineStartSample + clips[i].lengthSamples / 2)))
                 pixels[i] = pixelRotation(frame);
     };
-    decodeFinal(result, observer);
+    decodeCamera(result, observer);
     require(pixels[0] >= 0 && pixels[1] >= 0, "Both clip midpoints must appear in final.mp4");
     const int first = (pixels[0] + output->rotation) % 360, second = (pixels[1] + output->rotation) % 360;
     std::cout << "  cam1 take rotations=" << original[0] << "/" << original[1] << " deg, final.mp4 matrix="
@@ -398,6 +405,49 @@ void rotateBetweenTakes()
               << first << "/" << second << ", copied=" << result.manifest["files"][0]["copiedFrames"].toString()
               << "/" << output->packets.size() << " frames" << std::endl;
     require(first == original[0] && second == original[1], "Final MP4 must preserve each take's displayed orientation");
+    const auto& sources = result.manifest["files"][0]["streamCopySources"];
+    require(sources.size() == 2 && output->rotation == original[0], "First visible take must set the MP4 rotation");
+    for (const auto& source : *sources.getArray())
+        require((Sample(source["copiedFrames"]) > 0) == (source["assetId"].toString() == clips[0].assetId),
+                "Only the matching take may be stream-copied");
+}
+
+void rotatedMaterials()
+{
+    App app;
+    app.record(1); // outside the requested range
+    for (int turns : {3, 2, 1}) // 270, 90, 180 degrees
+    {
+        click(app.controls.recordTab);
+        rotateCam1(app, turns);
+        app.record();
+    }
+    const auto& clips = track(app.doc.getProject(), TrackKind::cam1)->clips.items();
+    const Sample start = rate * 3 / 2;
+    app.view.edits.setRange(start, rate * 13 / 2);
+    app.openExport(false);
+    auto& range = child<juce::ComboBox>(app.dialog, [](auto& c) { return c.getItemText(1) == ko("선택 구간"); });
+    range.setSelectedId(2, juce::sendNotificationSync);
+    const auto result = app.exportNow();
+    require(result.state == ExportController::State::completed, result.error.toRawUTF8());
+    const auto output = MediaIndex().openVideo(result.outputDirectory.getChildFile("cam1.mp4"), rate);
+    require(output->rotation == 270 && output->packets.size() == 150, "Use the first take inside the selected five seconds");
+    std::array<int, 3> pixels{-1, -1, -1};
+    ExportVerificationObserver observer;
+    observer.video = [&](Sample n, const AVFrame& frame)
+    {
+        for (int i = 0; i < 3; ++i)
+            if (n == Sample(output->frameAt(clips[i + 1].timelineStartSample + rate - start)))
+            {
+                pixels[i] = pixelRotation(frame);
+                const auto* row = frame.data[0] + 400 * frame.linesize[0];
+                const auto* uv = frame.data[1] + 200 * frame.linesize[1];
+                require((row[600] < 22) == (i == 2) && row[700] > 22, "Only the quarter turn needs black side bars");
+                require(uv[960] < 120 && uv[961] > 140, "Rotation must preserve the NV12 chroma pair");
+            }
+    };
+    decodeCamera(result, observer, "cam1.mp4");
+    require(pixels == std::array<int, 3>{0, 180, 270}, "Material MP4 must compensate each take relative to its own matrix");
 }
 
 void materialsAfterUndo()
@@ -429,6 +479,8 @@ void materialsAfterUndo()
               << ", mic01.wav=" << exists("mic01.wav") << std::endl;
     require(result.state == ExportController::State::completed && exists("cam1.mp4") && exists("mic01.wav")
             && (hasCam2 || !exists("cam2.mp4")), "Materials must publish cam1 and mic01 after undoing the dual take");
+    require(original && !hasCam2 && videoChoice(app.dialog).getNumItems() == 1,
+            "The retained cam2 take is only for redo, not a final video choice");
 }
 
 void hideMicrophone(TimelineView& view)
@@ -483,11 +535,61 @@ void keepSelectedCamera()
         if (id && id->camera == 1) ++cam1;
         if (id && id->camera == 2) ++cam2;
     };
-    decodeFinal(result, observer);
+    decodeCamera(result, observer);
     std::cout << "  hide mic: revision=" << before << " -> " << result.editRevision << ", cam2 -> " << selected
               << ", manifest=" << result.manifest["files"][0]["videoSource"].toString()
               << ", final.mp4 decoded IDs: cam1=" << cam1 << ", cam2=" << cam2 << std::endl;
     require(selected == ko("캠2") && cam2 > 0 && !cam1, "Hiding a microphone must keep cam2 selected and export cam2");
+}
+
+void keepAudioAndRange()
+{
+    recorder_audio_fixture::Fixture source;
+    App app;
+    check(app.doc.adopt(source.project, source.root.getChildFile("project.recorder"), {}));
+    for (const auto* name : {"mix-a.wav", "mix-b.wav"})
+    {
+        const auto file = source.root.getChildFile(name);
+        recorder_audio_fixture::writePcm24(file, rate, source.pcm[0], 0, 5 * rate);
+        AudioImportControl control;
+        std::unique_ptr<PreparedAudioImport> prepared;
+        check(AudioImport::prepare({file, source.root, app.doc.getProject().projectId, rate, 0}, control, prepared));
+        check(commitImportedAudio(app.doc, *prepared, control));
+    }
+    app.openExport(true);
+    auto& mode = child<juce::ComboBox>(app.dialog, [](auto& c) { return c.getItemText(1) == ko("개별 마이크"); });
+    auto& mic = child<juce::ComboBox>(app.dialog, [](auto& c) { return c.getItemText(1).startsWith(ko("마이크 2")); });
+    auto& file = child<juce::ComboBox>(app.dialog, [](auto& c) { return c.getItemText(1) == "mix-b"; });
+    auto& range = child<juce::ComboBox>(app.dialog, [](auto& c) { return c.getItemText(0) == ko("전체"); });
+    auto& start = child<juce::TextEditor>(app.dialog, [](auto& e) { return e.getTooltip() == ko("선택 구간 시작 (초)"); });
+    auto& end = child<juce::TextEditor>(app.dialog, [](auto& e) { return e.getTooltip() == ko("선택 구간 끝 (초)"); });
+    mode.setSelectedId(2, juce::sendNotificationSync);
+    mic.setSelectedId(2, juce::sendNotificationSync);
+    range.setSelectedId(2, juce::sendNotificationSync);
+    start.setText("1.25"); end.setText("3.75");
+    app.waitBlocks(100);
+    check(app.view.edits.setTrackListening(source.project.tracks[3].trackId, false));
+    app.waitBlocks(100);
+    require(mic.isShowing() && mic.getSelectedId() == 2 && start.getText() == "1.25" && end.getText() == "3.75",
+            "Muting must preserve the microphone and manual seconds");
+    mode.setSelectedId(3, juce::sendNotificationSync);
+    file.setSelectedId(2, juce::sendNotificationSync);
+    check(app.view.edits.addMarker("verse"));
+    app.waitBlocks(100);
+    require(file.isShowing() && file.getText() == "mix-b", "Adding a marker must retain the completed mix");
+    check(app.doc.performEdit("Remove first mix", [](EditState& e) { e.tracks[4].clips.edit().clear(); }));
+    until([&] { return file.getNumItems() == 1; });
+    require(file.getText() == "mix-b" && start.getText() == "1.25" && end.getText() == "3.75",
+            "A changed list position must preserve the selected mix and manual seconds");
+    check(app.doc.undo());
+    until([&] { return file.getNumItems() == 2; });
+    require(file.getText() == "mix-b", "Undo must keep the same mix when its position changes back");
+    check(app.doc.performEdit("Remove selected mix", [](EditState& e) { e.tracks[5].clips.edit().clear(); }));
+    until([&] { return file.getNumItems() == 1; });
+    check(app.view.edits.addMarker("chorus"));
+    app.waitBlocks(100);
+    require(!file.getSelectedId() && !button(app.dialog, "내보내기").isEnabled(),
+            "Removing the selected mix must require a new choice even after another edit");
 }
 
 void previewFromRecordTab()
@@ -517,6 +619,13 @@ void previewFromRecordTab()
               << ", audible 10 ms blocks=" << heard << std::endl;
     require(silent && label == initial && app.dialog.previewActive() && heard > 0,
             "After preview stops the button must offer to start listening again");
+    until([&] { return !app.dialog.previewActive(); });
+    require(listen.isEnabled() && listen.getButtonText() == initial, "End of playback must restore the listen button");
+    click(listen);
+    require(listen.isEnabled() && listen.getButtonText() == ko("미리 듣기 정지"), "Preparation must be stoppable");
+    click(button(app.dialog, "취소"));
+    until([&] { return !app.dialog.previewActive(); });
+    require(listen.isEnabled() && listen.getButtonText() == initial, "Cancel must restore the listen button");
 }
 }
 
@@ -525,8 +634,10 @@ int runAudit1213T5vTests()
     juce::ScopedJuceInitialiser_GUI gui;
     recorder_test::Suite suite;
     suite.test("audit1213 T5v-1: final MP4 after rotating cam1 between takes", rotateBetweenTakes);
+    suite.test("Selected cam1 material keeps the first visible orientation and fits later takes", rotatedMaterials);
     suite.test("audit1213 T5v-3: export materials after undoing first dual take", materialsAfterUndo);
     suite.test("audit1213 T5v-5: keep cam2 when hiding a microphone", keepSelectedCamera);
+    suite.test("Keep the individual microphone, completed mix and manual seconds across edits", keepAudioAndRange);
     suite.test("audit1213 T5v-8: stop and restart preview on recording tab", previewFromRecordTab);
     std::cout << "audit1213-t5v: " << suite.passed << " passed, " << suite.failed << " failed (synthetic inputs, NVENC)\n";
     return suite.failed ? 1 : 0;

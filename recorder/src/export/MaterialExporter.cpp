@@ -56,13 +56,15 @@ std::vector<TrackKind> MaterialExporter::cameras(const RecorderProject& p)
     std::vector<TrackKind> result;
     for (auto kind : {TrackKind::cam1, TrackKind::cam2})
     {
+        // Undo can remove the whole lane while retaining the take for redo.
+        const auto track = std::find_if(p.tracks.begin(), p.tracks.end(), [kind](const auto& t) { return t.kind == kind; });
+        if (track == p.tracks.end()) continue;
         bool used = false;
-        for (const auto& t : p.tracks) if (t.kind == kind)
-            for (const auto& c : t.clips.items())
-            {
-                const auto* a = p.media->findAsset(c.assetId);
-                used |= a && a->kind == AssetKind::camera;
-            }
+        for (const auto& c : track->clips.items())
+        {
+            const auto* a = p.media->findAsset(c.assetId);
+            used |= a && a->kind == AssetKind::camera;
+        }
         for (const auto& take : p.media->takes)
             used |= (kind == TrackKind::cam1 ? take.cam1AssetId : take.cam2AssetId).isNotEmpty();
         if (used) result.push_back(kind);

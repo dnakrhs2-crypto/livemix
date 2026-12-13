@@ -63,7 +63,7 @@ private:
     void globalFocusChanged(juce::Component*) override;
     void refresh(); void setTimeline(bool); void recordClicked(); void stopClicked(); void latestClicked();
     void promptMarker(); void dismissMarkerPrompt();
-    void projectMenu(); void newProjectDialog(); void chooseOpen(); void saveProject(); void saveTo(const juce::File&);
+    void projectMenu(); void newProjectDialog(); void chooseOpen(); void saveProject();
     void beforeSwitch(std::function<void()>); void showSettings(); void persistSettings(); void continueClose();
     void openProjectFile(const juce::File&, bool retry);
     void attachJournal();

@@ -1,5 +1,6 @@
 #pragma once
 #include "RecorderLookAndFeel.h"
+#include "TimelineView.logic.h"
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "app/RecorderSession.h"
 #include "export/ExportController.h"
@@ -11,7 +12,7 @@ namespace gocue::recorder
 class ExportDialog : public juce::Component, private juce::Timer
 {
 public:
-    ExportDialog(RecorderDocument&, RecorderSession&, juce::Button& exportButton,
+    ExportDialog(const TimelineEditController&, RecorderSession&, juce::Button& exportButton,
                  std::function<void(const juce::String&)> notice);
     ~ExportDialog() override;
     void show();
@@ -26,7 +27,9 @@ private:
     struct Preview;
     void timerCallback() override;
     void refreshSources();
+    void refreshRange();
     void refreshSelection();
+    void refreshPreviewButtons();
     void chooseFolder();
     void startExport(bool retry);
     void startPreview();
@@ -35,6 +38,7 @@ private:
     ExportController::Request request() const;
     AudioSourceMask selectedAudio(const ExportJob&, bool reference) const;
     void closeWindow();
+    const TimelineEditController& timeline;
     RecorderDocument& document;
     RecorderSession& session;
     juce::Button& exportButton;
@@ -45,7 +49,9 @@ private:
     std::function<void()> pendingRecording;
     bool recordingReserved = false, finalMode = false, restoreTimeline = false, updating = false, previewAttached = false;
     bool exportGateHeld = false; // session lifecycle "exporting": blocks updater shutdown/quiet checks while a job runs
-    bool showingSelectedRange = false;
+    bool showingSelectedRange = false, manualRange = false;
+    SampleRange timelineRange;
+    std::vector<Id> selectedClips;
     juce::String selectedStartText, selectedEndText;
     bool holdExportGate();
     void releaseExportGate();

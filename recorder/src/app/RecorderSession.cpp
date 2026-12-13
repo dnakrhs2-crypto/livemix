@@ -100,9 +100,14 @@ RecorderSession::~RecorderSession()
 void RecorderSession::setHosts(std::array<void*, 2> next) { hosts = next; }
 bool RecorderSession::configuring() const { return deviceWork.valid(); }
 bool RecorderSession::recording() const { return activeTake(take.state()); }
+bool RecorderSession::canSaveDocument() const
+{
+    // Playback preparation and export read their own snapshots.
+    return !configuring() && !recording() && take.state() != TakeController::State::finalizing
+        && !(lifecycle->snapshot() & (RecorderLifecycle::dubbing | RecorderLifecycle::recovering));
+}
 bool RecorderSession::busy() const
-{ return configuring() || recording() || take.state() == TakeController::State::finalizing || planWork.valid()
-    || (lifecycle->snapshot() & (RecorderLifecycle::exporting | RecorderLifecycle::dubbing | RecorderLifecycle::recovering)) != 0; }
+{ return !canSaveDocument() || planWork.valid() || (lifecycle->snapshot() & RecorderLifecycle::exporting) != 0; }
 bool RecorderSession::cameraReady(unsigned n) const
 { return !shuttingDown && lifecycle->acceptsCommands() && !configuring() && n < 2 && current.cameraEnabled[n]
     && cameras[n] && !cameras[n]->failed && cameras[n]->capture

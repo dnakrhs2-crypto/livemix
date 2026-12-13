@@ -703,6 +703,45 @@ int runShortcutExceptionTests()
         RecorderProject reloaded;
         require(RecorderSerializer::readCheckpoint(file, reloaded).wasOk() && reloaded.markers.size() == 1 && reloaded.markers[0].name == "saved-by-ctrl-s", "Ctrl+S did not write the edit to disk");
     });
+    suite.test("Project menu saves during export and Ctrl+S saves during playback preparation", []
+    {
+        recorder_audio_fixture::Fixture source(8000);
+        auto project = source.project;
+        project.tracks.erase(project.tracks.begin(), project.tracks.begin() + 2); // audio-only playback
+        MainFixture f;
+        const auto file = source.root.getChildFile("project.recorder");
+        require(f.document.adopt(project, file, {}).wasOk() && f.document.saveCheckpoint(file).wasOk(), "Audio project");
+        f.main.addToDesktop(juce::ComponentPeer::windowIsTemporary);
+        f.main.setVisible(true);
+        require(f.session.beginExclusive(RecorderLifecycle::exporting).wasOk(), "Start export activity");
+        Marker first; first.name = "menu";
+        require(f.document.addMarker(first).wasOk(), "Edit during export");
+        Access::refresh(f.main);
+        auto& button = Access::recordView(f.main).projectButton;
+        require(button.isEnabled(), "Project menu disabled during export");
+        button.onClick();
+        auto* menu = juce::Component::getCurrentlyModalComponent();
+        require(menu, "Missing project menu");
+        juce::AccessibilityHandler* save = nullptr;
+        for (auto* item : menu->getChildren())
+            if (auto* h = item->getAccessibilityHandler(); h && h->getTitle().startsWith(ko("저장 ("))) save = h;
+        require(save && save->getActions().invoke(juce::AccessibilityActionType::press), "Save menu item unavailable");
+        until([&] { pump(); return Access::filePending(f.main); });
+        until([&] { Access::tick(f.main); return !Access::filePending(f.main); });
+        RecorderProject saved;
+        require(f.session.busy() && !f.document.isDirty() && RecorderSerializer::readCheckpoint(file, saved).wasOk()
+                && saved.markers.size() == 1 && saved.markers[0].name == first.name, "Menu save must finish during export");
+        f.session.endExclusive(RecorderLifecycle::exporting);
+
+        Marker second; second.name = "preparing";
+        require(f.document.addMarker(second).wasOk(), "Edit before playback");
+        Access::openAudio(f.session); f.session.enterTimeline(true);
+        require(f.session.busy() && f.main.routeShortcut(juce::KeyPress('S', juce::ModifierKeys::ctrlModifier, 0), &f.main)
+                && Access::filePending(f.main), "Ctrl+S must submit while playback is being prepared");
+        until([&] { Access::tick(f.main); return !Access::filePending(f.main) && !f.session.busy(); });
+        require(f.session.showingPlayback() && !f.document.isDirty() && RecorderSerializer::readCheckpoint(file, saved).wasOk()
+                && saved.markers.size() == 2 && saved.markers[1].name == second.name, "Playback preparation and save must both finish");
+    });
     suite.test("A crashing test process exits with the exception code, reports the test and shows no dialog", []
     {
         const auto exe = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
