@@ -1,5 +1,6 @@
 #include "NvencEncoder.h"
 #include <algorithm>
+#include <bitset>
 #include <cstring>
 
 namespace gocue::recorder
@@ -35,17 +36,28 @@ NvencFramePool::NvencFramePool(int c, int w, int h) : limit(c), width(w), height
         ffCheckLocalized(av_frame_get_buffer(f.get(), 32), "인코딩 전용 화면 버퍼를 만들 수 없습니다.");
     }
 }
-bool NvencFramePool::copy(const VideoSurface& source, std::uint64_t clockRevision) noexcept
+unsigned NvencFramePool::occupied() const noexcept
 {
-    if (source.width != static_cast<unsigned>(width) || source.height != static_cast<unsigned>(height)
-        || source.nv12.size() != static_cast<size_t>(width) * height * 3 / 2) return false;
+    return static_cast<unsigned>(std::bitset<15>(owned.load()).count());
+}
+bool NvencFramePool::matches(const VideoSurface& source) const noexcept
+{
+    return source.width == static_cast<unsigned>(width) && source.height == static_cast<unsigned>(height)
+        && source.nv12.size() == static_cast<size_t>(width) * height * 3 / 2;
+}
+bool NvencFramePool::copy(const VideoSurface& source, std::uint64_t clockRevision, bool followsGap) noexcept
+{
+    if (!matches(source)) return false;
+    // Only this producer can claim a free slot. The consumer can only free
+    // more slots, and the same mask publishes ownership and occupancy.
+    const auto busy = owned.load(std::memory_order_acquire);
     for (int i = 0; i < limit; ++i)
     {
-        auto& state = owned[static_cast<size_t>(i)]; bool expected = false;
-        if (!state.compare_exchange_strong(expected, true, std::memory_order_acquire)) continue;
+        const auto bit = 1u << i;
+        if (busy & bit) continue;
         auto& f = *frames[static_cast<size_t>(i)];
         // Never call make_writable here: that could allocate an extra unbudgeted buffer.
-        if (!av_frame_is_writable(&f)) { state.store(false, std::memory_order_release); continue; }
+        if (!av_frame_is_writable(&f)) continue;
         for (int p = 0; p < 2; ++p)
         {
             const auto* src = source.nv12.data() + (p ? static_cast<size_t>(width) * height : 0);
@@ -54,7 +66,9 @@ bool NvencFramePool::copy(const VideoSurface& source, std::uint64_t clockRevisio
         }
         stamps[static_cast<size_t>(i)] = source.stamp;
         clockRevisions[static_cast<size_t>(i)] = clockRevision;
-        const auto count = occupancy.fetch_add(1) + 1;
+        signalGaps[static_cast<size_t>(i)] = followsGap;
+        const auto prior = owned.fetch_or(bit, std::memory_order_release);
+        const auto count = static_cast<unsigned>(std::bitset<15>(prior).count()) + 1;
         if (count > maximum.load()) maximum.store(count);
         if (queue.push(i)) return true;
         release(i); return false;
@@ -63,7 +77,7 @@ bool NvencFramePool::copy(const VideoSurface& source, std::uint64_t clockRevisio
 }
 void NvencFramePool::release(int slot) noexcept
 {
-    occupancy.fetch_sub(1); owned[static_cast<size_t>(slot)].store(false, std::memory_order_release);
+    owned.fetch_and(~(1u << slot), std::memory_order_release);
 }
 CodecPtr NvencEncoder::configuredContext(const NvencProfile& p)
 {

@@ -11,6 +11,7 @@
 #include "storage/IoHealth.h"
 #include "video/PreviewPresenter.h"
 #include <chrono>
+#include <future>
 #include <thread>
 #include <tuple>
 
@@ -50,6 +51,8 @@ struct ListeningPump : PlaybackProviderPump
 class CardEncoder
 {
 public:
+    inline static std::atomic<bool> pauseNext{false};
+    inline static std::shared_future<void> resume;
     explicit CardEncoder(const NvencProfile& profile) : fps(profile.fps) {}
     void open()
     {
@@ -69,6 +72,7 @@ public:
     const AVCodecContext& context() const { return *codec; }
     void submit(const AVFrame& swatch, Sample pts, const PacketSink& sink)
     {
+        if (pauseNext.load() && pauseNext.exchange(false)) resume.wait();
         const int y = swatch.data[0][0];
         if (y != luma)
         {
@@ -224,6 +228,7 @@ struct Recording : ProjectFolder
     std::vector<float> input, left, right;
     VideoSurface card;
     bool listening = false, heard = false, noSignal = false;
+    bool freeRunning = false;
     std::array<Sample, 2> claps{-1, -1}; // camera frame numbers
     Sample observedAtStart = -1;
     juce::var report;
@@ -283,7 +288,7 @@ struct Recording : ProjectFolder
             if (!session.cameraReady(i) || (noSignal && i == 0)) continue;
             // Pace the accelerated source against the production queues. Do
             // not turn a slow CI worker into a simulated USB or disk failure.
-            until([&]
+            if (!freeRunning) until([&]
             {
                 const auto q = take.cameraQueues(i);
                 return !q.surfaceCapacity || (q.surfaces < q.surfaceCapacity && q.videoPackets < fps && q.audioPackets < 96);
@@ -433,6 +438,12 @@ struct Recording : ProjectFolder
             std::cout << "  cam" << i + 1 << " video=" << video["mux"]["videoPackets"].toString()
                       << " AAC=" << video["mux"]["audioPackets"].toString()
                       << " repeats=" << video["cfr"]["repeated"].toString()
+                      << " captureLoss=" << video["cfr"]["captureLoss"]["missing"].toString()
+                      << " encodeLoss=" << video["cfr"]["encodeLoss"]["missing"].toString()
+                      << " surfaceOverflow=" << video["surfaceOverflow"].toString()
+                      << " referenceFailed=" << bool(report["cameras"][int(i)]["referenceFailed"])
+                      << " disconnected=" << bool(report["cameras"][int(i)]["disconnected"])
+                      << " videoFailed=" << bool(video["failed"])
                       << " encoder=" << video["error"].toString() << " mux=" << video["muxError"].toString() << '\n';
         }
         require(available(mic()) == t.logicalLength && t.logicalLength > 0, "Raw microphone incomplete");
@@ -590,6 +601,39 @@ void largeBuffer(int ioLatency)
                 "Input latency must not extend camera files past the confirmed stop");
 }
 
+void delayedEncoder()
+{
+    Recording f(1);
+    f.begin(); f.recordUntil(f.take.scheduledStart() + 3 * Fs);
+    // Keep the card and ASIO running for 1.5 seconds of device time while
+    // the real encode loop is blocked in submit. A camera cannot wait for it.
+    std::promise<void> resume;
+    until([&] { return f.take.cameraQueues(0).surfaces <= 2; }, "Camera did not settle before encoder pause");
+    CardEncoder::resume = resume.get_future().share();
+    CardEncoder::pauseNext = true;
+    f.recordUntil(f.position + Fs / f.fps);
+    until([] { return !CardEncoder::pauseNext.load(); }, "The encoder did not reach the stall");
+    f.freeRunning = true;
+    f.recordUntil(f.position + 3 * Fs / 2);
+    resume.set_value();
+    f.freeRunning = false;
+    f.claps[0] = f.frame + 2 * f.fps;
+    f.recordUntil(f.position + 4 * Fs);
+    f.stop();
+    const auto& cam = f.camera(0);
+    const auto video = f.report["cameras"][0]["video"];
+    require(cam.gaps.empty() && available(cam) == f.placed().logicalLength
+            && Sample(video["cfr"]["captureLoss"]["missing"]) == 0,
+            "Encoder backlog with continuous camera callbacks must not create a signal gap");
+    const auto dropped = Sample(video["surfaceOverflow"]);
+    require(dropped > 0 && Sample(video["cfr"]["encodeLoss"]["missing"]) == dropped
+            && f.placed().state == TakeState::partial, "Rejected frames must remain visible as encoder loss");
+    const auto flash = f.sampleAtFrame(f.claps[0]) - f.placed().N0;
+    const auto index = MediaIndex().openVideo(f.root.getChildFile(cam.relativePath), Fs);
+    require(std::abs(flashSample(*index, flash) - flash) <= Fs / f.fps,
+            "Fresh pictures must resume at the original time after an encoder stall");
+}
+
 void briefPause()
 {
     Recording f(1);
@@ -728,6 +772,7 @@ int runAudit1213T1vTests()
     using namespace audit1213::gocue::recorder;
     recorder_test::Suite tests;
     tests.test("audit1213 T1v-1: cam2 prefix after 24 minutes offline and retry", longDisconnect);
+    tests.test("Encoder delayed 1.5 seconds with continuous camera input", delayedEncoder);
     tests.test("audit1213 T1v-2: timeline claps one hour apart", clockDrift);
     tests.test("audit1213 T1v-3: next take after positionless ASIO overload", afterOverload);
     tests.test("audit1213 T1v-4: timeline recording at 8192 frames and 48 kHz", [] { largeBuffer(0); });

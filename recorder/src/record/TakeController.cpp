@@ -201,9 +201,22 @@ public:
     }
     void offer(const VideoSurface& frame) noexcept override
     {
-        if (ending.load() || videoEnded.load() || failedFlag.load()) return;
-        if (pool && !pool->copy(frame, clockRevisions.load())) { overflow.fetch_add(1); sourceFailed(available.load()); }
-        else gotFrame = true;
+        if (ending.load() || videoEnded.load() || failedFlag.load() || !pool) return;
+        // Measure input continuity before the bounded encoder pool. Rejected
+        // pictures still prove the capture board was delivering frames.
+        if (frame.stamp.frame && frame.stamp.callback > 0)
+        {
+            const auto previous = lastReceipt.exchange(frame.stamp.callback);
+            if (previous && frame.stamp.callback - previous > qpcFrequency()) pendingSignalGap = true;
+        }
+        if (!pool->copy(frame, clockRevisions.load(), pendingSignalGap))
+        {
+            ++overflow;
+            if (!pool->matches(frame)) sourceFailed(available.load());
+            return;
+        }
+        pendingSignalGap = false;
+        gotFrame = true;
     }
     void audioPacket(const AVPacket& p) override
     {
@@ -229,6 +242,9 @@ public:
     {
         if (encoderWorker.joinable()) encoderWorker.join();
         if (muxWorker.joinable()) muxWorker.join();
+        // A real surface loss remains partial, but only after all later
+        // pictures and their reference audio have been accepted and drained.
+        if (overflow.load()) failedFlag = true;
     }
     bool failed() const noexcept override { return failedFlag.load(); }
     bool storageFailed() const noexcept override { return muxFailed.load(); }
@@ -299,6 +315,8 @@ private:
     std::int64_t cameraLatency = 0;
     std::uint64_t masterEpoch = 0;
     std::atomic<std::uint64_t> clockRevisions{0};
+    std::atomic<std::int64_t> lastReceipt{0};
+    bool pendingSignalGap = false; // single capture producer, until the next successful copy
     std::uint64_t observedClockRevision = 0, reanchors = 0; // encoder worker only
     struct SignalGap { Sample start; std::optional<Sample> end; };
     std::vector<SignalGap> signalGaps; // written by the encoder, read only after finish()
@@ -448,7 +466,7 @@ private:
                 invalidReanchorFrames = 0;
                 // The returning frame can reach the pool before the worker
                 // observes the timeout. Its PTS may have restarted as well.
-                if (mapping && lastCallback && stamp.callback - lastCallback > qpcFrequency()) beginGap();
+                if (mapping && lastCallback && pool->afterSignalGap(slot)) beginGap();
                 if (revision != observedClockRevision || signalLost())
                 {
                     if (!cameraClock->reanchor(stamp)) return false;
@@ -523,10 +541,19 @@ private:
                 auto length = stopping ? finalLength.load() : std::max<Sample>(0, acceptedLength());
                 // Keep the MP4 grid and AAC moving through a confirmed outage.
                 // Its held pictures are excluded by the asset's source ranges.
-                if (sourceFailure.load() < 0 && length - lastInput > Fs)
+                if (sourceFailure.load() < 0 && length - lastInput > Fs && !signalLost())
                 {
-                    beginGap();
-                    if (preroll >= 0) queuePreroll();
+                    // An encoder backlog can place the last mapped frame far
+                    // behind the board. At Stop exclude time spent draining.
+                    const auto receipt = lastReceipt.load();
+                    const bool silent = stopping
+                        ? receipt <= lastCallback || length - rescaleRound(mapper->now(receipt), Fs, 10000000) > Fs
+                        : qpcNow() - receipt > qpcFrequency();
+                    if (silent)
+                    {
+                        beginGap();
+                        if (preroll >= 0) queuePreroll();
+                    }
                 }
                 const auto failure = sourceFailure.load();
                 const bool drain = stopping || failure >= 0;
