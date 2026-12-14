@@ -1,4 +1,5 @@
 #include "../livemix/src/ui/MainComponent.h"
+#include "../livemix/src/ui/studio/StudioKeys.h"
 #include "../livemix/src/ui/studio/StudioTimeline.h"
 #include "../livemix/src/ui/studio/StudioWindow.h"
 #include "studio/StudioController.h"
@@ -71,6 +72,18 @@ public:
         expect (c.isRecording() && c.getPlayhead() >= 5 * returnRate);
         c.stop();
         expect (! c.isRecording());
+
+        beginTest ("Enter cannot be 레코딩 녹음 시작, and one stored by an older version records with R");
+        expect (windowUsesKey (enter));
+        expect (! windowUsesKey (juce::KeyPress (juce::KeyPress::returnKey, juce::ModifierKeys::shiftModifier, 0)));
+        settings.setStudioRecordHotkey ("return");
+        expectEquals (settings.getStudioRecordHotkey(), juce::String ("R"));
+        c.setPlayhead (5 * returnRate);
+        expect (c.getSession().findTrack (mic) != nullptr && c.getSession().findTrack (mic)->recArm);
+        expect (content.keyPressed (enter));   // the ● is still on: Enter goes to the start, no take
+        expect (! c.isRecording());
+        expectEquals (c.getPlayhead(), (Frames) 0);
+        settings.setStudioRecordHotkey ("R");
     }
 };
 

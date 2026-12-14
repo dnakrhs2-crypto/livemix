@@ -309,7 +309,12 @@ juce::String LiveMixSettings::getMicAllMuteHotkey() const { return settings->get
 void LiveMixSettings::setMicAllMuteHotkey (const juce::String& description) { settings->setValue (Keys::micAllMuteHotkey, description.trim()); }
 juce::String LiveMixSettings::getFxAllMuteHotkey() const { return settings->getValue (Keys::fxAllMuteHotkey); }
 void LiveMixSettings::setFxAllMuteHotkey (const juce::String& description) { settings->setValue (Keys::fxAllMuteHotkey, description.trim()); }
-juce::String LiveMixSettings::getStudioRecordHotkey() const { return settings->getValue (Keys::studioRecordHotkey, "R"); }
+juce::String LiveMixSettings::getStudioRecordHotkey() const
+{
+    // Enter is the 레코딩 window's own key since 0.32.0 (to the start, gom 2026-12-14): one stored before records with R
+    const auto stored = settings->getValue (Keys::studioRecordHotkey, "R");
+    return stored.trim().equalsIgnoreCase ("return") ? juce::String ("R") : stored;
+}
 void LiveMixSettings::setStudioRecordHotkey (const juce::String& description) { settings->setValue (Keys::studioRecordHotkey, description.trim()); }
 
 juce::String LiveMixSettings::getPluginGroupHotkey (int group) const

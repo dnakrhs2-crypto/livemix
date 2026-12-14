@@ -812,7 +812,9 @@ void StudioWindow::loadSession (juce::Component* over)
 
 void StudioWindow::openFromCommandLine (const juce::File& file, juce::Component* over)
 {
-    if (controller->isRecording() || controller->getOpenedFile() == file)
+    // The same session open in the window stays as it is (unsaved edits, the cursor). Closed, it is read again: a newer
+    // copy may be over the file since, and a session opens with every ● off (gom 2026-12-10).
+    if (controller->isRecording() || (isVisible() && controller->getOpenedFile() == file))
     {
         open (over);
         return;

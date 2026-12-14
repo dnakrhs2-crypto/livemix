@@ -129,6 +129,24 @@ public:
         expect (question == juce::Component::getCurrentlyModalComponent() && ! c.hasFile());
         question->exitModalState (2);   // discard the unsaved session
         expect (waitForFile (first) && doc.getFile() == named);
+
+        beginTest ("with the window closed the same file is read again: a newer copy shows and every ● is off");
+        c.setRecArm (mic, true);
+        expect (c.getSession().findTrack (mic) != nullptr && c.getSession().findTrack (mic)->recArm);
+        window.closeButtonPressed();   // a session with its file saves itself on the way out
+        i18nshots::dispatch();
+        expect (! window.isVisible() && ! c.isDirty());
+        Session newer;
+        expect (SessionFile::load (first, newer).wasOk() && newer.findTrack (mic) != nullptr);
+        if (newer.findTrack (mic) == nullptr) return;
+        const bool muted = ! newer.findTrack (mic)->mute;
+        newer.findTrack (mic)->mute = muted;   // a newer copy over the same file, e.g. edited on another PC
+        expect (SessionFile::save (newer, first).wasOk());
+        const auto generation = c.getSessionGeneration();
+        main.openFromCommandLine (quoted (first));
+        expect (waitForFile (first) && c.getSessionGeneration() != generation && ! c.isDirty());
+        const auto* track = c.getSession().findTrack (mic);
+        expect (track != nullptr && track->mute == muted && ! track->recArm);
     }
 };
 
