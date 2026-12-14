@@ -27,7 +27,7 @@ namespace SettingsDialog
         again.
         'onMonitorButtonChanged': the '모니터링 끄기' tick changed (saved already; unticked also saved the monitor back
         on) - the app shows or hides the top bar's switch and applies the monitor state.
-        'onChannelAddLockChanged': the '채널 추가 잠금' tick changed (saved already) - the app locks or frees its two
+        'onChannelAddLockChanged': the '채널 추가 버튼 잠금' tick changed (saved already) - the app locks or frees its two
         add-channel buttons. */
     void show (MixEngine& engine, LiveMixSettings& settings, juce::Component* centreAround, std::function<void()> onDeviceChanged,
                std::function<void()> onHotkeysChanged, std::function<void (bool capturing)> onHotkeyCapture,

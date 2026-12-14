@@ -486,7 +486,8 @@ def build_on_roomc(preset, skip_tests, working):
             sys.exit("roomc test gate failed (exit %s) - see the output above" % code)
     fetch_roomc_release(rbuild)
     if not skip_tests:
-        web_join_gate()
+        with heavy_slot("release web gate " + APP["name"]):   # live audio on this PC: no build alongside
+            web_join_gate()
 
 
 def fetch_roomc_release(rbuild):
@@ -530,7 +531,9 @@ def build(preset, skip_tests, gate_idle=GATE_IDLE_S, gate_idle_max_min=GATE_IDLE
         # Enqueue / LiveMix build does not make (2026-09-14: the 0.10.2 release stopped on 41 "Not Run" Recorder tests)
         with heavy_slot("release test gate " + APP["name"]):
             run(["ctest", "--preset", preset + "-release", "-R", scope.ctest_filter])
-        web_join_gate()
+            # still holding the slot: the web gate measures live audio, and a build waiting for the slot started the
+            # moment ctest ended and starved it (2026-12-14 LiveMix 0.32.0: 55 dropouts in 6 s, gate failed)
+            web_join_gate()
 
 
 def stage_obs_plugin(source_dir):

@@ -216,7 +216,7 @@ namespace
                 if (onMonitorButtonChanged) onMonitorButtonChanged();
             });
             channelAddLock.setComponentID ("channel-add-lock");
-            toggle (channelAddLock, tr ("채널 추가 잠금"), settings.getChannelAddLock(), [this] (bool on)
+            toggle (channelAddLock, tr ("채널 추가 버튼 잠금"), settings.getChannelAddLock(), [this] (bool on)
             {
                 settings.setChannelAddLock (on);
                 if (onChannelAddLockChanged) onChannelAddLockChanged();

@@ -77,8 +77,21 @@ class BuildOnRoomcTests(unittest.TestCase):
                 return codes.pop(0)
 
         saved_module, saved_fetch, saved_app = sys.modules.get("rbuild"), release.fetch_roomc_release, release.APP
-        saved_gate = release.web_join_gate
+        saved_gate, saved_slot = release.web_join_gate, release.heavy_slot
+
+        class Slot:
+            def __init__(self, what):
+                self.what = what
+
+            def __enter__(self):
+                calls.append(("slot", self.what))
+
+            def __exit__(self, *exc):
+                calls.append("free")
+                return False
+
         sys.modules["rbuild"] = FakeRbuild
+        release.heavy_slot = Slot
         release.fetch_roomc_release = lambda rbuild: calls.append("fetch")
         release.web_join_gate = lambda: calls.append("web gate") if web_ok else sys.exit("web join gate failed")
         release.APP = release.APPS["livemix"]
@@ -86,6 +99,7 @@ class BuildOnRoomcTests(unittest.TestCase):
             release.build_on_roomc("local", skip_tests, True)
         finally:
             release.fetch_roomc_release, release.APP, release.web_join_gate = saved_fetch, saved_app, saved_gate
+            release.heavy_slot = saved_slot
             if saved_module is None:
                 sys.modules.pop("rbuild")
             else:
@@ -94,7 +108,8 @@ class BuildOnRoomcTests(unittest.TestCase):
 
     def test_build_then_exclusive_gate_then_fetch_then_web_join(self):
         self.assertEqual(self.run_build(False, [0, 0]),
-                         [("sync", True), ("run", False, False, False), ("run", True, True, False), "fetch", "web gate"])
+                         [("sync", True), ("run", False, False, False), ("run", True, True, False), "fetch",
+                          ("slot", "release web gate LiveMix"), "web gate", "free"])
 
     def test_skip_tests_builds_and_fetches_without_a_gate(self):
         self.assertEqual(self.run_build(True, [0]), [("sync", True), ("run", False, False, False), "fetch"])
