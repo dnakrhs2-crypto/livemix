@@ -142,9 +142,9 @@ public:
         const bool muted = ! newer.findTrack (mic)->mute;
         newer.findTrack (mic)->mute = muted;   // a newer copy over the same file, e.g. edited on another PC
         expect (SessionFile::save (newer, first).wasOk());
-        const auto generation = c.getSessionGeneration();
+        const auto closedGeneration = c.getSessionGeneration();
         main.openFromCommandLine (quoted (first));
-        expect (waitForFile (first) && c.getSessionGeneration() != generation && ! c.isDirty());
+        expect (waitForFile (first) && c.getSessionGeneration() != closedGeneration && ! c.isDirty());
         const auto* track = c.getSession().findTrack (mic);
         expect (track != nullptr && track->mute == muted && ! track->recArm);
     }
