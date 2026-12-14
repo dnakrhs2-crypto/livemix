@@ -60,7 +60,7 @@ public:
     bool saveSession();          // to the current file, or "save as" without one
     /** The save dialog; 'then (saved)' runs when it is over (false: cancelled or failed). */
     void saveSessionAs (std::function<void (bool saved)> then = nullptr);
-    /** Opens a session file named on the command line. True when one was named (opened, or refused with a notice). */
+    /** Opens the named mix and recording. Only a named .livemix suppresses restoring the last mix at startup. */
     bool openFromCommandLine (const juce::String& commandLine);
     /** Saves a dirty session that has a file (quitting, and right before a backup). True when nothing is lost:
         nothing to save, or saved. There is no timed autosave: a session is set up once and saved by hand. */
@@ -201,6 +201,7 @@ private:
     void reopenIfStopped (const juce::String& name);
     void deviceChosen();   // the operator picked a device / buffer: the session remembers it
     void loadSession (const juce::File& file);
+    void openPendingCommandLineFiles();
     juce::String titleForChainOwner() const;
     void retitleOpenEditors();
     void askRemoveAux (const juce::Uuid& id);   // the aux card's menu: confirm, then its mics take the device input
@@ -265,7 +266,7 @@ private:
     juce::String latencyNote;   // a plugin with latency in a mic chain
     bool sessionNoteIsError = false, startupNoteIsError = false, startupNoteIsSafeMode = false;
     int ticksUntilLatencyCheck = 0;
-    juce::File pendingCommandLineFile;   // a session named while a question was open: opened once the question is answered
+    juce::File pendingCommandLineFile, pendingRecordingFile;
     juce::StringArray inputNames, outputNames;
     juce::String statusText;
     double statusUntilMs = 0.0;

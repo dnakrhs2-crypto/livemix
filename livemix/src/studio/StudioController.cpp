@@ -175,11 +175,11 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
         opened = session;
         if (open) startTimer (backupIntervalMs);
     }
-    void reset (Session next, const juce::File& path, bool recovered = false)
+    void reset (Session next, const juce::File& path, const juce::File& backup = {})
     {
         owner.cancelImport();
         session = std::move (next);
-        restored = recovered;
+        backupFile = backup;
         working = {};
         gesture.reset();
         history.clear();
@@ -256,9 +256,9 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
     Clipboard clipboard;
     History history;
     std::optional<Session> gesture;
-    juce::File file, working;
+    juce::File file, backupFile, working;
     juce::File exportFolder;   // where an export of this session went, when not the session's own folder
-    bool open = false, restored = false, transportStarted = false, takeStarted = false;
+    bool open = false, transportStarted = false, takeStarted = false;
     Frames origin = 0;
     std::shared_ptr<int> lifetime = std::make_shared<int> (0);
     std::thread exporter;
@@ -308,10 +308,11 @@ void StudioController::setPlayhead (Frames at)
     impl->changed();
 }
 juce::File StudioController::getFile() const { return impl->file; }
+juce::File StudioController::getOpenedFile() const { return isFromBackup() ? impl->backupFile : impl->file; }
 bool StudioController::hasFile() const noexcept { return impl->file != juce::File(); }
 juce::String StudioController::getDisplayName() const { return hasFile() ? impl->file.getFileNameWithoutExtension() : tr ("새 세션"); }
 bool StudioController::isDirty() const noexcept { return isRecording() || ! sameContents (impl->session, impl->saved); }
-bool StudioController::isFromBackup() const noexcept { return impl->restored; }
+bool StudioController::isFromBackup() const noexcept { return impl->backupFile != juce::File(); }
 void StudioController::newSession() { stop(); impl->reset ({}, {}); }
 juce::File StudioController::getSessionChooserDirectory() const
 {
@@ -356,7 +357,7 @@ juce::Result StudioController::open (const juce::File& file)
     Session next;
     juce::File original;
     auto result = SessionFile::load (file, next, &original);
-    if (result.wasOk()) { stop(); impl->reset (std::move (next), original, original != file); }
+    if (result.wasOk()) { stop(); impl->reset (std::move (next), original, original != file ? file : juce::File()); }
     return result;
 }
 juce::Result StudioController::save()
@@ -408,7 +409,7 @@ juce::Result StudioController::saveAs (const juce::File& file)
         if (file.getParentDirectory() != impl->file.getParentDirectory()) impl->exportFolder = juce::File();
         impl->rememberFile (file);
     }
-    impl->restored = false;
+    impl->backupFile = {};
     impl->saved = impl->session;
     if (move && changeFolder)
     {

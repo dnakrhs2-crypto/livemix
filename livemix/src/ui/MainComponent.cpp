@@ -1191,13 +1191,7 @@ void MainComponent::timerCallback()
         }
     }
 
-    // a session named on the command line while a question was open: now that it is answered
-    if (pendingCommandLineFile != juce::File() && juce::Component::getCurrentlyModalComponent() == nullptr)
-    {
-        const auto file = pendingCommandLineFile;
-        pendingCommandLineFile = juce::File();
-        openSession (file);
-    }
+    openPendingCommandLineFiles();
 }
 
 bool MainComponent::saveIfDirty()
@@ -1841,24 +1835,35 @@ void MainComponent::saveSessionAs (std::function<void (bool)> then)
 bool MainComponent::openFromCommandLine (const juce::String& commandLine)
 {
     const juce::ArgumentList args ("LiveMix", commandLine);
-
+    bool mixNamed = false, recordingNamed = false;
     for (const auto& arg : args.arguments)
     {
         const auto file = arg.resolveAsFile();
-
-        if (! file.hasFileExtension (MixSession::fileExtension))
-            continue;
-
-        // a missing file is still the named session: its "파일이 없습니다" notice shows instead of a silent fallback
-        if (juce::Component::getCurrentlyModalComponent() != nullptr)
-            pendingCommandLineFile = file;   // a question (rename, save?) is open: answered first, then the file (timer)
-        else
-            openSession (file);
-
-        return true;
+        if (! mixNamed && file.hasFileExtension (MixSession::fileExtension))
+        {
+            pendingCommandLineFile = file;
+            mixNamed = true;   // even a missing mix keeps its notice instead of silently restoring the last one
+        }
+        else if (! recordingNamed && file.hasFileExtension (studio::Session::fileExtension))
+        {
+            pendingRecordingFile = file;
+            recordingNamed = true;
+        }
     }
 
-    return false;
+    openPendingCommandLineFiles();
+    return mixNamed;
+}
+
+void MainComponent::openPendingCommandLineFiles()
+{
+    if (pendingCommandLineFile != juce::File() && juce::Component::getCurrentlyModalComponent() == nullptr)
+        openSession (std::exchange (pendingCommandLineFile, {}));
+
+    // On startup the recording tracks need the restored (or default) mix. The timer also retries after a save question.
+    if (pendingRecordingFile != juce::File() && document.hasAppliedGraph()
+        && juce::Component::getCurrentlyModalComponent() == nullptr)
+        getStudioWindow().openFromCommandLine (std::exchange (pendingRecordingFile, {}), this);
 }
 
 juce::StringArray MainComponent::getMenuBarNames()

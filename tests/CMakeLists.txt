@@ -40,6 +40,7 @@ endif()
 target_sources(EnqueueTests PRIVATE
     TestMain.cpp
     LiveMixStudioTests.cpp
+    LiveMixStudioCommandLineTests.cpp
     LiveMixStudioTimelineTests.cpp
     Audit1212L3Tests.cpp
     LiveMixLocalisationTests.cpp

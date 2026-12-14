@@ -530,27 +530,34 @@ private:
                 if (safe->owner.isVisible()) safe->owner.open (parent);
                 return;
             }
-            const auto use = [safe, parent, file]
-            {
-                if (safe == nullptr)
-                    return;
-                const auto result = safe->controller.open (file);
-                if (result.failed())
-                {
-                    safe->sessionOpenFailed (result, parent);
-                    return;
-                }
-                safe->timeline.setScrollY (0);
-                safe->owner.open (parent);
-                safe->refresh();
-                safe->timeline.revealPlayhead();
-            };
-            if (safe->owner.isVisible()) safe->withSessionSecured (use);
-            else use();
+            safe->openSelectedSession (file, parent);
         });
     }
 
 public:
+    void openSelectedSession (const juce::File& file, juce::Component* over)
+    {
+        juce::Component::SafePointer<Content> safe (this);
+        juce::Component::SafePointer<juce::Component> parent (over);
+        const auto use = [safe, parent, file]
+        {
+            if (safe == nullptr)
+                return;
+            const auto result = safe->controller.open (file);
+            if (result.failed())
+            {
+                safe->sessionOpenFailed (result, parent);
+                return;
+            }
+            safe->timeline.setScrollY (0);
+            safe->owner.open (parent);
+            safe->refresh();
+            safe->timeline.revealPlayhead();
+        };
+        if (owner.isVisible()) withSessionSecured (use);
+        else use();
+    }
+
     /** 불러오기 (gom 2026-12-10 "기존꺼 불러오려면 세션폴더를 또지정해야됨"): the open dialog where the last session is,
         the newest session there picked already - 열기 (Enter) goes on with it. */
     void loadSession (juce::Component* over)
@@ -790,6 +797,18 @@ void StudioWindow::chooseSessionFolder (juce::Component* over)
 void StudioWindow::loadSession (juce::Component* over)
 {
     content->loadSession (over);
+}
+
+void StudioWindow::openFromCommandLine (const juce::File& file, juce::Component* over)
+{
+    if (controller->isRecording() || controller->getOpenedFile() == file)
+    {
+        open (over);
+        return;
+    }
+    if (isVisible())
+        toFront (true);   // a save question or an open failure in the toolbar must be seen over the main window
+    content->openSelectedSession (file, over);
 }
 
 void StudioWindow::pickPlaybackMonitor (int first)
