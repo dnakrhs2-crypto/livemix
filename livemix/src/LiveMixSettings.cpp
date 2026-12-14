@@ -30,6 +30,7 @@ namespace Keys
     constexpr const char* sendTransportToPlugins = "sendTransportToPlugins";
     constexpr const char* monitorOffButton = "monitorOffButton";
     constexpr const char* monitorOff = "monitorOff";
+    constexpr const char* channelAddLock = "channelAddLock";
     constexpr const char* externalControlEnabled = "externalControlEnabled";
     constexpr const char* collabNick = "collabNick";
     constexpr const char* collabPort = "collabPort";
@@ -181,6 +182,8 @@ bool LiveMixSettings::getMonitorOffButton() const { return settings->getBoolValu
 void LiveMixSettings::setMonitorOffButton (bool on) { settings->setValue (Keys::monitorOffButton, on); }
 bool LiveMixSettings::getMonitorOff() const { return settings->getBoolValue (Keys::monitorOff, false); }
 void LiveMixSettings::setMonitorOff (bool on) { settings->setValue (Keys::monitorOff, on); }
+bool LiveMixSettings::getChannelAddLock() const { return settings->getBoolValue (Keys::channelAddLock, false); }
+void LiveMixSettings::setChannelAddLock (bool on) { settings->setValue (Keys::channelAddLock, on); }
 
 bool LiveMixSettings::getExternalControlEnabled() const { return settings->getBoolValue (Keys::externalControlEnabled, false); }
 void LiveMixSettings::setExternalControlEnabled (bool on) { settings->setValue (Keys::externalControlEnabled, on); }
@@ -306,7 +309,12 @@ juce::String LiveMixSettings::getMicAllMuteHotkey() const { return settings->get
 void LiveMixSettings::setMicAllMuteHotkey (const juce::String& description) { settings->setValue (Keys::micAllMuteHotkey, description.trim()); }
 juce::String LiveMixSettings::getFxAllMuteHotkey() const { return settings->getValue (Keys::fxAllMuteHotkey); }
 void LiveMixSettings::setFxAllMuteHotkey (const juce::String& description) { settings->setValue (Keys::fxAllMuteHotkey, description.trim()); }
-juce::String LiveMixSettings::getStudioRecordHotkey() const { return settings->getValue (Keys::studioRecordHotkey, "R"); }
+juce::String LiveMixSettings::getStudioRecordHotkey() const
+{
+    // Enter is the 레코딩 window's own key since 0.32.0 (to the start, gom 2026-12-14): one stored before records with R
+    const auto stored = settings->getValue (Keys::studioRecordHotkey, "R");
+    return stored.trim().equalsIgnoreCase ("return") ? juce::String ("R") : stored;
+}
 void LiveMixSettings::setStudioRecordHotkey (const juce::String& description) { settings->setValue (Keys::studioRecordHotkey, description.trim()); }
 
 juce::String LiveMixSettings::getPluginGroupHotkey (int group) const

@@ -51,6 +51,8 @@ public:
     void chooseSessionFolder (juce::Component* over);
     /** 불러오기: the open dialog in the last session's folder with the newest session there picked. */
     void loadSession (juce::Component* over);
+    /** A double-click supplies the file. Keep the current edit in place for the same file or during a take. */
+    void openFromCommandLine (const juce::File& file, juce::Component* over);
 
     /** The close button: a take running stops, then a session with unsaved changes is secured as for 새 세션 (a
         file: saved; never saved: 저장 / 저장 안 함 / 취소). 취소 keeps the window open. 저장 안 함 drops the changes

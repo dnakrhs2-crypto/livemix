@@ -94,6 +94,11 @@ Root: HKA; Subkey: "Software\Classes\.livemix"; ValueType: string; ValueName: ""
 Root: HKA; Subkey: "Software\Classes\LiveMix.Session"; ValueType: string; ValueName: ""; ValueData: "LiveMix Session"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\LiveMix.Session\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe},0"
 Root: HKA; Subkey: "Software\Classes\LiveMix.Session\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.lmrec"; ValueType: string; ValueName: ""; ValueData: "LiveMix.RecordingSession"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\.lmrec\OpenWithProgids"; ValueType: string; ValueName: "LiveMix.RecordingSession"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\LiveMix.RecordingSession"; ValueType: string; ValueName: ""; ValueData: "LiveMix Recording Session"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\LiveMix.RecordingSession\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe},0"
+Root: HKA; Subkey: "Software\Classes\LiveMix.RecordingSession\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
 
 [Run]
 Filename: "{app}\{#AppExe}"; Parameters: "--register-bundled-plugins"; Flags: runhidden waituntilterminated; Tasks: gplugins

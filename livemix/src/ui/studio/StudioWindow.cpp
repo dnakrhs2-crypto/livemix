@@ -272,6 +272,17 @@ public:
             if (! controller.isRecording()) record();
             return true;
         }
+        // Enter: to the start of the timeline (gom 2026-12-14). Playback stops there; a take runs on.
+        if (key == Key (Key::returnKey))
+        {
+            if (! controller.isRecording())
+            {
+                if (controller.isPlaying()) togglePlay();
+                controller.setPlayhead (0);
+                timeline.revealPlayhead();
+            }
+            return true;
+        }
         // the view: G / H along the time (gom 2026-12-09), Ctrl+Alt+[ / ] the waveforms' height (Pro Tools' keys)
         if (key == Key ('g', 0, 0)) { timeline.zoom (0.5); return true; }
         if (key == Key ('h', 0, 0)) { timeline.zoom (2.0); return true; }
@@ -530,27 +541,34 @@ private:
                 if (safe->owner.isVisible()) safe->owner.open (parent);
                 return;
             }
-            const auto use = [safe, parent, file]
-            {
-                if (safe == nullptr)
-                    return;
-                const auto result = safe->controller.open (file);
-                if (result.failed())
-                {
-                    safe->sessionOpenFailed (result, parent);
-                    return;
-                }
-                safe->timeline.setScrollY (0);
-                safe->owner.open (parent);
-                safe->refresh();
-                safe->timeline.revealPlayhead();
-            };
-            if (safe->owner.isVisible()) safe->withSessionSecured (use);
-            else use();
+            safe->openSelectedSession (file, parent);
         });
     }
 
 public:
+    void openSelectedSession (const juce::File& file, juce::Component* over)
+    {
+        juce::Component::SafePointer<Content> safe (this);
+        juce::Component::SafePointer<juce::Component> parent (over);
+        const auto use = [safe, parent, file]
+        {
+            if (safe == nullptr)
+                return;
+            const auto result = safe->controller.open (file);
+            if (result.failed())
+            {
+                safe->sessionOpenFailed (result, parent);
+                return;
+            }
+            safe->timeline.setScrollY (0);
+            safe->owner.open (parent);
+            safe->refresh();
+            safe->timeline.revealPlayhead();
+        };
+        if (owner.isVisible()) withSessionSecured (use);
+        else use();
+    }
+
     /** 불러오기 (gom 2026-12-10 "기존꺼 불러오려면 세션폴더를 또지정해야됨"): the open dialog where the last session is,
         the newest session there picked already - 열기 (Enter) goes on with it. */
     void loadSession (juce::Component* over)
@@ -790,6 +808,20 @@ void StudioWindow::chooseSessionFolder (juce::Component* over)
 void StudioWindow::loadSession (juce::Component* over)
 {
     content->loadSession (over);
+}
+
+void StudioWindow::openFromCommandLine (const juce::File& file, juce::Component* over)
+{
+    // The same session open in the window stays as it is (unsaved edits, the cursor). Closed, it is read again: a newer
+    // copy may be over the file since, and a session opens with every ● off (gom 2026-12-10).
+    if (controller->isRecording() || (isVisible() && controller->getOpenedFile() == file))
+    {
+        open (over);
+        return;
+    }
+    if (isVisible())
+        toFront (true);   // a save question or an open failure in the toolbar must be seen over the main window
+    content->openSelectedSession (file, over);
 }
 
 void StudioWindow::pickPlaybackMonitor (int first)

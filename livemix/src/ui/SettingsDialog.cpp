@@ -53,12 +53,13 @@ namespace
                          std::function<void (bool)> hotkeyCapture, std::function<ControlServer::Status()> controlStatus,
                          std::function<void (bool)> controlEnabled, SettingsDialog::AcceptedFormatsQuery acceptedFormats,
                          std::function<void()> openFailed, SettingsDialog::TrackList tracks, std::function<void()> restart,
-                         std::function<void()> monitorButtonChanged, std::function<void()> trayChanged)
+                         std::function<void()> monitorButtonChanged, std::function<void()> trayChanged,
+                         std::function<void()> channelAddLockChanged)
             : engine (e), settings (s), onDeviceChanged (std::move (deviceChanged)), onOpenFailed (std::move (openFailed)),
               onHotkeysChanged (std::move (hotkeysChanged)), onHotkeyCapture (std::move (hotkeyCapture)),
               getControlStatus (std::move (controlStatus)), onControlEnabled (std::move (controlEnabled)),
               getAcceptedFormats (std::move (acceptedFormats)), getTracks (std::move (tracks)), onRestart (std::move (restart)),
-              onMonitorButtonChanged (std::move (monitorButtonChanged))
+              onMonitorButtonChanged (std::move (monitorButtonChanged)), onChannelAddLockChanged (std::move (channelAddLockChanged))
         {
             // first, as in OBS: found without reading the language the app runs in (each name in its own language)
             styleCaption (languageCaption, tr ("언어 (Language)"));
@@ -213,6 +214,12 @@ namespace
                 if (! on)
                     settings.setMonitorOff (false);   // the switch goes away: the monitor comes back, never silent unseen
                 if (onMonitorButtonChanged) onMonitorButtonChanged();
+            });
+            channelAddLock.setComponentID ("channel-add-lock");
+            toggle (channelAddLock, tr ("채널 추가 잠금"), settings.getChannelAddLock(), [this] (bool on)
+            {
+                settings.setChannelAddLock (on);
+                if (onChannelAddLockChanged) onChannelAddLockChanged();
             });
 
             styleCaption (recordingCaption, tr ("레코딩"));   // the recording window's own key, above the global ones
@@ -692,7 +699,7 @@ namespace
                 reasonHeight += row->reason->heightForWidth (560 - 40);
             // every hotkey row is 36 (30 + 6): the fixed ones (the mute switches, the window, the plugin groups) and
             // the session's mics / FX - counted, so a new row cannot squeeze the last note (온라인 백업) again
-            setSize (560, 740 + 28 + 28 - 160 + 30 + (int) (fixedRows.size() + trackRows.size()) * 36 + deviceHeight + reasonHeight
+            setSize (560, 740 + 28 + 28 + 28 - 160 + 30 + (int) (fixedRows.size() + trackRows.size()) * 36 + deviceHeight + reasonHeight
                               + hotkeyNoteHeight() - 90 + languageHeight);   // 30: the 레코딩 caption and the gap after its row
         }
 
@@ -780,6 +787,7 @@ namespace
             skipWhenOff.setBounds (area.removeFromTop (28));
             sendTransport.setBounds (area.removeFromTop (28));
             monitorOffButton.setBounds (area.removeFromTop (28));
+            channelAddLock.setBounds (area.removeFromTop (28));
             area.removeFromTop (16);
 
             int labelWidth = 0;
@@ -863,6 +871,7 @@ namespace
         SettingsDialog::TrackList getTracks;
         std::function<void()> onRestart;
         std::function<void()> onMonitorButtonChanged;
+        std::function<void()> onChannelAddLockChanged;
         static constexpr int languageHeight = 20 + 30 + 16;   // its caption and list, then a section's gap
         juce::StringArray types, names, outputNames;
         juce::String shownType;
@@ -1077,7 +1086,8 @@ namespace
         RepickComboBox typeCombo, deviceCombo, outputCombo, rateCombo, bufferCombo, bitDepthCombo;
         juce::ComboBox languageCombo;
         juce::TextButton panelButton, soundSettingsButton;
-        juce::ToggleButton minimiseToTray, closeAsk, closeToTray, startWithWindows, skipWhenOff, sendTransport, monitorOffButton, externalControl;
+        juce::ToggleButton minimiseToTray, closeAsk, closeToTray, startWithWindows, skipWhenOff, sendTransport, monitorOffButton, channelAddLock,
+                           externalControl;
         bool refreshing = false;
         int syncedChoiceId = 0;   // the bit-depth choice the combo was last synced to from the running device
     };
@@ -1136,7 +1146,8 @@ void SettingsDialog::show (MixEngine& engine, LiveMixSettings& settings, juce::C
                            std::function<void()> onHotkeysChanged, std::function<void (bool capturing)> onHotkeyCapture,
                            std::function<ControlServer::Status()> controlStatus, std::function<void (bool)> controlEnabled,
                            AcceptedFormatsQuery acceptedFormats, std::function<void()> onOpenFailed, TrackList tracks,
-                           std::function<void()> onRestart, std::function<void()> onMonitorButtonChanged, std::function<void()> onTrayChanged)
+                           std::function<void()> onRestart, std::function<void()> onMonitorButtonChanged, std::function<void()> onTrayChanged,
+                           std::function<void()> onChannelAddLockChanged)
 {
     if (openDialog != nullptr)
     {
@@ -1147,7 +1158,8 @@ void SettingsDialog::show (MixEngine& engine, LiveMixSettings& settings, juce::C
     auto* content = new SettingsContent (engine, settings, std::move (onDeviceChanged), std::move (onHotkeysChanged), std::move (onHotkeyCapture),
                                          std::move (controlStatus), std::move (controlEnabled), std::move (acceptedFormats),
                                          std::move (onOpenFailed), std::move (tracks), std::move (onRestart),
-                                         std::move (onMonitorButtonChanged), std::move (onTrayChanged));
+                                         std::move (onMonitorButtonChanged), std::move (onTrayChanged),
+                                         std::move (onChannelAddLockChanged));
     auto* scroller = new juce::Viewport();
     scroller->setViewedComponent (content, true);
     scroller->setScrollBarsShown (true, true);   // sideways only when a narrow display squeezed the window under the content's width

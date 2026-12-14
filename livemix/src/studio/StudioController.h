@@ -41,6 +41,7 @@ public:
     //==============================================================================
     // 세션 menu (the window asks to save a dirty session first, and picks the files)
     juce::File getFile() const;               // the session file, or juce::File() for a new one never saved
+    juce::File getOpenedFile() const;         // the actual backup while viewing one, otherwise getFile()
     bool hasFile() const noexcept;
     /** The window title's name: the file name without '.lmrec', or 새 세션. */
     juce::String getDisplayName() const;

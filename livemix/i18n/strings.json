@@ -4866,6 +4866,12 @@
     "where": "livemix/src/ui/SettingsDialog.cpp"
   },
   {
+    "ko": "채널 추가 잠금",
+    "en": "Lock adding channels",
+    "ja": "チャンネル追加をロック",
+    "where": "livemix/src/ui/SettingsDialog.cpp"
+  },
+  {
     "ko": "모니터링 꺼짐 (OBS로는 소리 계속)",
     "en": "Monitoring off (OBS keeps the sound)",
     "ja": "モニタリングオフ (OBSには音を送り続ける)",
