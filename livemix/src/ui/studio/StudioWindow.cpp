@@ -272,6 +272,17 @@ public:
             if (! controller.isRecording()) record();
             return true;
         }
+        // Enter: to the start of the timeline (gom 2026-12-14). Playback stops there; a take runs on.
+        if (key == Key (Key::returnKey))
+        {
+            if (! controller.isRecording())
+            {
+                if (controller.isPlaying()) togglePlay();
+                controller.setPlayhead (0);
+                timeline.revealPlayhead();
+            }
+            return true;
+        }
         // the view: G / H along the time (gom 2026-12-09), Ctrl+Alt+[ / ] the waveforms' height (Pro Tools' keys)
         if (key == Key ('g', 0, 0)) { timeline.zoom (0.5); return true; }
         if (key == Key ('h', 0, 0)) { timeline.zoom (2.0); return true; }

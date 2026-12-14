@@ -612,10 +612,14 @@ void MainComponent::layoutCards()
     const int half = (width - gap) / 2;
     addChannelButton.setBounds (0, y, half, 56);
     addAuxButton.setBounds (width - half, y, half, 56);
-    addChannelButton.setEnabled ((int) cards.size() < MixSession::maxChannels);
-    addAuxButton.setEnabled ((int) auxCards.size() < MixSession::maxAux);
-    addAuxButton.setTooltip (addAuxButton.isEnabled() ? juce::String()
-                                                      : trf ("억스 채널은 최대 {0}개입니다", MixSession::maxAux));   // greyed out: say why
+    // 설정 '채널 추가 잠금' (gom 2026-12-14): both greyed out, so a stray click adds no mic or aux channel
+    const bool locked = settings.getChannelAddLock();
+    addChannelButton.setEnabled (! locked && (int) cards.size() < MixSession::maxChannels);
+    addAuxButton.setEnabled (! locked && (int) auxCards.size() < MixSession::maxAux);
+    const auto lockTip = locked ? tr ("채널 추가 잠금") : juce::String();   // greyed out: say why
+    addChannelButton.setTooltip (lockTip);
+    addAuxButton.setTooltip (locked || addAuxButton.isEnabled() ? lockTip
+                                                                : trf ("억스 채널은 최대 {0}개입니다", MixSession::maxAux));
     y += 56;
     cardsHolder.setSize (width, juce::jmax (1, y));
 }
@@ -2443,7 +2447,13 @@ void MainComponent::showSettingsDialog()
                                   safe->showStatus (tr ("모니터링 켜짐"));
                               safe->resized();
                           },
-                          [safe] { if (safe != nullptr) safe->resized(); });
+                          [safe] { if (safe != nullptr) safe->resized(); },
+                          [safe]
+                          {
+                              if (safe == nullptr) return;
+                              safe->settings.saveIfNeeded();
+                              safe->layoutCards();   // the add buttons lock or free right away
+                          });
 }
 
 } // namespace gocue::livemix

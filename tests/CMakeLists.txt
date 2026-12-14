@@ -157,6 +157,8 @@ target_sources(EnqueueTests PRIVATE
     LiveMixTrackOnOffTests.cpp
     LiveMixMuteButtonTests.cpp
     LiveMixMonitorOffTests.cpp
+    LiveMixChannelAddLockTests.cpp
+    LiveMixStudioReturnKeyTests.cpp
     LiveMixNameFitTests.cpp
     ControlProtocolTests.cpp
     ControlPluginParamsTests.cpp

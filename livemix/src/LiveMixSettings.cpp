@@ -30,6 +30,7 @@ namespace Keys
     constexpr const char* sendTransportToPlugins = "sendTransportToPlugins";
     constexpr const char* monitorOffButton = "monitorOffButton";
     constexpr const char* monitorOff = "monitorOff";
+    constexpr const char* channelAddLock = "channelAddLock";
     constexpr const char* externalControlEnabled = "externalControlEnabled";
     constexpr const char* collabNick = "collabNick";
     constexpr const char* collabPort = "collabPort";
@@ -181,6 +182,8 @@ bool LiveMixSettings::getMonitorOffButton() const { return settings->getBoolValu
 void LiveMixSettings::setMonitorOffButton (bool on) { settings->setValue (Keys::monitorOffButton, on); }
 bool LiveMixSettings::getMonitorOff() const { return settings->getBoolValue (Keys::monitorOff, false); }
 void LiveMixSettings::setMonitorOff (bool on) { settings->setValue (Keys::monitorOff, on); }
+bool LiveMixSettings::getChannelAddLock() const { return settings->getBoolValue (Keys::channelAddLock, false); }
+void LiveMixSettings::setChannelAddLock (bool on) { settings->setValue (Keys::channelAddLock, on); }
 
 bool LiveMixSettings::getExternalControlEnabled() const { return settings->getBoolValue (Keys::externalControlEnabled, false); }
 void LiveMixSettings::setExternalControlEnabled (bool on) { settings->setValue (Keys::externalControlEnabled, on); }
