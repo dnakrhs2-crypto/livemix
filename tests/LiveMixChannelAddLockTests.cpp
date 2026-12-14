@@ -86,7 +86,7 @@ namespace
     };
 }
 
-/** 설정 '채널 추가 잠금' (gom 2026-12-14 "이거 활성화하면 마이크채널추가 + 억스채널추가 + 클릭 안되게해"). */
+/** 설정 '채널 추가 버튼 잠금' (gom 2026-12-14 "이거 활성화하면 마이크채널추가 + 억스채널추가 + 클릭 안되게해"). */
 class LiveMixChannelAddLockTests : public juce::UnitTest
 {
 public:
@@ -133,11 +133,11 @@ public:
             expect (tick != nullptr);
             if (tick == nullptr) return;
             expect (! tick->getToggleState());
-            expectEquals (tick->getButtonText(), tr ("채널 추가 잠금"));
+            expectEquals (tick->getButtonText(), tr ("채널 추가 버튼 잠금"));
             tick->setToggleState (true, juce::sendNotificationSync);
             expect (! mic->isEnabled() && ! aux->isEnabled());
-            expectEquals (mic->getTooltip(), tr ("채널 추가 잠금"));
-            expectEquals (aux->getTooltip(), tr ("채널 추가 잠금"));
+            expectEquals (mic->getTooltip(), tr ("채널 추가 버튼 잠금"));
+            expectEquals (aux->getTooltip(), tr ("채널 추가 버튼 잠금"));
             expect (LiveMixSettings (rig.folder.path).getChannelAddLock(), "saved as soon as it is ticked");
             tick->setToggleState (false, juce::sendNotificationSync);
             expect (mic->isEnabled() && aux->isEnabled());
@@ -156,7 +156,7 @@ public:
             for (int i = 0; i < MixSession::maxAux; ++i)
                 expect (! rig.document.addAux().isNull());
             expect (! mic->isEnabled() && ! aux->isEnabled());
-            expectEquals (aux->getTooltip(), tr ("채널 추가 잠금"));
+            expectEquals (aux->getTooltip(), tr ("채널 추가 버튼 잠금"));
             auto* tick = rig.openSettings();
             expect (tick != nullptr && tick->getToggleState());
             if (tick == nullptr) return;

@@ -4866,9 +4866,9 @@
     "where": "livemix/src/ui/SettingsDialog.cpp"
   },
   {
-    "ko": "채널 추가 잠금",
-    "en": "Lock adding channels",
-    "ja": "チャンネル追加をロック",
+    "ko": "채널 추가 버튼 잠금",
+    "en": "Lock add channel buttons",
+    "ja": "チャンネル追加ボタンをロック",
     "where": "livemix/src/ui/SettingsDialog.cpp"
   },
   {

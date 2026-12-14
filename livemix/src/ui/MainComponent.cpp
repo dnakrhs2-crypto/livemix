@@ -612,11 +612,11 @@ void MainComponent::layoutCards()
     const int half = (width - gap) / 2;
     addChannelButton.setBounds (0, y, half, 56);
     addAuxButton.setBounds (width - half, y, half, 56);
-    // 설정 '채널 추가 잠금' (gom 2026-12-14): both greyed out, so a stray click adds no mic or aux channel
+    // 설정 '채널 추가 버튼 잠금' (gom 2026-12-14): both greyed out, so a stray click adds no mic or aux channel
     const bool locked = settings.getChannelAddLock();
     addChannelButton.setEnabled (! locked && (int) cards.size() < MixSession::maxChannels);
     addAuxButton.setEnabled (! locked && (int) auxCards.size() < MixSession::maxAux);
-    const auto lockTip = locked ? tr ("채널 추가 잠금") : juce::String();   // greyed out: say why
+    const auto lockTip = locked ? tr ("채널 추가 버튼 잠금") : juce::String();   // greyed out: say why
     addChannelButton.setTooltip (lockTip);
     addAuxButton.setTooltip (locked || addAuxButton.isEnabled() ? lockTip
                                                                 : trf ("억스 채널은 최대 {0}개입니다", MixSession::maxAux));

@@ -58,7 +58,7 @@ public:
         only while getMonitorOffButton() is on: a switch nobody can see never keeps the monitor silent. */
     bool getMonitorOff() const;
     void setMonitorOff (bool on);
-    /** '채널 추가 잠금': the main window's '+ 마이크 채널 추가' and '+ 억스 채널 추가' cannot be pressed (off by default). */
+    /** '채널 추가 버튼 잠금': the main window's '+ 마이크 채널 추가' and '+ 억스 채널 추가' cannot be pressed (off by default). */
     bool getChannelAddLock() const;
     void setChannelAddLock (bool on);
 
