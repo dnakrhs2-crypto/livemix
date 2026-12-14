@@ -465,8 +465,9 @@ class ReleaseWiringTests(unittest.TestCase):
                         contextlib.redirect_stdout(io.StringIO()) as output:
                     release.build("local", False, 15, 2.0)
                 choose.assert_called_once_with(release.ROOT, "livemix", False, False)
+                # the web gate measures live audio: it runs before the slot is freed (2026-12-14)
                 self.assertEqual(events[-5:], [("wait", 15, 2.0), ("slot", "release test gate LiveMix"),
-                                             ["ctest", "--preset", "local-release", "-R", decision.ctest_filter], "free", "web"])
+                                             ["ctest", "--preset", "local-release", "-R", decision.ctest_filter], "web", "free"])
                 self.assertEqual(output.getvalue().count("GATE_SCOPE:"), 1)
 
     def test_roomc_short_and_full_commands_keep_exclusive_fetch_web_order(self):
@@ -476,7 +477,15 @@ class ReleaseWiringTests(unittest.TestCase):
                 fake = SimpleNamespace(HOST="fixture", cmd_sync=lambda args: events.append(("sync", args.working)),
                                        cmd_run=lambda args: events.append((args.command[0], args.exclusive, args.light)) or 0)
                 decision = scope.GateDecision(short, "fixture", 1)
+
+                @contextlib.contextmanager
+                def slot(what):
+                    events.append(("slot", what))
+                    yield
+                    events.append("free")
+
                 with patch.dict(sys.modules, {"rbuild": fake}), \
+                        patch.object(release, "heavy_slot", side_effect=slot), \
                         patch.object(release.release_gate_scope, "decide", return_value=decision) as choose, \
                         patch.object(release, "fetch_roomc_release", side_effect=lambda r: events.append("fetch")), \
                         patch.object(release, "web_join_gate", side_effect=lambda: events.append("web")), \
@@ -486,7 +495,8 @@ class ReleaseWiringTests(unittest.TestCase):
                 self.assertEqual(events[0], ("sync", False))
                 self.assertEqual(events[1][1:], (False, False))
                 self.assertEqual(events[2], (release.roomc_ctest_command("local", decision.ctest_filter), True, False))
-                self.assertEqual(events[3:], ["fetch", "web"])
+                # live audio on this PC: the web gate holds the heavy slot (2026-12-14)
+                self.assertEqual(events[3:], ["fetch", ("slot", "release web gate LiveMix"), "web", "free"])
                 self.assertEqual(output.getvalue().count("GATE_SCOPE:"), 1)
 
     def test_skip_tests_never_decides_scope_on_either_builder(self):
