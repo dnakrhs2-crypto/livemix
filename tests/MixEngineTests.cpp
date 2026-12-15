@@ -20,6 +20,7 @@
 #include <thread>
 
 #include <juce_core/juce_core.h>
+#include <pluginterfaces/vst/ivstcomponent.h>
 
 #include <array>
 #include <cmath>
@@ -586,8 +587,98 @@ public:
         runPanTests();
     }
 
+    void runMutedVst3Tests()
+    {
+        beginTest ("VST3 delay survives ordinary reset but discards muted input before a mic or aux resumes");
+        juce::VST3PluginFormat format;
+        juce::OwnedArray<juce::PluginDescription> types;
+        format.findAllTypesForFile (types, LM_VST3_RESUME);
+        expectEquals (types.size(), 2);
+        if (types.size() != 2) return;
+
+        for (auto* type : types)
+        {
+            const bool fails = type->name == "Beta";
+            if (fails) beginTest ("a failed discard faults only the affected slot and starts its aligned dry path empty");
+            for (int path = 0; path < 4; ++path)
+            {
+                const bool aux = path == 3;
+                MixSession session;
+                session.addChannel();
+                const auto mic = session.channels[0].id;
+                if (aux)
+                {
+                    session.addAux();
+                    session.channels[0].output.master = false;
+                    session.channels[0].auxSends = { session.auxes[0].id };
+                }
+                MixEngine engine;
+                engine.prepare (sampleRate, blockSize);
+                engine.applySession (session);
+                engine.setSkipChainWhenOff (false);
+                auto* chain = aux ? engine.getAuxChain (session.auxes[0].id) : engine.getChannelChain (mic);
+                juce::String error;
+                auto plugin = format.createInstanceFromDescription (*type, sampleRate, blockSize, error);
+                expect (plugin != nullptr, error);
+                if (plugin == nullptr) return;
+                auto* instance = plugin.get();
+                chain->addPlugin (std::move (plugin));
+                auto* component = instance->getVST3Client()->getIComponentPtr();
+                const auto references = [component] { component->addRef(); return component->release(); };
+                const auto before = references();
+                Io io;
+                io.in.clear();
+                io.setInput (0, 0.25f);
+                render (engine, io, 6);
+                chain->resetProcessing();
+                io.in.clear();
+                render (engine, io);
+                expectEquals (io.last (0), 0.125f);
+
+                const auto enable = [&] (bool on)
+                {
+                    if (path == 0) engine.setChannelOn (mic, on);
+                    if (path == 1) engine.setChannelMuted (mic, ! on);
+                    if (path == 2) engine.setAllChannelsMuted (! on);
+                    if (aux) engine.setAuxOn (session.auxes[0].id, on);
+                };
+                if (path == 2) engine.setChannelMuted (mic, true);
+                enable (false);
+                render (engine, io, 4);
+                if (path == 1) chain->setBypassed (0, true);
+                io.setInput (0, 0.5f);
+                render (engine, io, 6);
+                expectEquals (io.out.getMagnitude (0, blockSize), 0.0f);
+                if (path == 0) engine.setSkipChainWhenOff (true); // earlier OFF input still needs discarding
+                if (path == 2)
+                {
+                    engine.setChannelMuted (mic, false); // still muted by the all-mic switch
+                    expect (! chain->getSlot (0).faulted.load());
+                }
+                enable (true);
+
+                expect (chain->getSlot (0).plugin.get() == instance);
+                expectEquals (references(), before);
+                expectEquals (chain->getLatencySamples(), 768);
+                expect (chain->getSlot (0).faulted.load() == fails);
+                expectEquals (chain->takeNewFaults().size(), fails ? 1 : 0);
+                expect (chain->takeNewFaults().isEmpty());
+                if (path == 1) chain->setBypassed (0, false); // the bypassed processor must also have been cleared
+                io.setInput (0, 0.25f);
+                for (int b = 0; b < 3; ++b)
+                {
+                    render (engine, io);
+                    expectEquals (io.out.getMagnitude (0, blockSize), 0.0f);
+                }
+                render (engine, io);
+                expectEquals (io.first (0), fails ? 0.25f : 0.125f);
+            }
+        }
+    }
+
     void runAuxTests()
     {
+        runMutedVst3Tests();
         runAuxMonoTests();
         beginTest ("a mic, mute group or aux that meters its chain while off drops its delay on return");
         for (int path = 0; path < 3; ++path)

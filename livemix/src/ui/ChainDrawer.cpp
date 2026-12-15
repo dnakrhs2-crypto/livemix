@@ -1,6 +1,7 @@
 #include "Localisation.h"
 #include "ChainDrawer.h"
 
+#include "MainComponent.h"
 #include "PluginSearch.h"
 
 #include <algorithm>
@@ -733,6 +734,25 @@ void ChainDrawer::loadPreset (const PluginPreset& preset)
     });
 }
 
+namespace
+{
+    const MuteGroups* currentMutes (ChainDrawer& drawer)
+    {
+        if (auto* main = drawer.findParentComponentOfClass<MainComponent>())
+            return &main->getMuteGroups();
+        return nullptr;
+    }
+
+    // restore closes editors via the removal listener. An unchanged chain keeps
+    // its instances, but replacing it must still close just these editors.
+    void closeRetainedEditors (PluginWindowManager& windows, PluginChain& chain, juce::uint32 oldLayout)
+    {
+        if (chain.getSlotLayoutVersion() == oldLayout)
+            for (int i = 0; i < chain.getNumSlots(); ++i)
+                windows.closeFor (chain.getSlot (i).plugin.get());
+    }
+}
+
 void ChainDrawer::applyPreset (const PluginPreset& preset, bool replace)
 {
     if (chain == nullptr)
@@ -756,7 +776,9 @@ void ChainDrawer::applyPreset (const PluginPreset& preset, bool replace)
         for (auto& state : states)
             applyOffGroups (state);
 
-        errors = chain->restore (states, host.makeFactory (engine.getSampleRate(), engine.getBlockSize()));
+        const auto layout = chain->getSlotLayoutVersion();
+        errors = document.replacePluginChain (*chain, states, currentMutes (*this));
+        closeRetainedEditors (windows, *chain, layout);
     }
     else
     {
@@ -1026,7 +1048,9 @@ void ChainDrawer::applySet (const PluginSet& set)
         : (owningChannel() == nullptr && (set.sends || set.groups)
                ? (owningAux() ? tr (" (억스 체인에는 플러그인만 넣었습니다)") : tr (" (FX 체인에는 플러그인만 넣었습니다)"))
                : juce::String());
-    const auto errors = document.applyPluginSet (*chain, set);
+    const auto layout = chain->getSlotLayoutVersion();
+    const auto errors = document.applyPluginSet (*chain, set, currentMutes (*this));
+    closeRetainedEditors (windows, *chain, layout);
     refresh();
     if (onChainEdited)
         onChainEdited();
