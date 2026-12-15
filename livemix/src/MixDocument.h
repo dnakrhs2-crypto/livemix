@@ -12,6 +12,7 @@ namespace gocue::livemix
 {
 
 struct PluginSet;
+class MuteGroups;
 
 /** The open session: the model, its file, the dirty flag, and every edit (each one also reaches the engine live).
     Structure changes (channels / auxes / FX added, removed, reordered, a file loaded) fire onStructureChanged; value changes
@@ -97,9 +98,12 @@ public:
         (0: nothing happened) and, in 'switchedOff', which way they went. */
     int toggleGroupOnEveryChannel (int group, bool& switchedOff);
 
-    /** Replaces a live mic/aux/FX/master chain using restore's atomic publication. Mic/master groups and mic sends
+    /** Live recall only. The caller has already resolved group bypass for every incoming slot. */
+    juce::StringArray replacePluginChain (PluginChain& chain, const std::vector<PluginSlotState>& states, const MuteGroups* mutes);
+
+    /** Replaces a live mic/aux/FX/master chain. Mic/master groups and mic sends
         follow the set's optional data; all edits, including chain listener calls, announce once. */
-    juce::StringArray applyPluginSet (PluginChain& chain, const PluginSet& set);
+    juce::StringArray applyPluginSet (PluginChain& chain, const PluginSet& set, const MuteGroups* mutes = nullptr);
 
     void setSessionName (const juce::String& name);
     void setDeviceInfo (const MixDevice& device);
