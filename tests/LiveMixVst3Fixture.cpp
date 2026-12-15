@@ -6,6 +6,9 @@
 #include <pluginterfaces/vst/ivsteditcontroller.h>
 #include <pluginterfaces/vst/ivstparameterchanges.h>
 #include <pluginterfaces/vst/vstspeaker.h>
+#if LM_FIXTURE_KIND == 5
+ #include "../livemix/src/MutedInputResetV1.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -20,7 +23,7 @@ namespace
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
-// 0 = changing shell, 1 = crash, 2 = hang, 3 = empty shell, 4 = automation parameters.
+// 0 = changing shell, 1 = crash, 2 = hang, 3 = empty shell, 4 = automation parameters, 5 = muted input.
 constexpr TUID effects[] = {
     INLINE_UID (0x4C4D5300 + LM_FIXTURE_KIND, 0x12345678, 0xA0123456, 0x00000001),
     INLINE_UID (0x4C4D5300 + LM_FIXTURE_KIND, 0x12345678, 0xA0123456, 0x00000002),
@@ -61,6 +64,9 @@ void copyText (Char (&dest)[N], const char* source)
 }
 
 class Effect final : public IComponent, public IAudioProcessor, public IEditController
+                   #if LM_FIXTURE_KIND == 5
+                   , public gom::vst3::IMutedInputResetV1
+                   #endif
 {
 public:
     Effect (int identity, bool onlyController) : index (identity), controllerOnly (onlyController) {}
@@ -72,6 +78,10 @@ public:
         else if (same (iid, IEditController_iid)) *obj = static_cast<IEditController*> (this);
         else if (! controllerOnly && same (iid, IComponent_iid)) *obj = static_cast<IComponent*> (this);
         else if (! controllerOnly && same (iid, IAudioProcessor_iid)) *obj = static_cast<IAudioProcessor*> (this);
+       #if LM_FIXTURE_KIND == 5
+        else if (! controllerOnly && same (iid, gom::vst3::mutedInputResetV1Id))
+            *obj = static_cast<gom::vst3::IMutedInputResetV1*> (this);
+       #endif
         if (*obj == nullptr) return kNoInterface;
         addRef();
         return kResultOk;
@@ -131,7 +141,20 @@ public:
         return bus == 0 ? kResultOk : kInvalidArgument;
     }
     tresult PLUGIN_API canProcessSampleSize (int32 size) override { return size == kSample32 ? kResultOk : kResultFalse; }
+   #if LM_FIXTURE_KIND == 5
+    // Like a delay that preserves its tail across a same-rate deactivate/reactivate.
+    std::array<std::array<float, 768>, 2> delay {};
+    size_t write = 0;
+    uint32 PLUGIN_API getLatencySamples() override { return (uint32) delay[0].size(); }
+    tresult PLUGIN_API discardMutedInput() noexcept override
+    {
+        if (index == 1) return kResultFalse;
+        delay = {};
+        return kResultOk;
+    }
+   #else
     uint32 PLUGIN_API getLatencySamples() override { return (uint32) (101 + index); }
+   #endif
     tresult PLUGIN_API setupProcessing (ProcessSetup&) override { return kResultOk; }
     tresult PLUGIN_API setProcessing (TBool) override { return kResultOk; }
     tresult PLUGIN_API process (ProcessData& data) override
@@ -159,13 +182,26 @@ public:
                    #if LM_FIXTURE_KIND == 4
                     for (int32 s = 0; s < data.numSamples; ++s)
                         out.channelBuffers32[c][s] = in.channelBuffers32[c][s] * renderGain;
+                   #elif LM_FIXTURE_KIND == 5
+                    for (int32 s = 0; s < data.numSamples; ++s)
+                    {
+                        auto& past = delay[c][(write + s) % delay[c].size()];
+                        const float sample = in.channelBuffers32[c][s];
+                        out.channelBuffers32[c][s] = past * 0.5f;
+                        past = sample;
+                    }
                    #else
                     std::memmove (out.channelBuffers32[c], in.channelBuffers32[c], (size_t) data.numSamples * sizeof (float));
                    #endif
                 else
                     std::fill_n (out.channelBuffers32[c], data.numSamples, 0.0f);
             }
+           #if LM_FIXTURE_KIND == 5
+            write = (write + data.numSamples) % delay[0].size();
+            out.silenceFlags = 0;
+           #else
             out.silenceFlags = in.silenceFlags;
+           #endif
         }
         return kResultOk;
     }
@@ -279,6 +315,8 @@ public:
         return hasContext ? 7 : 3;
        #elif LM_FIXTURE_KIND == 3
         return 0;
+       #elif LM_FIXTURE_KIND == 5
+        return 2; // Alpha discards its history, Beta reports a failure.
        #else
         return 1;
        #endif

@@ -63,6 +63,11 @@ public:
     /** Message thread, while not processing: clear the host and plugin delay lines / tails. */
     void resetProcessing() noexcept;
 
+    enum class ResetResult { unsupported, success, failed };
+    using ResetHandler = ResetResult (*) (juce::AudioPluginInstance&);
+    /** Message thread, while not processing. Only unsupported plugins fall back to ordinary reset(). */
+    void resetProcessing (ResetHandler handler) noexcept;
+
     struct Listener
     {
         virtual ~Listener() = default;

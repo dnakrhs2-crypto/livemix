@@ -2,6 +2,9 @@
 #include "MixEngine.h"
 #include "AudioBackends.h"
 #include "MonitorOutput.h"
+#include "MutedInputResetV1.h"
+
+#include <pluginterfaces/vst/ivstcomponent.h>
 
 #include <algorithm>
 #include <utility>
@@ -11,6 +14,21 @@ namespace gocue::livemix
 
 namespace
 {
+    // The component is borrowed. Only the optional interface comes with a reference.
+    PluginChain::ResetResult discardMutedInput (juce::AudioPluginInstance& plugin)
+    {
+        using Result = PluginChain::ResetResult;
+        using Interface = gom::vst3::IMutedInputResetV1;
+        auto* client = plugin.getVST3Client();
+        auto* component = client != nullptr ? client->getIComponentPtr() : nullptr;
+        void* raw = nullptr;
+        if (component == nullptr || component->queryInterface (gom::vst3::mutedInputResetV1Id, &raw) != Steinberg::kResultOk)
+            return Result::unsupported;
+
+        const auto reset = Steinberg::IPtr<Interface>::adopt (static_cast<Interface*> (raw));
+        return reset != nullptr && reset->discardMutedInput() == Steinberg::kResultOk ? Result::success : Result::failed;
+    }
+
     juce::String obsBase (const juce::String& requested)
     {
         if (requested.isNotEmpty()) return requested;
@@ -1524,7 +1542,7 @@ void MixEngine::resumeMutedChains() noexcept
         if (! node.processedWhileOff) return;
         {
             const juce::ScopedUnlock unlock (lock);   // reset() may block. Other channels keep running.
-            node.chain->resetProcessing();
+            node.chain->resetProcessing (discardMutedInput);
         }
         node.processedWhileOff = false;
     };

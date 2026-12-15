@@ -1037,6 +1037,11 @@ void PluginChain::processLocked (juce::AudioBuffer<float>& buffer, int numSample
 
 void PluginChain::resetProcessing() noexcept
 {
+    resetProcessing (nullptr);
+}
+
+void PluginChain::resetProcessing (ResetHandler handler) noexcept
+{
     // reset() may allocate or block, so it never runs in the callback
     const juce::ScopedLock sl (lock);
 
@@ -1066,7 +1071,11 @@ void PluginChain::resetProcessing() noexcept
 
         try
         {
-            slot->plugin->reset();
+            const auto result = handler != nullptr ? handler (*slot->plugin) : ResetResult::unsupported;
+            if (result == ResetResult::unsupported)
+                slot->plugin->reset();
+            else if (result == ResetResult::failed)
+                markFaulted (*slot);
         }
         catch (...)
         {
