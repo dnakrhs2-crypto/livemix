@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "id": "674164c93138b404687e3c5a5653a32e3618d6d78153b7b0a240a73eda121a5e",
-  "version": "0.1.0-qa5",
+  "id": "729c2e72efaddf8b5dbefb7ea843e8901ebea697f8f2adf0efbdfeb7fc7d8d60",
+  "version": "0.1.0-qa6",
   "bundles": [
     "G-1176AE.vst3",
     "G-Atlas.vst3",
@@ -16,5 +16,5 @@
     "G-Timeless3.vst3"
   ],
   "file_count": 31,
-  "total_bytes": 118880384
+  "total_bytes": 118921344
 }
