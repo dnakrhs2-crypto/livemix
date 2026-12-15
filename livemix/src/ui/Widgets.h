@@ -123,8 +123,9 @@ public:
 
     void push (MixEngine::Meter m, bool paint = true)
     {
-        push (0, m.left);
-        push (1, stereo ? m.right : m.left);
+        const auto mono = juce::jmax (m.left, m.right);
+        push (0, stereo ? m.left : mono);
+        push (1, stereo ? m.right : mono);
 
         if (paint)
             repaint();   // an off-screen meter keeps its hold and decay moving without painting

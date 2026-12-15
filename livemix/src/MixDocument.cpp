@@ -1,10 +1,14 @@
 #include "Localisation.h"
 #include "MixDocument.h"
 
+#include "MuteGroups.h"
 #include "PluginSet.h"
+
+#include <pluginterfaces/vst/ivstcomponent.h>
 
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <utility>
 
 namespace gocue::livemix
@@ -729,7 +733,162 @@ int MixDocument::toggleGroupOnEveryChannel (int group, bool& switchedOff)
     return setGroupOffOnEveryChannel (group, anyOn);
 }
 
-juce::StringArray MixDocument::applyPluginSet (PluginChain& chain, const PluginSet& set)
+namespace
+{
+    // A sleeping chain can still hold audio from before it was switched off.
+    // The FX and master chains process every block, even with a muted return.
+    bool isRunning (const MixSession& session, MixEngine& engine, PluginChain& chain, const MuteGroups* mutes)
+    {
+        for (const auto& channel : session.channels)
+            if (engine.getChannelChain (channel.id) == &chain)
+                return channel.on && ! engine.areAllChannelsMuted()
+                    && (! channel.muteGroup || (mutes != nullptr && ! mutes->mutes (channel)));
+        for (const auto& aux : session.auxes)
+            if (engine.getAuxChain (aux.id) == &chain)
+                return aux.on;
+        return &engine.getMasterChain() == &chain || std::any_of (session.fx.begin(), session.fx.end(),
+            [&] (const MixFx& fx) { return engine.getFxChain (fx.id) == &chain; });
+    }
+
+    // On Windows the scanner registers the bundle, but JUCE records the loaded DLL
+    // in the instance and the preset. Leave a choice of modules to the factory.
+    bool sameModule (const juce::File& selected, const juce::File& saved)
+    {
+        if (selected == saved) return true;
+        if (! selected.isDirectory() || ! selected.hasFileExtension (".vst3") || ! saved.isAChildOf (selected))
+            return false;
+
+        const auto modules = selected.findChildFiles (juce::File::findFilesAndDirectories, true, "*.vst3",
+                                                       juce::File::FollowSymlinks::no);
+        return modules.size() == 1 && modules[0] == saved;
+    }
+
+    // Each slot must support continuous recall on its own. A delay, for
+    // example, must still discard its old audio even if the state matches.
+    bool canKeepHistory (juce::AudioPluginInstance& plugin)
+    {
+        const auto* client = plugin.getVST3Client();
+        auto* component = client != nullptr ? client->getIComponentPtr() : nullptr;
+        Steinberg::TUID id {};
+        if (component == nullptr || component->getControllerClassId (id) != Steinberg::kResultOk)
+            return false;
+
+        const auto controller = Steinberg::FUID::fromTUID (id);
+        const Steinberg::FUID la2a (0xABCDEF01, 0x1234ABCD, 0x53746678, 0x474C4132);
+        const Steinberg::FUID denoise (0xABCDEF01, 0x1234ABCD, 0x53746678, 0x47446E73);
+        const Steinberg::FUID limiter (0xABCDEF01, 0x1234ABCD, 0x53746678, 0x474C696D);
+        const Steinberg::FUID proQ4 (0xABCDEF01, 0x1234ABCD, 0x53746678, 0x47707134);
+        const Steinberg::FUID proC3 (0xABCDEF01, 0x1234ABCD, 0x53746678, 0x47504333);
+        const Steinberg::FUID proDS (0xABCDEF01, 0x1234ABCD, 0x53746678, 0x47504453);
+        if (controller == la2a || controller == limiter || controller == proC3 || controller == proDS)
+            return true;
+
+        // Recall restarts Learn and clears Q4's temporary listening switches.
+        // Require every such parameter to be present and off on the live instance.
+        std::set<juce::String> required;
+        const auto requireOff = [&] (const juce::String& key)
+        {
+            required.emplace (juce::VST3ClientExtensions::convertJuceParameterId (key));
+        };
+        if (controller == denoise)
+            requireOff ("learn");
+        else if (controller == proQ4)
+        {
+            for (int band = 1; band <= 24; ++band)
+            {
+                const auto prefix = "band" + juce::String (band);
+                requireOff (prefix + "_solo");
+                requireOff (prefix + "_dyn_sc_audition");
+            }
+        }
+        else
+            return false;
+
+        for (auto* parameter : plugin.getParameters())
+            if (auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*> (parameter))
+                if (required.erase (hosted->getParameterID()) != 0 && hosted->getValue() != 0.0f)
+                    return false;
+        return required.empty();
+    }
+
+    bool sameLiveChain (PluginHost& host, const PluginChain& chain, const std::vector<PluginSlotState>& states)
+    {
+        if (PluginHost::isSafeMode() || states.empty() || (int) states.size() != chain.getNumSlots()
+            || chain.isParameterDeliveryPending())
+            return false;
+
+        const auto known = host.getKnownPlugins().getTypes();
+        std::vector<std::unique_ptr<juce::XmlElement>> descriptions;
+        for (int i = 0; i < chain.getNumSlots(); ++i)
+        {
+            const auto& slot = chain.getSlot (i);
+            const auto& saved = states[(size_t) i];
+            if (saved.format != "VST3" || saved.stateBase64.isEmpty() || saved.slotId.isNull()
+                || saved.slotId != slot.state.slotId || saved.bypassed != slot.bypassed.load()
+                || slot.isMissing() || slot.faulted.load() || slot.plugin->isSuspended()
+                || slot.busyBlocks.load() != 0 || slot.overflow.load() || slot.resetPending.load()
+                || slot.latency.load() != slot.plugin->getLatencySamples())
+                return false;
+
+            // Match PluginHost's first available bundled copy before comparing the live state.
+            auto xml = juce::parseXML (saved.descriptionXml);
+            juce::PluginDescription description;
+            if (! xml || ! description.loadFromXml (*xml) || description.manufacturerName != "gom"
+                || ! juce::File::isAbsolutePath (saved.fileOrIdentifier))
+                return false;
+            const juce::File savedModule (saved.fileOrIdentifier);
+            if (! savedModule.existsAsFile()) return false;
+            const auto key = PluginHost::keyFor (description);
+            for (const auto& type : known)
+                if (PluginHost::keyFor (type) == key && host.isBundledPluginFile (type.fileOrIdentifier))
+                {
+                    const juce::File selected (type.fileOrIdentifier);
+                    if (! selected.exists()) continue;
+                    if (! sameModule (selected, savedModule)) return false;
+                    break;
+                }
+
+            try
+            {
+                if (! canKeepHistory (*slot.plugin)) return false;
+            }
+            catch (...) { return false; }
+            descriptions.push_back (std::move (xml));
+        }
+
+        for (int i = 0; i < chain.getNumSlots(); ++i)
+        {
+            const auto& saved = states[(size_t) i];
+            const auto& xml = descriptions[(size_t) i];
+            // Read the live VST3 state without taking the chain lock. A failed read can
+            // return the old cache, so require a complete capture even if the bytes match.
+            bool complete = true;
+            const auto live = chain.getState (i, &complete);
+            if (! complete || live.stateBase64 != saved.stateBase64 || live.format != saved.format
+                || live.name != saved.name || live.uniqueId != saved.uniqueId || live.fileOrIdentifier != saved.fileOrIdentifier)
+                return false;
+
+            auto current = juce::parseXML (live.descriptionXml);
+            if (! current) return false;
+            // JUCE refreshes this timestamp on every query, including the one above.
+            current->removeAttribute ("infoUpdateTime");
+            xml->removeAttribute ("infoUpdateTime");
+            if (! current->isEquivalentTo (xml.get(), true)) return false;
+        }
+        return true;
+    }
+}
+
+juce::StringArray MixDocument::replacePluginChain (PluginChain& chain, const std::vector<PluginSlotState>& states, const MuteGroups* mutes)
+{
+    auto& host = engine.getPluginHost();
+    if (isRunning (session, engine, chain, mutes) && sameLiveChain (host, chain, states))
+        return {};
+
+    return chain.restore (states, host.makeFactory (engine.getSampleRate(), engine.getBlockSize()));
+}
+
+juce::StringArray MixDocument::applyPluginSet (PluginChain& chain, const PluginSet& set, const MuteGroups* mutes)
 {
     MixChannel* channel = nullptr;
     for (auto& candidate : session.channels)
@@ -742,7 +901,7 @@ juce::StringArray MixDocument::applyPluginSet (PluginChain& chain, const PluginS
     auto* master = &chain == &engine.getMasterChain() ? &session.master : nullptr;
     const auto plan = planPluginSet (set, channel, session.fx, master);
     const ValueBatch batch (*this);
-    auto errors = chain.restore (plan.plugins, engine.getPluginHost().makeFactory (engine.getSampleRate(), engine.getBlockSize()));
+    auto errors = replacePluginChain (chain, plan.plugins, mutes);
 
     if (channel != nullptr || master != nullptr)
     {
