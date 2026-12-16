@@ -94,6 +94,27 @@ private:
 };
 
 enum class End { running, stop, device, overflow, disk };
+enum class CaptureInput { mixerChannel, deviceInput, partnerRaw };
+
+const PartnerInput* partnerFor (const PartnerInputs& inputs, const juce::Uuid& track)
+{
+    for (const auto& input : inputs)
+        if (input.participantId && input.trackId == track) return &input;
+    return nullptr;
+}
+
+bool isTarget (const Track& t, juce::uint64 activeInputs)
+{
+    return t.recArm && (t.partner || t.hasRecordingInput (activeInputs));
+}
+
+void holdPeak (std::atomic<float>& cell, const float* input, int frames) noexcept
+{
+    const auto range = juce::FloatVectorOperations::findMinAndMax (input, frames);
+    const float peak = std::max (-range.getStart(), range.getEnd());
+    float held = cell.load (std::memory_order_relaxed);
+    while (std::isfinite (peak) && peak > held && ! cell.compare_exchange_weak (held, peak, std::memory_order_relaxed)) {}
+}
 
 // JUCE packs enabled physical inputs into the callback's pointer array, in device order.
 int inputBufferIndex (juce::uint64 active, int first) noexcept
@@ -118,19 +139,31 @@ public:
         }
     }
     juce::Result open (const Session& s, const juce::File& folder, Frames from, juce::uint64 activeInputs,
-                       const std::set<juce::File>& reserved)
+                       const std::set<juce::File>& reserved, const PartnerInputs& partners)
     {
         const auto cannotWrite = [&] { return juce::Result::fail (trf ("녹음 폴더에 쓸 수 없습니다. {0}", folder.getFullPathName())); };
         if (folder == juce::File() || folder.createDirectory().failed()) return cannotWrite();
         int lanes = 0;
         for (const auto& t : s.tracks)
-            if (t.recArm && t.hasRecordingInput (activeInputs))
+            if (isTarget (t, activeInputs))
             {
-                if (tracks.size() == Session::maxRecordingTracks) break;
                 auto& dest = *tracks.emplace_back (std::make_unique<Target>());
                 dest.trackId = t.id;
-                dest.channelId = t.channelId;
-                if (t.kind() == TrackKind::deviceInput) dest.deviceBuffer = inputBufferIndex (activeInputs, t.deviceInputFirst);
+                if (t.partner)
+                {
+                    const auto* input = partnerFor (partners, t.id);
+                    if (! input) return juce::Result::fail (tr ("녹음 실패"));
+                    dest.input = CaptureInput::partnerRaw;
+                    dest.participantId = input->participantId;
+                    dest.requestId = input->requestId;
+                }
+                else if (t.kind() == TrackKind::deviceInput)
+                {
+                    dest.input = CaptureInput::deviceInput;
+                    dest.deviceBuffer = inputBufferIndex (activeInputs, t.deviceInputFirst);
+                }
+                else
+                    dest.channelId = t.channelId;
                 dest.clip.fileChannels = t.stereo ? 2 : 1;
                 dest.clip.position = from;
                 dest.lane = lanes;
@@ -158,7 +191,7 @@ public:
     bool recordsChannel (const juce::Uuid& id) const noexcept
     {
         return std::any_of (tracks.begin(), tracks.end(), [&] (const auto& t) {
-            return t->deviceBuffer < 0 && t->channelId == id;
+            return t->input == CaptureInput::mixerChannel && t->channelId == id;
         });
     }
 
@@ -177,7 +210,7 @@ public:
         for (auto& t : tracks)
         {
             t->received = false;
-            if (inputs && t->deviceBuffer >= 0 && t->deviceBuffer + t->clip.fileChannels <= numInputs)
+            if (t->input == CaptureInput::deviceInput && inputs && t->deviceBuffer + t->clip.fileChannels <= numInputs)
                 receive (*t, inputs + t->deviceBuffer, offset);
         }
     }
@@ -185,21 +218,54 @@ public:
     {
         if (count1 + count2 == 0) return;
         for (auto& t : tracks)
-            if (t->deviceBuffer < 0 && t->channelId == channelId)
+            if (t->input == CaptureInput::mixerChannel && t->channelId == channelId)
                 receive (*t, source.getArrayOfReadPointers(), 0);
+    }
+    void partnerInput (const juce::Uuid& trackId, const PartnerRawBlock& raw) noexcept
+    {
+        if (count1 + count2 != raw.frames) return;
+        for (auto& t : tracks)
+            if (t->input == CaptureInput::partnerRaw && t->trackId == trackId && t->participantId == raw.participantId
+                && t->requestId == raw.requestId && t->clip.fileChannels == raw.channels)
+            {
+                const float* data[] { raw.left, raw.right };
+                receive (*t, data, 0);
+                return;
+            }
     }
     void commit() noexcept
     {
         if (count1 + count2 == 0) return;
         for (auto& t : tracks)
+        {
+            if (t->input == CaptureInput::partnerRaw)
+            {
+                if (t->received) t->gap = 0;
+                else
+                {
+                    const auto n = static_cast<std::uint64_t> (count1 + count2);
+                    t->silent += n;
+                    t->gap += n;
+                    if (t->gap > t->longest.load()) t->longest = t->gap;
+                }
+            }
             if (! t->received)
                 for (int ch = 0; ch < t->clip.fileChannels; ++ch)
                 {
                     samples.clear (t->lane + ch, index1, count1);
                     if (count2) samples.clear (t->lane + ch, index2, count2);
                 }
+        }
         fifo.finishedWrite (count1 + count2);
         captured += count1 + count2;
+        count1 = count2 = 0;
+    }
+    PartnerTakeQuality quality (const juce::Uuid& id) const
+    {
+        for (const auto& t : tracks)
+            if (t->input == CaptureInput::partnerRaw && t->trackId == id)
+                return { static_cast<std::uint64_t> (captured.load()), t->silent.load(), t->longest.load() };
+        return {};
     }
     Takes clips (bool final) const
     {
@@ -221,8 +287,12 @@ public:
 private:
     struct Target
     {
-        juce::Uuid trackId, channelId;
+        CaptureInput input = CaptureInput::mixerChannel;
+        juce::Uuid trackId, channelId = juce::Uuid::null();
         int deviceBuffer = -1;
+        std::uint32_t participantId = 0;
+        std::uint64_t requestId = 0, gap = 0;
+        std::atomic<std::uint64_t> silent { 0 }, longest { 0 };
         Clip clip;
         int lane = 0;
         bool received = false;
@@ -316,6 +386,40 @@ struct StudioEngine::Impl
     std::atomic<int> source { -1 };
     std::atomic<juce::uint64> activeInputs { 0 }, meteredInputs { 0 };
     std::array<std::atomic<float>, MixSession::maxDeviceChannels> inputPeaks {};
+    PartnerDirectory* directory = nullptr; // message thread only
+    PartnerInputs partners {};
+    std::array<std::array<std::atomic<float>, 2>, maxConnectedPartners> partnerPeaks {};
+    std::vector<std::pair<juce::Uuid, PartnerTakeQuality>> lastQuality;
+    int chunkFrames = 0;
+
+    RecordingBlock checkInputs (double deviceRate, juce::uint64 active) const
+    {
+        if (capture) return RecordingBlock::recording;
+        if (deviceRate <= 0) return RecordingBlock::deviceStopped;
+        if ((session.rateEstablished || session.length() > 0) && session.sampleRate != deviceRate)
+            return RecordingBlock::rateMismatch;
+        // Pending requests are deliberately not armed tracks yet. Never silently omit one.
+        for (const auto& input : partners)
+        {
+            if (! input.participantId) continue;
+            const auto* t = session.findTrack (input.trackId);
+            if (! directory || ! t || ! t->partner || ! t->recArm || ! input.requestId || ! input.streamEpoch
+                || input.channels != (t->stereo ? 2 : 1) || t->stereo == t->partner->web)
+                return RecordingBlock::partnerNotReady;
+            const auto current = directory->state (input.participantId, input.requestId);
+            if (current.status != PartnerStatus::receiving || current.streamEpoch != input.streamEpoch)
+                return RecordingBlock::partnerNotReady;
+        }
+        int count = 0;
+        for (const auto& t : session.tracks)
+            if (isTarget (t, active))
+            {
+                if (t.partner && ! partnerFor (partners, t.id)) return RecordingBlock::partnerNotReady;
+                ++count;
+            }
+        if (count > Session::maxRecordingTracks) return RecordingBlock::tooManyTracks;
+        return count == 0 ? RecordingBlock::noInput : RecordingBlock::none;
+    }
     double rate = 0, ratio = 1, recordedRate = 0;
     int block = 0;
     unsigned generation = 0;
@@ -343,6 +447,8 @@ void StudioEngine::prepare (double rate, int block, const juce::BigInteger& acti
         notifyController = (impl->playing && ! impl->capture) || (rate > 0 && rate != impl->rate) || mask != activeDeviceInputs();
         impl->activeInputs.store (mask, std::memory_order_relaxed);
         for (auto& peak : impl->inputPeaks) peak.store (0.0f, std::memory_order_relaxed);
+        for (auto& pair : impl->partnerPeaks)
+            for (auto& cell : pair) cell.store (0.0f, std::memory_order_relaxed);
         impl->playing = false;   // keep the last rendered cursor until the controller handles the stop
         impl->rate = rate;
         impl->block = block;
@@ -371,6 +477,34 @@ juce::uint64 StudioEngine::activeDeviceInputs() const noexcept { return impl->ac
 float StudioEngine::readDeviceInputLevel (int first) noexcept
 {
     return impl->inputPeaks[static_cast<size_t> (first)].exchange (0.0f, std::memory_order_relaxed);
+}
+void StudioEngine::setPartnerInputs (PartnerDirectory* directory, const PartnerInputs& inputs)
+{
+    impl->directory = directory;
+    if (impl->partners == inputs) return;
+    for (auto& t : impl->session.tracks)
+        if (t.partner)
+        {
+            const auto* input = partnerFor (inputs, t.id);
+            t.recArm = input && input->streamEpoch != 0;
+        }
+    // The callback already holds the graph lock. Publish just the two routes, leaving
+    // the playback readers and the take's original targets in place.
+    const juce::ScopedLock guard (*impl->lock);
+    for (size_t i = 0; i < inputs.size(); ++i)
+        if (! (impl->partners[i] == inputs[i]))
+            for (auto& cell : impl->partnerPeaks[i]) cell.store (0.0f, std::memory_order_relaxed);
+    impl->partners = inputs;
+}
+float StudioEngine::readPartnerLevel (const juce::Uuid& id, int side) noexcept
+{
+    for (size_t i = 0; i < impl->partners.size(); ++i)
+    {
+        const auto& p = impl->partners[i];
+        if (p.trackId == id && juce::isPositiveAndBelow (side, p.channels))
+            return impl->partnerPeaks[i][static_cast<size_t> (side)].exchange (0.0f, std::memory_order_relaxed);
+    }
+    return 0;
 }
 double StudioEngine::takeRate() const noexcept { return impl->recordedRate; }
 double StudioEngine::deviceRate() const
@@ -425,9 +559,14 @@ bool StudioEngine::play (Frames from)
     return true;
 }
 
-juce::String StudioEngine::record (Frames from, const juce::File& folder, std::set<juce::File> historyFiles)
+RecordingBlock StudioEngine::recordingBlock() const
 {
-    if (impl->capture) return tr ("이전 테이크를 먼저 정지해 주세요.");
+    return impl->checkInputs (deviceRate(), activeDeviceInputs());
+}
+
+juce::String StudioEngine::record (Frames from, const juce::File& folder, std::set<juce::File> historyFiles,
+                                   RecordingBlock* blocked)
+{
     double rate;
     int block;
     juce::uint64 activeInputs;
@@ -436,12 +575,15 @@ juce::String StudioEngine::record (Frames from, const juce::File& folder, std::s
         rate = impl->rate; block = impl->block;
         activeInputs = activeDeviceInputs();
     }
-    if (rate <= 0) return tr ("오디오 장치가 멈춰 있습니다.");
     const auto& s = impl->session;
-    if ((s.rateEstablished || s.length() > 0) && s.sampleRate != rate)
+    const auto refusal = impl->checkInputs (rate, activeInputs);
+    if (blocked) *blocked = refusal;
+    if (refusal == RecordingBlock::recording) return tr ("이전 테이크를 먼저 정지해 주세요.");
+    if (refusal == RecordingBlock::deviceStopped) return tr ("오디오 장치가 멈춰 있습니다.");
+    if (refusal == RecordingBlock::rateMismatch)
         return trf ("장치 레이트({0} Hz)가 세션 레이트({1} Hz)와 다릅니다.", juce::String (rate), juce::String (s.sampleRate));
-    if (std::none_of (s.tracks.begin(), s.tracks.end(), [activeInputs] (const auto& t) { return t.recArm && t.hasRecordingInput (activeInputs); }))
-        return tr ("녹음 대기 중인 마이크 트랙이 없습니다.");
+    if (refusal == RecordingBlock::noInput) return tr ("녹음 대기 중인 마이크 트랙이 없습니다.");
+    if (refusal != RecordingBlock::none) return tr ("녹음 실패");
     const auto serial = impl->generation + 1;
     auto next = std::make_unique<Capture> (impl->peaks, rate, block,
         [this, weak = std::weak_ptr<int> (impl->lifetime), serial] (End end)
@@ -457,10 +599,25 @@ juce::String StudioEngine::record (Frames from, const juce::File& folder, std::s
         });
     from = std::max<Frames> (0, from);
     audio::collectFiles (s, historyFiles);
-    if (const auto result = next->open (s, folder, from, activeInputs, historyFiles); result.failed()) return result.getErrorMessage();
+    if (const auto result = next->open (s, folder, from, activeInputs, historyFiles, impl->partners); result.failed())
+    {
+        if (blocked) *blocked = RecordingBlock::openFailed;
+        return result.getErrorMessage();
+    }
     auto player = std::make_unique<Playback> (s, next->clips (false), from, 1.0, block);
+    // Check again after the disk opens and playback priming, outside the graph lock.
+    // An unpublished Capture owns and removes all of its empty files on refusal.
+    if (const auto check = impl->checkInputs (rate, activeInputs); check != RecordingBlock::none)
+    {
+        if (blocked) *blocked = check;
+        return tr ("녹음 실패");
+    }
     const juce::ScopedLock guard (*impl->lock);
-    if (impl->rate != rate || impl->block != block || activeInputs != activeDeviceInputs()) return tr ("녹음 준비 중 오디오 장치가 바뀌었습니다.");
+    if (impl->rate != rate || impl->block != block || activeInputs != activeDeviceInputs())
+    {
+        if (blocked) *blocked = RecordingBlock::deviceChanged;
+        return tr ("녹음 준비 중 오디오 장치가 바뀌었습니다.");
+    }
     impl->generation = serial;
     impl->capture = std::move (next);
     impl->player.swap (player);
@@ -488,11 +645,23 @@ Takes StudioEngine::stop()
     auto takes = capture->clips (true);
     if (! takes.empty())
     {
+        impl->lastQuality.clear();
+        for (const auto& take : takes)
+            if (const auto q = capture->quality (take.first); q.frames != 0)
+                impl->lastQuality.emplace_back (take.first, q);
         impl->session.sampleRate = impl->recordedRate;
         impl->session.rateEstablished = true;
     }
     return takes;
 }
+PartnerTakeQuality StudioEngine::getTakeQuality (const juce::Uuid& id) const
+{
+    if (impl->capture) return impl->capture->quality (id);
+    for (const auto& item : impl->lastQuality)
+        if (item.first == id) return item.second;
+    return {};
+}
+void StudioEngine::clearTakeQuality() { impl->lastQuality.clear(); }
 bool StudioEngine::isPlaying() const noexcept
 {
     return impl->playing && (! impl->capture || impl->capture->running());
@@ -520,6 +689,7 @@ std::optional<StudioEngine::CollabSource> StudioEngine::collabSource() const noe
 }
 void StudioEngine::beginChunk (const float* const* inputs, int numInputs, int offset, int n) noexcept
 {
+    impl->chunkFrames = n;
     if (impl->capture) impl->capture->begin (inputs, numInputs, offset, n);
     if (! inputs || ! collabSource()) return;   // meters run while the studio window is open
     const auto active = activeDeviceInputs();
@@ -529,28 +699,53 @@ void StudioEngine::beginChunk (const float* const* inputs, int numInputs, int of
         if ((metered & 1) == 0) continue;
         const int index = inputBufferIndex (active, first);
         if (index >= numInputs || ! inputs[index]) continue;
-        const auto range = juce::FloatVectorOperations::findMinAndMax (inputs[index] + offset, n);
-        const float peak = std::max (-range.getStart(), range.getEnd());
-        auto& cell = impl->inputPeaks[static_cast<size_t> (first)];
-        float held = cell.load (std::memory_order_relaxed);
-        while (std::isfinite (peak) && peak > held && ! cell.compare_exchange_weak (held, peak, std::memory_order_relaxed)) {}
+        holdPeak (impl->inputPeaks[static_cast<size_t> (first)], inputs[index] + offset, n);
     }
 }
 void StudioEngine::captureRaw (const juce::Uuid& channelId, const juce::AudioBuffer<float>& input) noexcept
 {
     if (impl->capture) impl->capture->input (channelId, input);
 }
-bool StudioEngine::finishChunk (juce::AudioBuffer<float>& output, int n) noexcept
+bool StudioEngine::renderPlaybackChunk (juce::AudioBuffer<float>& output, int n) noexcept
 {
-    if (! impl->playing) return false;
+    if (! isPlaying()) return false;
+    return impl->player && impl->player->render (output, impl->from, impl->elapsed, impl->ratio, n);
+}
+void StudioEngine::capturePartnerRaw (const PartnerRawBlocks& blocks) noexcept
+{
+    if (impl->chunkFrames <= 0) return;
+    for (size_t i = 0; i < impl->partners.size(); ++i)
+    {
+        const auto& input = impl->partners[i];
+        if (! input.streamEpoch || ! input.requestId) continue;
+        for (const auto& raw : blocks)
+        {
+            if (! raw.available || raw.participantId != input.participantId || raw.requestId != input.requestId
+                || raw.streamEpoch != input.streamEpoch || raw.frames != impl->chunkFrames || raw.channels != input.channels
+                || ! raw.left || (raw.channels == 2 && ! raw.right)) continue;
+            if (impl->capture) impl->capture->partnerInput (input.trackId, raw);
+            holdPeak (impl->partnerPeaks[i][0], raw.left, raw.frames);
+            if (raw.channels == 2) holdPeak (impl->partnerPeaks[i][1], raw.right, raw.frames);
+            break;
+        }
+    }
+}
+void StudioEngine::commitChunk (int n) noexcept
+{
+    impl->chunkFrames = 0;
+    if (! impl->playing) return;
     if (impl->capture)
     {
         impl->capture->commit();
-        if (! impl->capture->running()) return false;
+        if (! impl->capture->running()) return;
     }
-    const bool audio = impl->player && impl->player->render (output, impl->from, impl->elapsed, impl->ratio, n);
     impl->elapsed += n;
     impl->cursor.store (impl->position(), std::memory_order_relaxed);
+}
+bool StudioEngine::finishChunk (juce::AudioBuffer<float>& output, int n) noexcept
+{
+    const bool audio = renderPlaybackChunk (output, n);
+    commitChunk (n);
     return audio;
 }
 }

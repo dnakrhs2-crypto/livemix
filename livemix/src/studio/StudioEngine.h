@@ -18,8 +18,8 @@ namespace gocue::livemix::studio
 /** Plays and records the 레코딩 window's session inside MixEngine's callback.
 
     Sound paths (gom 2026-12-09):
-        recording : each armed track's device input(s) or its mic channel's raw input (before the plugin chain, the ON/OFF switch,
-                    the pan) -> one WAV per track and take (24-bit, the device rate)
+        recording : each armed track's device input(s), raw mic input (before the plugin chain, ON/OFF and pan),
+                    or dedicated partner raw block -> one WAV per track and take (24-bit, the device rate)
         playback  : the session's tracks (mute / solo, fades) -> 녹음 모니터: the main pair (기본) or another output pair
                     of the same device, heard even with monitoring off - and the collab send (the remote director hears
                     the takes) - never OBS, never
@@ -47,10 +47,14 @@ public:
     /** Starts playing from 'from'. False when the device is not running. */
     bool play (Frames from);
 
+    RecordingBlock recordingBlock() const;
+    PartnerTakeQuality getTakeQuality (const juce::Uuid& trackId) const;
+
     /** Starts a take at 'from' on the armed tracks with an available input, playing the others, writing
         '<audioFolder>/<track name>_NN.wav' (the next free NN). "" when it started, otherwise why not, ready to show:
         no armed track, the device stopped, the device rate differs from the session's, the folder cannot be written. */
-    juce::String record (Frames from, const juce::File& audioFolder, std::set<juce::File> historyFiles = {});
+    juce::String record (Frames from, const juce::File& audioFolder, std::set<juce::File> historyFiles = {},
+                         RecordingBlock* blocked = nullptr);
 
     /** Stops playing / recording. A take that ran comes back as one clip per recorded track (track id, clip), for
         Edit::placeTake; empty otherwise. */
@@ -72,18 +76,22 @@ public:
     /** The partner's feed while the window is open; nullopt = the window is closed (the master bus, as before). */
     void setCollabSource (std::optional<CollabSource> whileWindowOpen);
 
-    // The audio-thread hooks MixEngine calls (prepare, the raw capture per channel, the playback render, the collab
-    // feed) are added here by the implementation.
-
 private:
     friend class gocue::livemix::MixEngine;
     friend class StudioController;
+    friend struct StudioEngineTestAccess;
+    void setPartnerInputs (PartnerDirectory*, const PartnerInputs&);
+    void clearTakeQuality();
+    float readPartnerLevel (const juce::Uuid& trackId, int side) noexcept;
     void useGraphLock (juce::CriticalSection&);
     void prepare (double rate, int block, const juce::BigInteger& activeInputs);
     void deviceStopped();
     void stopIfRecordingChannel (const juce::Uuid&);
     void beginChunk (const float* const* inputs, int numInputs, int offset, int frames) noexcept;
     void captureRaw (const juce::Uuid& channelId, const juce::AudioBuffer<float>&) noexcept;
+    bool renderPlaybackChunk (juce::AudioBuffer<float>& playback, int frames) noexcept;
+    void capturePartnerRaw (const PartnerRawBlocks&) noexcept;
+    void commitChunk (int frames) noexcept;
     bool finishChunk (juce::AudioBuffer<float>& playback, int frames) noexcept;
     std::optional<CollabSource> collabSource() const noexcept;
     double takeRate() const noexcept;
