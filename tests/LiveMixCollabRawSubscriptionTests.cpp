@@ -103,6 +103,29 @@ public:
             expect (s.wire.size() == 6);
         }
 
+        beginTest ("an old host that drops every raw message: a guest's other guest asks the host to update");
+        {
+            Star s; s.ack();
+            const auto run = [&s] (uint64_t from, uint64_t to)
+            {
+                for (uint64_t t = from; t <= to; t += 100)
+                {
+                    s.ms = t;
+                    for (uint32_t n : { 2u, 3u }) s.nodes[n]->tick (t);   // the old host sends nothing of its own
+                    for (const auto& w : s.wire) if (w.to != 1) return false;   // and every guest message goes to it
+                    s.wire.clear();
+                }
+                return true;
+            };
+            expect (run (0, 3000));
+            expect (s.peer (2, 3).support == RawStatus::hostLegacy && s.peer (3, 2).support == RawStatus::hostLegacy);
+            expect (s.peer (2, 1).support == RawStatus::noResponse);   // the host's own line: the host is named
+            s.start (2, 3);
+            expect (s.peer (2, 3).support == RawStatus::checking);   // an explicit ● asks the host again
+            expect (run (3000, 6000));
+            expect (s.peer (2, 3).support == RawStatus::hostLegacy && s.peer (2, 3).status == RawStatus::hostLegacy);
+        }
+
         beginTest ("lost start, started, renew, renewed, stop and stopped retry without duplicating leases");
         {
             Star s; s.connect(); const auto id = s.start (1, 3);

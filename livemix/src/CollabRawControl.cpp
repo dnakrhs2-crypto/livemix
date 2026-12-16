@@ -125,8 +125,10 @@ RawStatus CollabRawControl::support (const Path& p) const noexcept
     if (! ready (p)) return RawStatus::checking;
     if (self != c::hostParticipant && p.source != c::hostParticipant)
     {
+        // Another guest's raw line can only come through the host. A host that never answers the query is an old
+        // LiveMix that drops the new messages: the host has to update, whatever the guest runs.
         const auto* host = path (self, c::hostParticipant);
-        if (! host || host->probe.timedOut) return RawStatus::noResponse;
+        if (! host || host->probe.timedOut) return RawStatus::hostLegacy;
         if (! host->probe.known) return RawStatus::checking;
         if (! (host->probe.features & c::rawRelay)) return RawStatus::hostLegacy;
     }
