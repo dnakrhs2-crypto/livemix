@@ -486,6 +486,7 @@ public:
             const auto use = [safe, parent, folder]
             {
                 if (! safe) return;
+                safe->toolbar.clearWarning();   // what the last session's take left to say is not about this one
                 const auto result = safe->controller.useFolder (folder, false);   // 새로 만들기: never an older session there
                 if (result.failed())
                 {
@@ -555,6 +556,7 @@ public:
         {
             if (safe == nullptr)
                 return;
+            safe->toolbar.clearWarning();   // what the last session's take left to say is not about this one
             const auto result = safe->controller.open (file);
             if (result.failed())
             {
@@ -690,7 +692,11 @@ StudioWindow::StudioWindow (MixDocument& document, LiveMixSettings& settings)
     setSize (firstWidth, firstHeight);
 
     controller->onChanged = [this] { content->refresh(); };
-    controller->onMessage = [this] (const juce::String& text) { content->showWarning (text); };
+    controller->onMessage = [this] (const juce::String& text)
+    {
+        if (closingNotice != nullptr) *closingNotice = text;
+        content->showWarning (text);
+    };
 }
 
 StudioWindow::~StudioWindow()
@@ -737,13 +743,19 @@ void StudioWindow::open (juce::Component* over)
 void StudioWindow::closeButtonPressed()
 {
     controller->cancelImport();
+    juce::String notice;
+    closingNotice = &notice;
     controller->stop();   // a take running becomes a region before anything is asked
+    closingNotice = nullptr;
     controller->cancelPartnerRequests();   // no partner keeps sending raw sound while 저장 is asked
     juce::Component::SafePointer<StudioWindow> safe (this);
-    content->withSessionSecured ([safe]
+    content->withSessionSecured ([safe, notice]
     {
-        if (safe != nullptr && safe->isVisible())
-            safe->hideWindow();
+        if (safe == nullptr || ! safe->isVisible())
+            return;
+        safe->hideWindow();
+        if (notice.isNotEmpty() && safe->onNoticeAfterClose)
+            safe->onNoticeAfterClose (notice);
     });
 }
 

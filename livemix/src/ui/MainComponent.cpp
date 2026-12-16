@@ -1596,6 +1596,7 @@ studio::StudioWindow& MainComponent::getStudioWindow()
     {
         studioWindow = std::make_unique<studio::StudioWindow> (document, settings);
         studioWindow->getController().setPartnerDirectory (partnerDirectory.get());
+        studioWindow->onNoticeAfterClose = [this] (const juce::String& text) { showStatus (text, true); };
     }
     return *studioWindow;
 }

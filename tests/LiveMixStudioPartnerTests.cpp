@@ -3,9 +3,11 @@
 #include "LiveMixSettings.h"
 #include "MixDocument.h"
 #include "livemix017/r5/RecorderChecks.h"
+#include "LiveMixI18nShots.h"
 #include "../livemix/src/ui/LiveMixLookAndFeel.h"
 #include "../livemix/src/ui/MainComponent.h"
 #include "../livemix/src/ui/studio/StudioTimeline.h"
+#include "../livemix/src/ui/studio/StudioToolbar.h"
 #include "../livemix/src/ui/studio/StudioTrackHeaders.h"
 #include "../livemix/src/ui/studio/StudioWindow.h"
 #include <cmath>
@@ -882,4 +884,86 @@ public:
 };
 
 static PartnerShots partnerShots;
+
+// The notice that a partner's raw line cut out belongs to its take: another session opened drops it, and a take ended
+// by the close button shows it in LiveMix's window, the recording window being gone.
+class PartnerNoticeTests final : public juce::UnitTest
+{
+public:
+    PartnerNoticeTests() : UnitTest ("LiveMix Studio partner notice after the take", "LiveMix") {}
+    void runTest() override
+    {
+        recording::checks::Temp temp;
+        LiveMixSettings settings (temp.path.getChildFile ("settings"));
+        settings.setRecordingOptions ({ recording::Format::wav, 320, temp.path.getFullPathName().toStdString() });
+        MixEngine mix ("Local\\LiveMix.PartnerNotice." + juce::Uuid().toString());
+        MixDocument doc (mix);
+        mix.prepare (48000, n, juce::BigInteger (3));
+        doc.applyToEngine();
+        Directory directory;   // outlives the window: closing it cancels the requests
+        livemix::MainComponent main (doc, settings);
+        main.setSafeMode (true);
+        auto& window = main.getStudioWindow();
+        auto& c = window.getController();
+        c.setPartnerDirectory (&directory);
+        const auto folder = temp.path.getChildFile ("Session"), other = temp.path.getChildFile ("Other.lmrec");
+        expect (folder.createDirectory().wasOk() && c.useFolder (folder).wasOk() && SessionFile::save ({}, other).wasOk());
+        window.open (&main);
+        const auto haru = juce::String::fromUTF8 ("하루");
+        directory.show ({ peer (2, haru) });
+        auto* toolbar = dynamic_cast<StudioToolbar*> (i18nshots::findComponent (window, [] (juce::Component& component)
+        {
+            return dynamic_cast<StudioToolbar*> (&component) != nullptr;
+        }));
+        expect (toolbar != nullptr);
+        if (toolbar == nullptr) return;
+
+        std::array<float, n> left {}, right {};
+        for (int i = 0; i < n; ++i)
+        {
+            left[(size_t) i] = (float) (i + 1) / 256.0f;
+            right[(size_t) i] = -left[(size_t) i];
+        }
+        juce::AudioBuffer<float> mic (2, n), playback (2, n);
+        mic.clear();
+        // 30 blocks of 64 frames of 하루's raw line gone in a take: 0.04 s at 48 kHz
+        const auto notice = trf ("녹음 중 상대 원음이 끊겼습니다. {0}", trf ("{0}({1}초)", haru, juce::String ("0.04")));
+        const auto recordWithHole = [&]
+        {
+            juce::Uuid partner;
+            for (const auto& t : c.getSession().tracks)
+                if (t.partner) partner = t.id;
+            c.setRecArm (partner, true);
+            directory.set (2, PartnerStatus::receiving);
+            const PartnerRawBlock raw { 2, directory.active.at (2), 1, 2, n, left.data(), right.data(), true };
+            expect (c.record().isEmpty() && c.isRecording());
+            for (int k = 0; k < 80; ++k)
+            {
+                const bool hole = k >= 20 && k < 50;
+                StudioEngineTestAccess::chunk (mix.getStudio(), doc.getSession(), mic, { hole ? PartnerRawBlock {} : raw, {} }, playback);
+            }
+        };
+
+        beginTest ("another session opened in the window drops the notice of the last session's take");
+        recordWithHole();
+        c.stop();
+        expect (toolbar->getMessage() == notice, toolbar->getMessage());
+        window.openFromCommandLine (other, &main);
+        expect (window.isVisible() && c.getFile() == other && toolbar->getMessage().isEmpty(), toolbar->getMessage());
+
+        beginTest ("a take ended by the close button: LiveMix's window shows its notice");
+        recordWithHole();
+        window.closeButtonPressed();
+        expect (! window.isVisible() && ! c.isRecording());
+        auto* shown = dynamic_cast<juce::Label*> (i18nshots::findComponent (main, [&notice] (juce::Component& component)
+        {
+            const auto* label = dynamic_cast<juce::Label*> (&component);
+            return label != nullptr && label->getText() == notice;
+        }));
+        expect (shown != nullptr);
+        c.setPartnerDirectory (nullptr);
+    }
+};
+
+static PartnerNoticeTests partnerNoticeTests;
 }

@@ -76,6 +76,10 @@ public:
     /** Drops the unsaved changes (the update installer's 아니오, once it asks LiveMix to quit): a new session. */
     void discardChanges();
 
+    /** A take ended by the close button: what it left to say after the take (a partner's raw line cut out) goes to
+        LiveMix's window too, as the recording window is gone. */
+    std::function<void (const juce::String&)> onNoticeAfterClose;
+
 private:
     class Content;
     void hideWindow();
@@ -83,6 +87,7 @@ private:
     std::unique_ptr<StudioController> controller;
     std::unique_ptr<StudioExportWindow> exportWindow;
     Content* content = nullptr;   // owned by the window
+    juce::String* closingNotice = nullptr;   // during the close button's stop: where its notice goes as well
     bool placed = false;
     juce::TooltipWindow tooltips { this, 700 };   // LiveMix has no app-wide one: this window's tips (a long track name)
 
