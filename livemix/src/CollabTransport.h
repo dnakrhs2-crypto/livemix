@@ -98,6 +98,7 @@ public:
     struct RawStats
     {
         uint64_t sent = 0, received = 0, delivered = 0, relayed = 0, droppedInput = 0, droppedOutput = 0;
+        uint64_t nackRequests = 0, recovered = 0, resent = 0;
     };
     RawStats getRawStats() const noexcept;
     RawPeerState getRawPeer (uint32_t source) const;

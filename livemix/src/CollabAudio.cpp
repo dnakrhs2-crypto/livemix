@@ -10,15 +10,6 @@ namespace c = contracts;
 static_assert (std::atomic<unsigned>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free
                && std::atomic<double>::is_always_lock_free && std::atomic<float>::is_always_lock_free
                && std::atomic<const void*>::is_always_lock_free);
-// Sequential consistency orders entry before gate observation, and gate closure before reclamation.
-// All three realtime users take this guard; only lifecycle code waits.
-struct CollabAudio::Access
-{
-    explicit Access (const CollabAudio& a) : owner (a) { owner.readers.fetch_add (1); active = owner.ready.load(); }
-    ~Access() { owner.readers.fetch_sub (1); }
-    const CollabAudio& owner;
-    bool active;
-};
 
 struct CollabAudio::SlotTable
 {
@@ -66,8 +57,8 @@ void CollabAudio::prepare (double rate, int maxBlock)
     if (ownedSlots->v2 && (uint32_t) rate == (uint32_t) publishedRate.load()) sender.resetSession();
     for (auto& slot : ownedSlots->remote)
     {
-        if (slot.playout) slot.playout->prepare (rate, maxBlock, wireRate.load(), ownedSlots->v2);
-        if (slot.raw) slot.raw->prepare (rate, maxBlock);
+        if (slot.playout) slot.playout->prepare (rate, maxBlock, wireRate.load());
+        if (slot.raw) slot.raw->prepare (rate, maxBlock, wireRate.load());
     }
     rampFrames = std::max (1, (int) std::lround (rate * 0.005));
     for (auto& slot : monitor)
@@ -221,7 +212,7 @@ void CollabAudio::applyRoster (const RosterSnapshot& roster, c::ParticipantId se
         {
             slot.playout = std::make_shared<CollabPlayout> (slot.kind == c::ParticipantKind::web ? CollabPlayout::Profile::web
                                                                                                 : CollabPlayout::Profile::native);
-            if (ready.load()) slot.playout->prepare (publishedRate.load(), (int) monitor[0].left.size(), wireRate.load(), next->v2);
+            if (ready.load()) slot.playout->prepare (publishedRate.load(), (int) monitor[0].left.size(), wireRate.load());
         }
         if (sameRoom && next->v2 && slot.connected && previous.raw && previous.id == slot.id && previous.kind == slot.kind)
         {
@@ -230,7 +221,7 @@ void CollabAudio::applyRoster (const RosterSnapshot& roster, c::ParticipantId se
             {
                 slot.raw = std::make_shared<CollabRawPlayout> (slot.id, slot.epoch, slot.kind == c::ParticipantKind::web,
                                                                previous.raw->handle, previous.raw.get());
-                if (ready.load()) slot.raw->prepare (publishedRate.load(), (int) monitor[0].left.size());
+                if (ready.load()) slot.raw->prepare (publishedRate.load(), (int) monitor[0].left.size(), wireRate.load());
             }
         }
     }
@@ -248,7 +239,7 @@ void CollabAudio::setPartnerRaw (uint32_t origin, uint64_t handle)
             if (handle)
             {
                 slot.raw = std::make_shared<CollabRawPlayout> (origin, slot.epoch, slot.kind == c::ParticipantKind::web, handle);
-                if (ready.load()) slot.raw->prepare (publishedRate.load(), (int) monitor[0].left.size());
+                if (ready.load()) slot.raw->prepare (publishedRate.load(), (int) monitor[0].left.size(), wireRate.load());
             }
             else slot.raw.reset();
             publishSlots (std::move (next));
@@ -303,8 +294,7 @@ void CollabAudio::receiveV2 (const c::HeaderV2& h, const uint8_t* payload, uint6
         {
             const auto format = slot.kind == c::ParticipantKind::web ? c::Flags::monoPcm16 : c::Flags::stereoPcm24;
             if (h.flags != format) return;
-            // Only a validated web microphone has a local tap. Its packet is
-            // published before the same frame can start the shared clock.
+            // Only a validated web microphone has a local tap.
             if (slot.raw && slot.kind == c::ParticipantKind::web)
                 slot.raw->push (h, payload, slot.raw->handle);
             slot.playout->pushV2 (h, payload, ns);
@@ -377,10 +367,13 @@ void CollabAudio::setRawRequests (const contracts::RawKeys& keys) noexcept
 
 contracts::RenderedSources CollabAudio::renderSources (int frames) noexcept
 {
-    const Access access (*this);
+    return renderSources (frames, [] (const auto&, const auto&) {});
+}
+contracts::RenderedSources CollabAudio::render (int frames, bool prepared, Plans& plans) noexcept
+{
     c::RenderedSources sources; sources.frames = std::max (0, frames);
     if (frames <= 0) return sources;
-    if (! access.active)
+    if (! prepared)
     {
         peerObs.writeSilence (frames); if (secondObs) peerObs2.writeSilence (frames);
         return sources;
@@ -409,8 +402,14 @@ contracts::RenderedSources CollabAudio::renderSources (int frames) noexcept
         view.channels = view.kind == c::ParticipantKind::web ? 1 : 2;
         view.connected = table.v2 ? slot.connected : online;
         if (slot.playout && (table.v2 || online))
-            sources.raw[index] = slot.playout->pull (buffer.left.data(), buffer.right.data(), n, slot.raw.get(),
-                                                     buffer.rawLeft.data(), buffer.rawRight.data());
+        {
+            slot.playout->pull (buffer.left.data(), buffer.right.data(), n);
+            if (slot.raw)
+            {
+                sources.raw[index] = slot.raw->pull (slot.playout->clock(), buffer.rawLeft.data(), buffer.rawRight.data(), n);
+                plans[index] = &slot.raw->recordingPlan();
+            }
+        }
         else
         {
             std::fill_n (buffer.left.data(), n, 0.0f); std::fill_n (buffer.right.data(), n, 0.0f);

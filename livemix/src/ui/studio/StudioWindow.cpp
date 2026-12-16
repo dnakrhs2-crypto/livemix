@@ -72,7 +72,7 @@ public:
             if (percent < 0) toolbar.showMessage (warnings, warnings.isNotEmpty());
             else toolbar.showMessage (trf ("오디오 불러오는 중 {0}%", juce::String (percent)), false, true);
         };
-        toolbar.onStop = [this] { controller.stop(); };
+        toolbar.onStop = [this] { controller.stopTransport(); };
         toolbar.onPlay = [this]
         {
             if (! controller.isPlaying())

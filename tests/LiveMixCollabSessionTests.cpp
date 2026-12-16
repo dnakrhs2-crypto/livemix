@@ -1163,9 +1163,9 @@ public:
             plugin.fill (0.85f); mic.fill (0.2f);
             auto& receiver = first.engine.getCollab();
             bool aligned = false;
-            // Maintain the playout reserve while the eight real blocks accrue.
+            // Maintain the playout reserve through the recording delay.
             // A single backlog would be trimmed to the normal 10 ms target.
-            for (uint64_t batch = 1; batch <= 8; ++batch)
+            for (uint64_t batch = 1; batch <= 108; ++batch)
             {
                 for (int i = 0; i < 4; ++i)
                     source.pushLocal (plugin.data(), plugin.data(), 120, { source.rawTicket(), mic.data(), mic.data() });
@@ -1347,14 +1347,16 @@ public:
                 return state.status == RawStatus::approved && state.sourceEpoch == 2 && state.requestId > oldWire
                     && state.playout.playback == RawPlayback::recovering && sender.rawTicket();
             }));
-            // A muted mic in the new epoch still makes this take ready.
+            // A muted mic is ready immediately, and reaches the reader after D.
             std::array<float, 120> zero {};
-            for (uint64_t batch = 1; batch <= 8; ++batch)
+            for (uint64_t batch = 1; batch <= 108; ++batch)
             {
                 for (int i = 0; i < 8; ++i)
                     sender.pushLocal (zero.data(), zero.data(), 120, { sender.rawTicket(), zero.data(), zero.data() });
                 expect (until ([&] { return receiver.getStats().received >= batch * 441 / 120; }));
                 for (int i = 0; i < 4; ++i) receiver.renderSources (120);
+                if (batch == 8)
+                    expect (host.session->getPartnerRawState (2, handle).playout.playback == RawPlayback::receiving);
             }
             const auto received = host.session->getPartnerRawState (2, handle);
             expect (received.handle == handle && received.playout.epochChanges == 1

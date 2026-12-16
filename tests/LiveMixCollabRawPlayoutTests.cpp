@@ -58,14 +58,15 @@ struct ClockResult
 {
     bool ordinary = true, aligned = true, controls = true, receiving = false;
     uint64_t audible = 0;
+    double maxErrorMs = 0, maxWaveMs = 0, maxTracking = 0;
 };
-ClockResult runClock (int roomRate, int deviceRate, int block, int skew, int seconds, bool toggle = false)
+ClockResult runClock (int roomRate, int deviceRate, int block, int skew, int seconds, bool toggle = false, bool jitter = false)
 {
     CollabPlayoutW1a old;
     CollabPlayout play;
     std::unique_ptr<CollabRawPlayout> raw;
     const int prepared = block == 0 ? 120 : block;
-    play.prepare (deviceRate, prepared, roomRate, true);
+    play.prepare (deviceRate, prepared, roomRate);
     old.prepare (deviceRate, prepared, roomRate);
     uint64_t request = 10;
     ClockResult result;
@@ -75,6 +76,22 @@ ClockResult runClock (int roomRate, int deviceRate, int block, int skew, int sec
     // Vary both channels from packet to packet. Repeated DC cannot detect a slip.
     std::array<Packet, 37> signal;
     for (size_t i = 0; i < signal.size(); ++i) signal[i] = tone (i, 0.4f, 317.0, true, roomRate);
+    // A quadrature signal permits a second measurement from actual output
+    // samples, including both filters and the fractional-block delay.
+    std::vector<std::array<float, 2>> heard (jitter ? deviceRate : 0);
+    const auto cycle = (double) signal.size() * framesPerPacket;
+    if (jitter)
+        for (size_t i = 0; i < signal.size(); ++i)
+        {
+            std::array<float, 120> x, y;
+            for (int j = 0; j < 120; ++j)
+            {
+                const auto phase = juce::MathConstants<double>::twoPi * (i * 120 + j) / cycle;
+                x[j] = (float) std::cos (phase) * 0.4f;
+                y[j] = (float) std::sin (phase) * 0.4f;
+            }
+            packPcm24 (signal[i].payload.data(), x.data(), y.data(), 120);
+        }
     int callback = 0;
     constexpr int sizes[] { 17, 119, 121, 257, 32, 128 };
     for (int frame = 0; frame < seconds * deviceRate;)
@@ -84,25 +101,47 @@ ClockResult runClock (int roomRate, int deviceRate, int block, int skew, int sec
         if (active && ! raw)
         {
             raw = std::make_unique<CollabRawPlayout> (2, 1, false, ++request);
-            raw->prepare (deviceRate, prepared);
+            raw->prepare (deviceRate, std::max (257, prepared), roomRate);
             raw->approve (request);
         }
         if (! active) raw.reset();
-        while (next * period <= (double) frame / deviceRate + 1.0e-10)
+        const auto arrival = [&] { return next * period + (jitter ? (next * 71 % 101) * 0.000019 : 0.0); };
+        while (arrival() <= (double) frame / deviceRate + 1.0e-10)
         {
             const auto& p = signal[(size_t) (next % signal.size())];
-            const auto ns = (uint64_t) (next * period * 1.0e9);
+            const auto ns = (uint64_t) (arrival() * 1.0e9);
             const auto h = headerFor (next, false);
             result.controls &= play.pushV2 (h, p.payload.data(), ns) == old.pushV2 (h, p.payload.data(), ns);
             if (raw) raw->push (headerFor (next, true), p.payload.data(), request);
             ++next;
         }
         old.pull (oldLeft.data(), oldRight.data(), n);
-        const auto view = play.pull (left.data(), right.data(), n, raw.get(), rawLeft.data(), rawRight.data());
+        play.pull (left.data(), right.data(), n);
+        const auto view = raw ? raw->pull (play.clock(), rawLeft.data(), rawRight.data(), n) : c::PartnerRawBlock {};
         result.ordinary &= identical (left.data(), oldLeft.data(), n) && identical (right.data(), oldRight.data(), n);
         result.controls &= sameOrdinary (play.getStats(), old.getStats());
-        if (! toggle)
-            result.aligned &= identical (left.data(), rawLeft.data(), n) && identical (right.data(), rawRight.data(), n);
+        if (raw)
+        {
+            const auto stats = raw->stats();
+            if (frame >= deviceRate * 120) result.maxErrorMs = std::max (result.maxErrorMs, std::abs (stats.alignmentMs));
+            result.maxTracking = std::max (result.maxTracking, std::abs (stats.trackingPpm));
+            result.aligned &= ! stats.missingFrames && result.maxTracking <= 300 && std::abs (stats.alignmentMs) < 40;
+            if (toggle && raw->readPeak() > 0.01f) result.audible += n;
+            if (jitter)
+                for (int j = 0; j < n; ++j)
+                {
+                    auto& prior = heard[(frame + j) % deviceRate];
+                    if (frame >= 120 * deviceRate && j == n - 1)
+                    {
+                        const double cross = prior[0] * rawRight[j] - prior[1] * rawLeft[j];
+                        const double dot = prior[0] * rawLeft[j] + prior[1] * rawRight[j];
+                        result.aligned &= dot > 0.15;
+                        result.maxWaveMs = std::max (result.maxWaveMs, std::abs (std::atan2 (cross, dot))
+                                                     * cycle * 1000 / (roomRate * juce::MathConstants<double>::twoPi));
+                    }
+                    prior = { left[j], right[j] };
+                }
+        }
         if (view.available && view.peak > 0.01f) result.audible += n;
         frame += n;
     }
@@ -120,7 +159,7 @@ public:
         for (int room : { 44100, 48000 })
             for (int device : { 44100, 48000, 96000 })
             {
-                beginTest ("shared frame, W1a bit comparison and drift at " + juce::String (room) + " -> " + juce::String (device));
+                beginTest ("independent recording, W1a bit comparison and drift at " + juce::String (room) + " -> " + juce::String (device));
                 int index = 0;
                 for (int n : { 32, 64, 120, 128, 256, 512, 1024, 2048, 17, 119, 121, 257, 0 })
                 {
@@ -129,18 +168,18 @@ public:
                     const auto context = "block " + juce::String (n) + ", ppm " + juce::String (ppm);
                     expect (r.ordinary && r.controls, context + " W1a samples and stats");
                     expect (r.aligned, context + " raw position");
-                    expect (r.receiving && r.audible > (uint64_t) device, context + " active");
+                    expect (r.receiving && r.audible > (uint64_t) (device * 0.9), context + " active");
                 }
                 const auto toggled = runClock (room, device, 257, -500, 3, true);
                 expect (toggled.ordinary && toggled.controls && toggled.audible > 0);
             }
 
-        beginTest ("five minutes at +1000 ppm and thirty minutes at -1000 ppm never slip a sample");
+        beginTest ("five minutes at +1000 ppm and thirty minutes at -1000 ppm keep continuous recording");
         for (int duration : { 300, 1800 })
         {
             const auto r = runClock (44100, 48000, 257, duration == 300 ? 1000 : -1000, duration);
             expect (r.aligned && r.ordinary && r.controls && r.receiving);
-            expect (r.audible > (uint64_t) (duration - 1) * 48000);
+            expect (r.audible > (uint64_t) (duration - 1) * 48000 - 2400);
         }
         lossTests();
         subscriptionTests();
@@ -151,15 +190,96 @@ private:
 };
 static RawPlayoutTests rawPlayoutTests;
 
+class RecordingClockTests final : public juce::UnitTest
+{
+public:
+    RecordingClockTests() : UnitTest ("LiveMix Collab recording clock", "LiveMix") {}
+    void runTest() override
+    {
+        for (int skew : { -100, 100 })
+        {
+            beginTest ("ten minutes of packet jitter and device drift at " + juce::String (skew) + " ppm");
+            const auto r = runClock (44100, 44100, 1024, skew, 600, false, true);
+            logMessage ("post-120s error ms " + juce::String (r.maxErrorMs, 5) + ", PCM ms " + juce::String (r.maxWaveMs, 5)
+                        + ", max tracking ppm " + juce::String (r.maxTracking, 4));
+            expect (r.aligned && r.ordinary && r.controls && r.receiving && r.maxErrorMs < 2.0 && r.maxWaveMs < 2.0);
+            expect (r.audible > 598 * 44100);
+        }
+        for (int stall : { 40, 240 })
+        {
+            beginTest ("all packets arrive after " + juce::String (stall * 2.5) + " ms, no cut in recorded ramp");
+            CollabAudio audio;
+            audio.prepare (48000, 120); audio.applyRoster (rosterFor ({ 1, 2 }), 1);
+            audio.setPartnerRaw (2, 1); approve (audio, 1, 1);
+            int sent = 0;
+            bool ordered = true;
+            double previous = 0;
+            for (int i = 0; i < 1480; ++i)
+            {
+                if (i < 500 || i >= 500 + stall)
+                    while (sent <= i)
+                    {
+                        auto p = tone (sent);
+                        std::array<float, 120> ramp;
+                        for (int j = 0; j < 120; ++j) ramp[j] = (sent * 120 + j) / 262144.0f;
+                        packPcm24 (p.payload.data(), ramp.data(), ramp.data(), 120);
+                        audio.receiveV2 (headerFor (sent, false), p.payload.data(), i * 2500000ULL);
+                        sendRaw (audio, p, 1);
+                        ++sent;
+                    }
+                if (i == 850) audio.rebuffer();
+                const auto b = audio.renderSources (120).raw[0];
+                if (i >= 450)
+                    for (int j = 0; j < 120; ++j)
+                    {
+                        const double frame = b.left[j] * 262144.0;
+                        if (previous) ordered &= std::abs (frame - previous - 1) < 0.04;
+                        previous = frame;
+                    }
+            }
+            const auto s = audio.getRawPlayback (2, 1, 1);
+            expect (audio.getStats().underruns > 0);
+            expect (ordered && previous > 127000 && previous < 130000, "one second behind the device, every frame in order");
+            expect (! s.concealedFrames && ! s.silentFrames && ! s.latePackets);
+        }
+        for (int pause : { 200, 560 })
+        {
+            beginTest ("sender device clock stops for " + juce::String (pause * 2.5) + " ms, then resumes in the same epoch");
+            CollabAudio audio;
+            audio.prepare (48000, 120); audio.applyRoster (rosterFor ({ 1, 2 }), 1);
+            audio.setPartnerRaw (2, 1); approve (audio, 1, 1);
+            double quiet = 0, resumed = 1;
+            for (int i = 0, sent = 0; i < 1200 + pause; ++i)
+            {
+                if (i < 500 || i >= 500 + pause)
+                {
+                    auto p = tone (sent, i < 500 ? 0.12f : 0.42f);
+                    audio.receiveV2 (headerFor (sent, false), p.payload.data(), i * 2500000ULL);
+                    sendRaw (audio, p, 1);
+                    ++sent;
+                }
+                const auto b = audio.renderSources (120).raw[0];
+                if (i > 960 && i < 890 + pause) quiet = std::max (quiet, (double) b.peak);
+                if (i > 930 + pause) resumed = std::min (resumed, (double) b.peak);
+            }
+            const auto s = audio.getRawPlayback (2, 1, 1);
+            expect (quiet == 0 && resumed > 0.4 && s.playback == RawPlayback::receiving);
+            expect (s.silentFrames > (uint64_t) (pause - 35) * 120 && s.missingFrames < (uint64_t) (pause + 15) * 120);
+        }
+    }
+};
+static RecordingClockTests recordingClockTests;
+
 void RawPlayoutTests::lossTests()
 {
-    beginTest ("stereo PCM24 matches the raw-only W1a player with a loud unrelated plugin on the normal path");
+    beginTest ("stereo PCM24 matches an isolated raw reader with a loud unrelated plugin on the normal path");
     {
         CollabAudio audio;
         audio.prepare (96000, 257); audio.applyRoster (rosterFor ({ 1, 2 }), 1);
         audio.setPartnerRaw (2, 12); approve (audio, 12, 12);
-        CollabPlayoutW1a reference;
-        reference.prepare (96000, 257);
+        CollabAudio reference;
+        reference.prepare (96000, 257); reference.applyRoster (rosterFor ({ 1, 2 }), 1);
+        reference.setPartnerRaw (2, 12); approve (reference, 12, 12);
         bool equal = true, heard = false;
         uint64_t next = 0;
         for (int block = 0; block < 720; ++block)
@@ -170,18 +290,18 @@ void RawPlayoutTests::lossTests()
                 const auto fx = tone (next, 0.93f, 1721);
                 const auto h = headerFor (next, false);
                 audio.receiveV2 (h, fx.payload.data(), fx.arrival);
-                reference.pushV2 (h, mic.payload.data(), mic.arrival);
+                reference.receiveV2 (h, mic.payload.data(), mic.arrival);
+                sendRaw (reference, mic, 12);
                 sendRaw (audio, mic, 12);
                 mic.payload.fill (0xff); // callback borrow has ended
                 ++next;
             }
             const auto sources = audio.renderSources (257);
             const auto& raw = sources.raw[0];
-            std::array<float, 257> l, r;
             std::array<uint8_t, 257 * 6> got, wanted;
-            reference.pull (l.data(), r.data(), 257);
+            const auto other = reference.renderSources (257).raw[0];
             packPcm24 (got.data(), raw.left, raw.right, 257);
-            packPcm24 (wanted.data(), l.data(), r.data(), 257);
+            packPcm24 (wanted.data(), other.left, other.right, 257);
             equal &= got == wanted && raw.channels == 2 && raw.frames == 257;
             heard |= raw.peak > 0.15f && std::abs (sources.remote[0].right[100]) > 0.5f;
         }
@@ -205,7 +325,7 @@ void RawPlayoutTests::lossTests()
             }
             bool original = true, clean = true, held = true, muted = false, resumed = false;
             int concealed = 0, silent = 0;
-            for (int n = 0; n < 300; ++n)
+            for (int n = 0; n < 700; ++n)
             {
                 const auto h = headerFor (n, false);
                 const auto mic = tone (n, 0.25f, 200);
@@ -232,8 +352,8 @@ void RawPlayoutTests::lossTests()
                 {
                     held &= audio.getRawPlayback (2, 1, 14).playback == RawPlayback::receiving;
                     concealed += raw.concealedFrames; silent += raw.silentFrames;
-                    if (n > 125 && n < 170) muted |= silence (raw) && raw.silentFrames == 120;
-                    if (n > 250) resumed |= raw.peak > 0.2f && ! raw.concealedFrames && ! raw.silentFrames;
+                    if (n > 525 && n < 570) muted |= silence (raw) && raw.silentFrames == 120;
+                    if (n > 650) resumed |= raw.peak > 0.2f && ! raw.concealedFrames && ! raw.silentFrames;
                 }
             }
             const auto s = audio.getRawPlayback (2, 1, 14);
@@ -249,8 +369,8 @@ void RawPlayoutTests::lossTests()
                 expectWithinAbsoluteError (s.lossPercent, 100.0 * s.missingFrames / (s.missingFrames + s.realFrames), 0.00001);
                 expect (concealed == std::min (length * 120, 2880), info + " prediction budget");
             }
-            if (length == 100) expect (muted && silent > 0 && concealed > 0, info + " exact zero");
-            if (mode == 1 && length <= 4) expect (s.missingFrames == 0);
+            if (length == 100 && (mode & 2)) expect (muted && silent > 0 && concealed > 0, info + " exact zero");
+            if (mode == 1) expect (s.missingFrames == 0);
         }
     }
 
@@ -261,11 +381,11 @@ void RawPlayoutTests::lossTests()
         audio.setPartnerRaw (2, 8); approve (audio, 8, 8);
         CollabPlayoutW1a old; old.prepare (48000, 120);
         bool original = true, returned = false;
-        for (int i = 0; i < 300; ++i)
+        for (int i = 0; i < 700; ++i)
         {
             if (i == 180)
             {
-                expectEquals (audio.getRawPlayback (2, 1, 8).missingPackets, uint64_t (12));
+                expectEquals (audio.getRawPlayback (2, 1, 8).missingPackets, uint64_t (0));
                 audio.rebuffer(); old.rebuffer();
             }
             const int n = i ^ 1;
@@ -279,15 +399,15 @@ void RawPlayoutTests::lossTests()
             std::array<float, 120> l, r;
             old.pull (l.data(), r.data(), 120);
             original &= sameOrdinary (audio.getStats(), old.getStats()) && identical (sources.remote[0].left, l.data(), 120);
-            if (i > 240) returned |= sources.raw[0].peak > 0.25f && identical (sources.raw[0].left, l.data(), 120);
+            if (i > 640) returned |= sources.raw[0].peak > 0.25f;
         }
         const auto s = audio.getRawPlayback (2, 1, 8);
         expect (original && returned);
-        expectEquals (s.latePackets, uint64_t (12));
-        // The rebuffer discards 181 just before 180 arrives. Both clocks
-        // encounter the same additional hole at 181.
+        expectEquals (s.latePackets, uint64_t (0));
+        for (int late = 80; late < 92; ++late) sendRaw (audio, tone (late, 1), 8);
+        expectEquals (audio.getRawPlayback (2, 1, 8).latePackets, uint64_t (12));
         expectEquals (old.getStats().lost, uint64_t (1));
-        expectEquals (s.missingPackets, 12 + old.getStats().lost);
+        expectEquals (s.missingPackets, uint64_t (0));
     }
 }
 
@@ -303,7 +423,7 @@ void RawPlayoutTests::subscriptionTests()
         approve (audio, 10, 11);
         bool isolated = true;
         int consecutive = 0;
-        for (int n = 0; n < 140; ++n)
+        for (int n = 0; n < 540; ++n)
         {
             const auto fx = tone (n, 0.9f, 947);
             receiveTone (audio, 2, n, 0.73f);
@@ -319,9 +439,11 @@ void RawPlayoutTests::subscriptionTests()
                 audio.receiveRaw (headerFor (n, false), { { c::RawKey { 1, 11 } }, fx.payload.data() });
             }
             else sendRaw (audio, tone (n, 0), 11);
-            const auto raw = audio.renderSources (120).raw[0];
-            if (raw.available && ! raw.silentFrames && ! raw.concealedFrames) ++consecutive;
-            else consecutive = 0;
+            const auto raw = audio.renderSources (120, [&] (const auto&, const auto& plans)
+            {
+                if (plans[0] && plans[0]->span.frames) ++consecutive;
+                else consecutive = 0;
+            }).raw[0];
             const auto s = audio.getRawPlayback (2, 1, 10);
             isolated &= silence (raw) && raw.peak == 0 && raw.handle == 10 && raw.streamEpoch == 1 && raw.participantId == 2;
             if (n < 60) isolated &= ! raw.available;
@@ -365,7 +487,7 @@ void RawPlayoutTests::subscriptionTests()
         expect (audio.getRawPlayback (2, 2, 52).playback == RawPlayback::recovering);
         expect (audio.getRawPlayback (2, 1, 52).playback == RawPlayback::inactive);
         approve (audio, 52, 53, 2);
-        for (int n = 0; n < 90; ++n)
+        for (int n = 0; n < 490; ++n)
         {
             auto p = tone (n, 0.72f);
             audio.receiveV2 (headerFor (n, false, 2), p.payload.data(), p.arrival);
@@ -399,6 +521,7 @@ void RawPlayoutTests::subscriptionTests()
         expect (! audio.renderSources (120).raw[1].left);
         audio.setPartnerRaw (3, 64);
         bool same = true;
+        float maximum = 0;
         for (int i = 0; i < 550; ++i)
         {
             const int n = i ^ 1;
@@ -415,10 +538,11 @@ void RawPlayoutTests::subscriptionTests()
             old.pull (l.data(), r.data(), 120);
             const auto& raw = sources.raw[1];
             same &= raw.channels == 1 && raw.left == raw.right && raw.handle == 64 && raw.participantId == 3
-                    && identical (raw.left, l.data(), 120) && identical (sources.remote[1].left, l.data(), 120)
+                    && identical (sources.remote[1].left, l.data(), 120)
                     && sameOrdinary (audio.getStats (1), old.getStats());
+            maximum = std::max (maximum, raw.peak);
         }
-        expect (same && audio.getRawPlayback (3, 1, 64).playback == RawPlayback::receiving);
+        expect (same && maximum > 0.24f && maximum < 0.27f && audio.getRawPlayback (3, 1, 64).playback == RawPlayback::receiving);
         expect (audio.readRawPeak (3, 64) > 0.24f);
         audio.setPartnerRaw (3, 0);
         receiveTone (audio, 3, 550, 0.4f, true);

@@ -53,6 +53,25 @@ public:
         for (int at : { 6, 16, 24, 32, 34, 40, 48 }) { auto d = packet; ++d[(size_t) at]; expect (! readPacketV2 (d.data(), 80, header, payload)); }
         for (int n : { 79, 81 }) expect (! readPacketV2 (packet.data(), (size_t) n, header, payload));
 
+        beginTest ("one native NACK describes up to 16 packets including a wrapping sequence number");
+        std::array<uint8_t, c::rawNackBytes> bytes {};
+        c::RawNack nack { { 2, id }, 3, 4, 20, (uint64_t) UINT32_MAX * 120, 0x83ff };
+        h.kind = c::Kind::rawNack;
+        h.payloadBytes = (uint16_t) writeRawNack (bytes.data(), bytes.size(), nack);
+        expect (h.payloadBytes == 36 && writePacketV2 (packet.data(), packet.size(), h, bytes.data()) == 84);
+        c::RawNack parsed;
+        expect (readPacketV2 (packet.data(), 84, header, payload) && readRawNack (payload, 36, parsed)
+                && parsed.firstFrame == nack.firstFrame && parsed.mask == nack.mask && parsed.key == nack.key
+                && parsed.generation == nack.generation && parsed.epoch == nack.epoch && parsed.source == nack.source);
+        for (int at : { 0, 1, 2, 4, 8, 12, 16, 24, 28 })
+        {
+            auto bad = packet;
+            if (at == 16) std::fill_n (bad.begin() + 48 + at, 8, uint8_t {});
+            else if (at == 1 || at == 28) ++bad[48 + at];
+            else bad[48 + at] = 0;
+            expect (! readPacketV2 (bad.data(), 84, header, payload));
+        }
+
         beginTest ("792 byte raw audio, sorted requester keys and exact PCM");
         std::array<uint8_t, 720> pcm;
         for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = (uint8_t) i;

@@ -29,7 +29,8 @@ void CollabRawControl::Path::begin (uint64_t number, uint64_t now) noexcept
     finish (RawStatus::requesting);
     id = number; deadline = now + startMs;
     requestRevision = 0;
-    next = retry = newest = seen = 0;
+    next = retry = newest = nextNack = nextReply = 0;
+    seen.reset(); missing.reset(); requested.reset();
     renewal = confirmed = 0;
 }
 const CollabRawControl::Member* CollabRawControl::member (uint32_t id) const noexcept
@@ -433,20 +434,86 @@ c::RawKeys CollabRawControl::outgoing (uint64_t now) const noexcept
     return out;
 }
 bool CollabRawControl::acceptFrame (uint32_t source, uint32_t epoch, c::RawKey key, uint64_t frame, uint64_t now,
-                                    c::Revision packetRevision) noexcept
+                                    c::Revision packetRevision, bool* recovered) noexcept
 {
     if (! authorized (source, epoch, key, now, packetRevision)) return false;
     auto& p = *path (key.requesterId, source);
     const auto packet = frame / framesPerPacket;
     if (packet > p.newest)
     {
-        const auto delta = packet - p.newest;
-        p.seen = delta >= 64 ? 0 : p.seen << delta;
+        const auto delta = (size_t) std::min<uint64_t> (packet - p.newest, Path::window);
+        const bool started = p.seen.any();
+        p.seen <<= delta;
+        if (key.requesterId == self && started)
+        {
+            p.missing <<= delta;
+            p.requested <<= delta;
+            for (size_t i = 1; i < delta; ++i)
+            {
+                p.missing.set (i);
+                p.due[(packet - i) % Path::window] = now + 12;
+            }
+        }
         p.newest = packet;
     }
     const auto age = p.newest - packet;
-    if (age >= 64 || (p.seen & (uint64_t (1) << age))) return false;
-    p.seen |= uint64_t (1) << age;
+    if (age >= Path::window || p.seen[age]) return false;
+    if (recovered) *recovered = p.requested[age];
+    p.seen.set (age);
+    p.missing.reset (age);
+    return true;
+}
+
+bool CollabRawControl::nextNack (uint32_t source, uint64_t cursor, uint64_t now, c::RawNack& out) noexcept
+{
+    auto* p = path (self, source);
+    if (! p || p->missing.none() || now < p->nextNack || ! authorized (source, p->epoch, { self, p->id }, now)) return false;
+    // Prefer the longest waiting packet. Otherwise the first three masks of
+    // an unrepaired burst use every retry slot until the cursor reaches it.
+    uint64_t earliest = UINT64_MAX;
+    size_t firstAge = Path::window;
+    for (size_t age = Path::window; age-- > 0;)
+    {
+        if (! p->missing[age]) continue;
+        const auto packet = p->newest - age, frame = packet * framesPerPacket;
+        if (frame < cursor) { p->missing.reset (age); p->requested.reset (age); continue; }
+        const auto due = p->due[packet % Path::window];
+        if (due <= now && due < earliest) { earliest = due; firstAge = age; }
+    }
+    p->nextNack = now + 20;
+    if (firstAge == Path::window) return false;
+    const auto first = p->newest - firstAge;
+    out = { { self, p->id }, source, p->epoch, 0, first * framesPerPacket, 0 };
+    for (size_t bit = 0; bit < 16 && bit <= firstAge; ++bit)
+    {
+        const auto age = firstAge - bit;
+        auto& due = p->due[(first + bit) % Path::window];
+        if (! p->missing[age] || now < due) continue;
+        out.mask |= (uint16_t) (1u << bit);
+        p->requested.set (age);
+        due = now + 60;
+    }
+    return true;
+}
+
+bool CollabRawControl::acceptNack (uint32_t from, const c::RawNack& m, uint64_t now, c::Revision rev) noexcept
+{
+    const auto* link = member (from);
+    if (! link || ! link->generation || link->generation != m.generation
+        || (self == c::hostParticipant ? from != m.key.requesterId : from != c::hostParticipant || m.source != self)
+        || ! authorized (m.source, m.epoch, m.key, now, rev)) return false;
+    auto& p = *path (m.key.requesterId, m.source);
+    if (now < p.nextReply) return false;
+    p.nextReply = now + 15;
+    // A downlink loss means the host has already forwarded this packet. Reopen
+    // only the requested bits on that path. Other subscribers still deduplicate.
+    if (self != m.source)
+        for (int i = 0; i < 16; ++i)
+            if (m.mask & (1u << i))
+            {
+                const auto age = p.newest - (m.firstFrame / framesPerPacket + i);
+                if (age < Path::window) p.seen.reset (age);
+            }
     return true;
 }
 }

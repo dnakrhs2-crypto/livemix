@@ -80,6 +80,7 @@ private:
     friend class gocue::livemix::MixEngine;
     friend class StudioController;
     friend struct StudioEngineTestAccess;
+    bool finishPartnerTake();
     void setPartnerInputs (PartnerDirectory*, const PartnerInputs&);
     void clearTakeQuality();
     float readPartnerLevel (const juce::Uuid& trackId, int side) noexcept;

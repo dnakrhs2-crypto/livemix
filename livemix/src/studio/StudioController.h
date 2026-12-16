@@ -73,7 +73,8 @@ public:
     /** The record button / the '레코딩 녹음 시작' hotkey: a take on the armed tracks from the playhead. "" or why not
         (also sent to onMessage). Already recording: nothing. Optional typed reason for this attempt. */
     juce::String record (RecordingBlock* blocked = nullptr);
-    void stop();
+    void stopTransport();  // user stop: release transport now, finish partner WAVs on the writer
+    void stop();           // also joins and places any pending take (save, close, next take)
     bool getReturnToStart() const;             // playback stops at its origin by default
     void setReturnToStart (bool);
     bool isPlaying() const noexcept;

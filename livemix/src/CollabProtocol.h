@@ -61,6 +61,8 @@ bool readPacketV2 (const void*, size_t bytes, contracts::HeaderV2&, const uint8_
 bool validRawControl (const contracts::RawControl&) noexcept;
 size_t writeRawControl (uint8_t*, size_t capacity, const contracts::RawControl&) noexcept;
 bool readRawControl (const uint8_t*, size_t bytes, contracts::RawControl&) noexcept;
+size_t writeRawNack (uint8_t*, size_t capacity, const contracts::RawNack&) noexcept;
+bool readRawNack (const uint8_t*, size_t bytes, contracts::RawNack&) noexcept;
 size_t writeRawAudio (uint8_t*, size_t capacity, const contracts::RawAudioView&) noexcept;
 bool readRawAudio (const uint8_t*, size_t bytes, contracts::RawAudioView&) noexcept;
 void packPcm16 (uint8_t*, const float* mono, int frames) noexcept;

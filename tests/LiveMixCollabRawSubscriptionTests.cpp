@@ -72,6 +72,50 @@ public:
     LiveMixCollabRawSubscriptionTests() : UnitTest ("LiveMix Collab raw subscriptions", "LiveMix") {}
     void runTest() override
     {
+        beginTest ("reorder grace, repeated NACK, cursor deadline and current end-to-end lease");
+        {
+            Star s; s.connect();
+            const c::RawKey key { 2, s.start (2, 3) };
+            s.drain();
+            auto& receiver = *s.nodes[2];
+            c::RawNack nack;
+            expect (receiver.acceptFrame (3, 1, key, 0, 0, 1));
+            expect (receiver.acceptFrame (3, 1, key, 12 * 120, 1, 1));
+            expect (receiver.acceptFrame (3, 1, key, 120, 4, 1));
+            expect (! receiver.nextNack (3, 0, 10, nack));
+            expect (receiver.nextNack (3, 0, 32, nack) && nack.firstFrame == 240 && nack.mask == 1023);
+            nack.generation = 20;
+            expect (s.nodes[1]->acceptNack (2, nack, 32, 1));
+            expect (! s.nodes[1]->acceptNack (2, nack, 33, 1));
+            expect (! s.nodes[3]->acceptNack (1, nack, 33, 1));
+            nack.generation = 30;
+            expect (s.nodes[3]->acceptNack (1, nack, 34, 1));
+            bool recovered = false;
+            expect (receiver.acceptFrame (3, 1, key, 360, 47, 1, &recovered) && recovered);
+            expect (! receiver.nextNack (3, 0, 75, nack));
+            expect (receiver.nextNack (3, 0, 100, nack) && nack.mask == 1021);
+            expect (! receiver.nextNack (3, 12 * 120, 185, nack));
+            nack = { key, 3, 2, 30, 240, 1 };
+            expect (! s.nodes[3]->acceptNack (1, nack, 185, 1));
+            nack.epoch = 1; ++nack.key.requestId;
+            expect (! s.nodes[3]->acceptNack (1, nack, 185, 1));
+            receiver.stop (3, key.requestId, 200); s.drain();
+            nack.key = key;
+            expect (! s.nodes[3]->acceptNack (1, nack, 201, 1));
+        }
+        beginTest ("retries for a long burst do not starve its later packets");
+        {
+            Star s; s.connect();
+            const c::RawKey key { 2, s.start (2, 3) };
+            s.drain();
+            auto& receiver = *s.nodes[2];
+            c::RawNack nack;
+            expect (receiver.acceptFrame (3, 1, key, 0, 0, 1));
+            expect (receiver.acceptFrame (3, 1, key, 65 * 120, 1, 1));
+            for (int i = 0; i < 5; ++i)
+                expect (receiver.nextNack (3, 0, 20 + i * 20, nack)
+                        && nack.firstFrame == (1 + (i % 4) * 16) * 120 && nack.mask == 0xffff);
+        }
         beginTest ("roster ACK gates both links, host relay and per-source support are independent");
         {
             Star s; s.tick (0);
@@ -290,6 +334,9 @@ public:
             expect (s.nodes[1]->acceptFrame (3, 1, key, 120, 2499, 1));
             expect (! s.nodes[1]->acceptFrame (3, 1, key, 120, 2499, 1));
             expect (s.nodes[1]->acceptFrame (3, 1, key, 0, 2499, 1));
+            expect (s.nodes[1]->acceptFrame (3, 1, key, 300 * 120, 2499, 1));
+            expect (s.nodes[1]->acceptFrame (3, 1, key, 60 * 120, 2499, 1), "600 ms late is still useful");
+            expect (! s.nodes[1]->acceptFrame (3, 1, key, 60 * 120, 2499, 1));
             expect (! s.nodes[1]->acceptFrame (3, 1, { 2, id + 1 }, 240, 2499, 1));
             expect (s.nodes[3]->outgoing (2499)[0] == key);
             for (unsigned n : { 1u, 3u })

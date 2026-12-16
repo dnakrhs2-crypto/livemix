@@ -329,6 +329,7 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
     }
     template <typename F> bool edit (F&& operation)
     {
+        if (finishing) owner.stop();
         if (engine.isRecording()) return false;
         auto next = session;
         if (! operation (next)) return false;
@@ -351,6 +352,7 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
     }
     bool restoreHistory (bool undo)
     {
+        if (finishing) owner.stop();
         if (engine.isRecording()) return false;
         owner.endGesture();
         auto& stack = undo ? history.undoStack : history.redoStack;
@@ -395,7 +397,7 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
     std::optional<Session> gesture;
     juce::File file, backupFile, working;
     juce::File exportFolder;   // where an export of this session went, when not the session's own folder
-    bool open = false, transportStarted = false, takeStarted = false;
+    bool open = false, transportStarted = false, takeStarted = false, finishing = false;
     Frames origin = 0;
     std::shared_ptr<int> lifetime = std::make_shared<int> (0);
     std::thread exporter;
@@ -431,15 +433,17 @@ const Session& StudioController::getSession() const noexcept { return impl->sess
 const Selection& StudioController::getSelection() const noexcept { return impl->selection; }
 void StudioController::setSelection (const Selection& sel)
 {
+    if (impl->finishing) stop();
     impl->selection = sel;
     impl->selection.start = std::max<Frames> (0, sel.start);
     impl->selection.end = std::max (impl->selection.start, sel.end);
     if (! isPlaying()) impl->session.playhead = impl->selection.start;
     impl->changed();
 }
-Frames StudioController::getPlayhead() const noexcept { return isPlaying() ? impl->engine.getPosition() : impl->session.playhead; }
+Frames StudioController::getPlayhead() const noexcept { return isPlaying() || impl->finishing ? impl->engine.getPosition() : impl->session.playhead; }
 void StudioController::setPlayhead (Frames at)
 {
+    if (impl->finishing) stop();
     if (isPlaying()) return;
     impl->session.playhead = impl->selection.start = impl->selection.end = std::max<Frames> (0, at);
     impl->changed();
@@ -448,7 +452,7 @@ juce::File StudioController::getFile() const { return impl->file; }
 juce::File StudioController::getOpenedFile() const { return isFromBackup() ? impl->backupFile : impl->file; }
 bool StudioController::hasFile() const noexcept { return impl->file != juce::File(); }
 juce::String StudioController::getDisplayName() const { return hasFile() ? impl->file.getFileNameWithoutExtension() : tr ("새 세션"); }
-bool StudioController::isDirty() const noexcept { return isRecording() || ! sameContents (impl->session, impl->saved); }
+bool StudioController::isDirty() const noexcept { return impl->finishing || isRecording() || ! sameContents (impl->session, impl->saved); }
 bool StudioController::isFromBackup() const noexcept { return impl->backupFile != juce::File(); }
 void StudioController::newSession() { stop(); impl->reset ({}, {}); }
 juce::File StudioController::getSessionChooserDirectory() const
@@ -578,7 +582,7 @@ void StudioController::backupIfChanged (juce::Time now)
 }
 void StudioController::togglePlay()
 {
-    if (isPlaying()) { stop(); return; }
+    if (isPlaying()) { stopTransport(); return; }
     if (impl->transportStarted) stop();
     if (impl->followDeviceRate()) impl->publish();
     impl->origin = impl->session.playhead;
@@ -631,8 +635,15 @@ juce::String StudioController::record (RecordingBlock* blocked)
     impl->changed();
     return {};
 }
+void StudioController::stopTransport()
+{
+    if (! impl->engine.finishPartnerTake()) { stop(); return; }
+    impl->finishing = true;
+    impl->changed();
+}
 void StudioController::stop()
 {
+    impl->finishing = false;
     const auto position = impl->engine.getPosition();
     const auto takes = impl->engine.stop();
     if (! impl->transportStarted && takes.empty()) return;
@@ -752,6 +763,7 @@ juce::Uuid StudioController::duplicateTrack (const juce::Uuid& id)
 }
 bool StudioController::deleteTrack (const juce::Uuid& id)
 {
+    if (impl->finishing) stop();
     if (! canDeleteTrack (id)) return false;
     endGesture();
     const auto trackId = id;
@@ -769,6 +781,7 @@ bool StudioController::deleteTrack (const juce::Uuid& id)
 }
 bool StudioController::beginGesture()
 {
+    if (impl->finishing) stop();
     if (isRecording() || impl->gesture) return false;
     impl->gesture = impl->session;
     return true;
@@ -808,6 +821,7 @@ bool StudioController::hasRecordingInput (const Track& track) const noexcept
 }
 void StudioController::setRecArm (const juce::Uuid& id, bool on)
 {
+    if (impl->finishing) stop();
     // the transport's, not an edit (a session opens with all ● off): no undo step, no unsaved change
     auto* track = impl->session.findTrack (id);
     if (track && track->partner)
@@ -871,6 +885,7 @@ float StudioController::readInputLevel (const juce::Uuid& id, int side)
 }
 void StudioController::setPartnerDirectory (PartnerDirectory* directory)
 {
+    if (impl->finishing) stop();
     if (impl->directory == directory) return;
     impl->attach (directory);
     syncPartners();
@@ -903,6 +918,7 @@ PartnerTakeQuality StudioController::getTakeQuality (const juce::Uuid& id) const
 }
 void StudioController::cancelPartnerRequests()
 {
+    if (impl->finishing) stop();
     impl->cancelAll();
     if (impl->open && impl->directory) syncPartners();
 }
@@ -1042,6 +1058,7 @@ int StudioController::getSessionGeneration() const noexcept { return impl->gener
 void StudioController::exportAsync (const ExportOptions& options, std::function<void (double)> progress,
                                     std::function<void (const ExportResult&)> done)
 {
+    if (impl->finishing) stop();
     if (impl->exporting) return;
     if (impl->exporter.joinable()) impl->exporter.join();
     impl->exporting = true;

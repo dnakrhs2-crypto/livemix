@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 
+namespace gocue::livemix::collab { struct RawPlan; }
 namespace gocue::livemix::studio
 {
 inline constexpr int maxConnectedPartners = 2;
@@ -101,6 +102,7 @@ struct PartnerRawBlock
     const float* right = nullptr;
     bool available = false;
     int concealedFrames = 0, silentFrames = 0;
+    const collab::RawPlan* plan = nullptr;
 };
 using PartnerRawBlocks = std::array<PartnerRawBlock, maxConnectedPartners>;
 }

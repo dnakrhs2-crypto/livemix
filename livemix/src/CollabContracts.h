@@ -48,7 +48,7 @@ enum class Kind : std::uint8_t
 {
     audio = 1, ping = 4, pong = 5, bye = 6, punch = 8,
     offer = 9, offerAck = 10, roster = 11, rosterAck = 12, streamRestart = 13,
-    rawControl = 14, rawAudio = 15
+    rawControl = 14, rawAudio = 15, rawNack = 16
 };
 // Exactly one audio format, or none for control packets; not combinable formats.
 enum class Flags : std::uint16_t { none = 0, stereoPcm24 = 1, monoPcm16 = 2 };
@@ -112,6 +112,19 @@ struct RawKey
     bool operator== (const RawKey& k) const noexcept { return requesterId == k.requesterId && requestId == k.requestId; }
 };
 using RawKeys = std::array<RawKey, remoteSlots>;
+// Bit i asks for firstFrame + i * packetFrames. A relay replaces only the
+// link generation and the outer header, preserving the end-to-end key.
+struct RawNack
+{
+    RawKey key;
+    ParticipantId source = 0;
+    StreamEpoch epoch = 0;
+    ConnectionGeneration generation = 0;
+    std::uint64_t firstFrame = 0;
+    std::uint16_t mask = 0;
+};
+inline constexpr std::size_t rawNackBytes = 36;
+static_assert (v2HeaderBytes + rawNackBytes <= maxPacketBytes);
 struct RawAudioView
 {
     RawKeys keys {};

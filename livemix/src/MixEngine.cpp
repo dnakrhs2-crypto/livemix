@@ -1131,17 +1131,20 @@ void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* c
             const bool hasPair = first + 1 < routedCount && routedOutputs[first] != nullptr && routedOutputs[first + 1] != nullptr;
             addToOutputs (routedOutputs, routedCount, hasPair ? first : mainFirst, studioPlayback, routedOffset, n);
         }
-        const auto sources = collab.renderSources (n);
-        studio::PartnerRawBlocks partners {};
-        static_assert (studio::maxConnectedPartners == collab::contracts::remoteSlots);
-        for (size_t i = 0; i < partners.size(); ++i)
+        const auto sources = collab.renderSources (n, [&] (const auto& raw, const auto& plans)
         {
-            const collab::contracts::PartnerRawBlock& raw = sources.raw[i];
-            // The Studio handle stays fixed when a source epoch gets a fresh wire request.
-            partners[i] = { raw.participantId, raw.handle, raw.streamEpoch, raw.channels, raw.frames,
-                            raw.left, raw.right, raw.available, raw.concealedFrames, raw.silentFrames };
-        }
-        studioEngine.capturePartnerRaw (partners);
+            studio::PartnerRawBlocks partners {};
+            static_assert (studio::maxConnectedPartners == collab::contracts::remoteSlots);
+            for (size_t i = 0; i < partners.size(); ++i)
+            {
+                const auto& b = raw[i];
+                if (! plans[i] || ! plans[i]->span.frames) continue;
+                // Stamp the current transport block. The delayed PCM belongs
+                // to a different block and must never enter this reservation.
+                partners[i] = { b.participantId, b.handle, b.streamEpoch, b.channels, n, nullptr, nullptr, true, 0, 0, plans[i] };
+            }
+            studioEngine.capturePartnerRaw (partners);
+        });
         studioEngine.commitChunk (n);
         finishOutput (outputs, numOutputs, offset, sources, split ? monitorStage.getArrayOfWritePointers() : nullptr, monitorOutput,
                       { masterBus.getReadPointer (0), masterBus.getReadPointer (1) });

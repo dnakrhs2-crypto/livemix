@@ -157,6 +157,30 @@ bool readRawControl (const uint8_t* p, size_t bytes, contracts::RawControl& resu
     result = m; return true;
 }
 
+static bool validNack (const contracts::RawNack& m) noexcept
+{
+    return m.key.requesterId && m.key.requestId && m.source && m.source != m.key.requesterId
+        && m.epoch && m.generation && (m.mask & 1) && m.firstFrame % framesPerPacket == 0
+        && m.firstFrame <= UINT64_MAX - 16 * framesPerPacket;
+}
+size_t writeRawNack (uint8_t* p, size_t capacity, const contracts::RawNack& m) noexcept
+{
+    if (! p || capacity < contracts::rawNackBytes || ! validNack (m)) return 0;
+    p[0] = contracts::rawVersion; p[1] = 0; put (p + 2, m.mask, 2);
+    put (p + 4, m.key.requesterId, 4); put (p + 8, m.source, 4); put (p + 12, m.epoch, 4);
+    put (p + 16, m.key.requestId, 8); put (p + 24, m.generation, 4); put (p + 28, m.firstFrame, 8);
+    return contracts::rawNackBytes;
+}
+bool readRawNack (const uint8_t* p, size_t bytes, contracts::RawNack& result) noexcept
+{
+    if (! p || bytes != contracts::rawNackBytes || p[0] != contracts::rawVersion || p[1]) return false;
+    contracts::RawNack m { { (uint32_t) get (p + 4, 4), get (p + 16, 8) }, (uint32_t) get (p + 8, 4),
+                           (uint32_t) get (p + 12, 4), (uint32_t) get (p + 24, 4), get (p + 28, 8),
+                           (uint16_t) get (p + 2, 2) };
+    if (! validNack (m)) return false;
+    result = m;
+    return true;
+}
 namespace
 {
 bool validKeys (const contracts::RawKeys& keys) noexcept
@@ -170,6 +194,11 @@ bool validExtension (const contracts::HeaderV2& h, const uint8_t* p) noexcept
     {
         contracts::RawAudioView v;
         return readRawAudio (p, h.payloadBytes, v) && v.keys[0].requesterId != h.origin && v.keys[1].requesterId != h.origin;
+    }
+    if (h.kind == contracts::Kind::rawNack)
+    {
+        contracts::RawNack nack;
+        return readRawNack (p, h.payloadBytes, nack);
     }
     contracts::RawControl m;
     return h.kind != contracts::Kind::rawControl || readRawControl (p, h.payloadBytes, m);
@@ -221,6 +250,7 @@ bool validHeaderV2 (const contracts::HeaderV2& h) noexcept
         case K::bye: case K::punch: return h.payloadBytes == 0;
         case K::rosterAck: return h.payloadBytes == 0 && h.rosterRevision != 0;
         case K::rawControl: return h.payloadBytes == contracts::rawControlBytes && h.rosterRevision != 0;
+        case K::rawNack: return h.payloadBytes == contracts::rawNackBytes && h.rosterRevision != 0;
         case K::offer: case K::offerAck: return h.payloadBytes == 16 && h.rosterRevision != 0;
         case K::roster: return h.payloadBytes >= 39 && h.payloadBytes <= 674 && h.rosterRevision != 0;
         default: return false;

@@ -53,14 +53,20 @@ void lm_asrc_reset(lm_asrc* s)
     memset(s + 1, 0, (size_t) s->channels * LM_TAPS * sizeof(float));
 }
 
-void lm_asrc_clear_channels(lm_asrc* s, int first_channel)
+double lm_asrc_input_offset(const lm_asrc* s)
 {
-    float* history = (float*) (s + 1);
-    int i;
-    if (first_channel < 0 || first_channel >= s->channels) return;
-    for (i = 0; i < LM_TAPS; ++i)
-        memset(history + (size_t) i * s->channels + first_channel, 0,
-               (size_t) (s->channels - first_channel) * sizeof(float));
+    return s->phase + s->pending - 1.0;
+}
+
+void lm_asrc_prime(lm_asrc* s, double phase, const float* preceding, int frames)
+{
+    lm_asrc_reset(s);
+    if (phase >= 0.0 && phase < 1.0) s->phase = phase;
+    if (preceding && frames > 0) {
+        const int n = frames < LM_TAPS ? frames : LM_TAPS;
+        memcpy((float*)(s + 1) + (LM_TAPS - n) * s->channels,
+               preceding + (frames - n) * s->channels, (size_t)n * s->channels * sizeof(float));
+    }
 }
 
 int lm_asrc_align_clock_and_clear_history(lm_asrc* s, const lm_asrc* clock)

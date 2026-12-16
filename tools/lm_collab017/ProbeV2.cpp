@@ -60,6 +60,9 @@ juce::var rawJson (const CollabSession& session, bool sending)
     o->setProperty ("relayed", (juce::int64) stats.relayed);
     o->setProperty ("droppedInput", (juce::int64) stats.droppedInput);
     o->setProperty ("droppedOutput", (juce::int64) stats.droppedOutput);
+    o->setProperty ("nackRequests", (juce::int64) stats.nackRequests);
+    o->setProperty ("recovered", (juce::int64) stats.recovered);
+    o->setProperty ("resent", (juce::int64) stats.resent);
     juce::Array<juce::var> rows;
     const auto snapshot = [] { const std::lock_guard<std::mutex> lock (pathMutex); return paths; }();
     for (const auto& [key, counts] : snapshot)
@@ -407,6 +410,8 @@ public:
                     const auto raw = session.getPartnerRawState (s.participantId, peer.requestHandle);
                     p->setProperty ("wireRequest", (juce::int64) raw.requestId);
                     p->setProperty ("realFrames", (juce::int64) raw.playout.realFrames);
+                    p->setProperty ("alignmentMs", raw.playout.alignmentMs);
+                    p->setProperty ("trackingPpm", raw.playout.trackingPpm);
                 }
         }
         o->setProperty ("tracks", tracks);
@@ -420,7 +425,8 @@ private:
     }
     void finish()
     {
-        controller->stop();
+        if (controller->isRecording()) controller->stopTransport();
+        controller->stop(); // join delayed tracks before exposing any WAV or quality
         for (const auto& t : controller->getSession().tracks)
             for (const auto& clip : t.clips)
             {

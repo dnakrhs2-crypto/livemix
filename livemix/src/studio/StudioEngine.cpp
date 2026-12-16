@@ -1,5 +1,6 @@
 #include "StudioEngine.h"
 #include "StudioAudio.h"
+#include "../CollabRawPlayout.h"
 #include "../Localisation.h"
 #include "../recording/RecordingTypes.h"
 #include <juce_events/juce_events.h>
@@ -126,7 +127,7 @@ class Capture final : private juce::Thread
 {
 public:
     Capture (PeakStore& p, double rateIn, int block, std::function<void (End)> interrupted)
-        : Thread ("LiveMix Studio take writer"), peaks (p), rate (rateIn),
+        : Thread ("LiveMix Studio take writer"), peaks (p), rate (rateIn), maxBlock (block),
           fifo (std::max (2 * block + 1, static_cast<int> (rate * recording::queueSeconds) + 1)),
           onInterrupted (std::move (interrupted)) {}
     ~Capture() override
@@ -156,6 +157,8 @@ public:
                     dest.input = CaptureInput::partnerRaw;
                     dest.participantId = input->participantId;
                     dest.requestId = input->requestId;
+                    dest.plans.resize ((size_t) fifo.getTotalSize());
+                    delay = collab::RawPlan::delay (rate);
                 }
                 else if (t.kind() == TrackKind::deviceInput)
                 {
@@ -180,14 +183,25 @@ public:
                 if (! dest.writer.open (dest.clip.file, rate, dest.clip.fileChannels)) return cannotWrite();
             }
         samples.setSize (lanes, fifo.getTotalSize());
+        if (delay) partnerSamples.setSize (2, maxBlock);
         return startThread() ? juce::Result::ok() : juce::Result::fail (tr ("테이크 쓰기 스레드를 시작할 수 없습니다."));
     }
     void end (End reason) noexcept
     {
+        if (delay && running()) deadline.store (collab::RawReader::nowMs() + 250);
         auto expected = End::running;
         ending.compare_exchange_strong (expected, reason);
     }
     bool running() const noexcept { return ending.load() == End::running; }
+    bool finishing() const noexcept { return asyncStop.load(); }
+    bool finishPartnerTake()
+    {
+        if (! delay || ! running()) return false;
+        asyncStop = true;
+        end (End::stop);
+        notify();
+        return true;
+    }
     bool recordsChannel (const juce::Uuid& id) const noexcept
     {
         return std::any_of (tracks.begin(), tracks.end(), [&] (const auto& t) {
@@ -228,6 +242,12 @@ public:
             if (t->input == CaptureInput::partnerRaw && t->trackId == trackId && t->participantId == raw.participantId
                 && t->requestId == raw.requestId && t->clip.fileChannels == raw.channels)
             {
+                if (raw.plan)
+                {
+                    t->plans[(size_t) index1] = *raw.plan;
+                    t->received = true;
+                    return;
+                }
                 const float* data[] { raw.left, raw.right };
                 receive (*t, data, 0);
                 t->concealed += raw.concealedFrames;
@@ -242,6 +262,7 @@ public:
         {
             if (t->input == CaptureInput::partnerRaw)
             {
+                t->plans[(size_t) index1].span.frames = count1 + count2;
                 if (t->received) t->gap = 0;
                 else
                 {
@@ -297,6 +318,12 @@ private:
         std::uint64_t requestId = 0, gap = 0;
         std::atomic<std::uint64_t> silent { 0 }, longest { 0 };
         std::atomic<std::uint64_t> concealed { 0 }, playoutSilent { 0 };
+        // One entry at the first FIFO frame of each device block, even when
+        // that block wraps. The writer clears ownership before recycling it.
+        std::vector<collab::RawPlan> plans;
+        collab::RawReader reader;
+        std::shared_ptr<collab::RawPackets> epoch;
+        uint64_t wireRequest = 0;
         Clip clip;
         int lane = 0;
         bool received = false;
@@ -313,35 +340,121 @@ private:
         }
         t.received = true;
     }
-    bool write (int start, int count)
+    bool writeTrack (Target& t, const float* l, const float* r, int count)
+    {
+        if (! t.writer.write (l, r, count)) return false;
+        peaks.appendLive (t.clip.file, t.clip.fileChannels, t.writer.frames() - count, l, r, count);
+        t.written.store (t.writer.frames());
+        return true;
+    }
+    bool writeLocal (int start, int count)
     {
         for (auto& t : tracks)
         {
+            if (t->input == CaptureInput::partnerRaw) continue;
             const float* l = samples.getReadPointer (t->lane, start);
             const float* r = t->clip.fileChannels == 2 ? samples.getReadPointer (t->lane + 1, start) : nullptr;
-            if (! t->writer.write (l, r, count)) return false;
-            peaks.appendLive (t->clip.file, t->clip.fileChannels, t->writer.frames() - count, l, r, count);
-            t->written.store (t->writer.frames());
+            if (! writeTrack (*t, l, r, count)) return false;
+        }
+        return true;
+    }
+    bool writePartners (int start, int count, bool hasNext, uint64_t until)
+    {
+        for (auto& t : tracks)
+        {
+            if (t->input != CaptureInput::partnerRaw) continue;
+            auto& plan = t->plans[(size_t) start];
+            auto* l = partnerSamples.getWritePointer (0);
+            auto* r = partnerSamples.getWritePointer (1);
+            if (plan.packets)
+            {
+                const bool entering = t->epoch != plan.packets || t->wireRequest != plan.request;
+                if (entering)
+                {
+                    t->epoch = plan.packets;
+                    t->wireRequest = plan.request;
+                    t->reader.prepare (rate, maxBlock, plan.wire);
+                }
+                const auto result = t->reader.render (*plan.packets, plan.request, plan.span, l, r, false, until);
+                t->concealed += result.concealed;
+                t->playoutSilent += result.silent;
+                // Fade within the last and first real blocks, leaving the
+                // actual length of a device restart or departure unchanged.
+                const int fade = std::min (count, (int) std::lround (rate * 0.0025));
+                if (entering && t->written.load() > 0)
+                    partnerSamples.applyGainRamp (0, fade, 0.0f, 1.0f);
+                if (hasNext && t->plans[(start + count) % fifo.getTotalSize()].packets != plan.packets)
+                    partnerSamples.applyGainRamp (count - fade, fade, 1.0f, 0.0f);
+                plan.packets.reset();
+            }
+            else
+            {
+                // An absent route has exact zeroes in the reservation. Offline
+                // Studio inputs also supply device-rate PCM directly.
+                t->epoch.reset();
+                const int first = std::min (count, fifo.getTotalSize() - start);
+                for (int ch = 0; ch < t->clip.fileChannels; ++ch)
+                {
+                    partnerSamples.copyFrom (ch, 0, samples, t->lane + ch, start, first);
+                    if (first < count) partnerSamples.copyFrom (ch, first, samples, t->lane + ch, 0, count - first);
+                }
+            }
+            if (! writeTrack (*t, l, t->clip.fileChannels == 2 ? r : nullptr, count)) return false;
         }
         return true;
     }
     void run() override
     {
         Frames sinceHeader = 0;
+        int ahead = 0;
+        const auto partner = std::find_if (tracks.begin(), tracks.end(), [] (const auto& t) { return ! t->plans.empty(); });
         auto checkpointTime = juce::Time::getMillisecondCounter();
         for (;;)
         {
             // Acquire stop before checking the FIFO: the final committed block belongs to the take.
             const auto reason = ending.load();
             int a, na, b, nb;
-            fifo.prepareToRead (8192, a, na, b, nb);
-            if (na + nb > 0)
+            fifo.prepareToRead (ahead + 8192, a, na, b, nb);
+            const int added = na + nb - ahead;
+            if (added > 0)
             {
-                if ((na && ! write (a, na)) || (nb && ! write (b, nb))) { ending = End::disk; break; }
-                fifo.finishedRead (na + nb);
-                sinceHeader += na + nb;
+                // Keep local disk writes and live peaks at transport time.
+                const int start = (a + ahead) % fifo.getTotalSize();
+                const int first = std::min (added, fifo.getTotalSize() - start);
+                if (! writeLocal (start, first) || (added > first && ! writeLocal (0, added - first)))
+                { ending = End::disk; break; }
+                ahead += added;
+                sinceHeader += added;
             }
-            else if (reason != End::running) break;
+            if (! delay)
+            {
+                if (ahead) fifo.finishedRead (ahead);
+                ahead = 0;
+            }
+            else
+            {
+                // A take owns its plans across roster/epoch changes. Stop
+                // releases D immediately and drains without another callback.
+                const auto until = reason == End::running ? 0 : deadline.load();
+                int consumed = 0;
+                while (ahead > 0)
+                {
+                    const int slot = (a + consumed) % fifo.getTotalSize();
+                    const int count = (*partner)->plans[(size_t) slot].span.frames;
+                    const bool pending = std::any_of (tracks.begin(), tracks.end(), [slot] (const auto& t)
+                    {
+                        return ! t->plans.empty() && t->plans[(size_t) slot].packets;
+                    });
+                    const int keep = pending && reason == End::running ? delay : 0;
+                    if (count > ahead - keep) break;
+                    if (! writePartners (slot, count, ahead > count, until)) { ending = End::disk; break; }
+                    ahead -= count;
+                    consumed += count;
+                }
+                if (ending.load() == End::disk) break;
+                if (consumed) fifo.finishedRead (consumed);
+            }
+            if (! added && reason != End::running) break;
             const auto now = juce::Time::getMillisecondCounter();
             if (sinceHeader > 0 && (sinceHeader >= static_cast<Frames> (rate) || now - checkpointTime >= recording::checkpointMs))
             {
@@ -351,7 +464,7 @@ private:
                 checkpointTime = now;
                 sinceHeader = 0;
             }
-            if (na + nb == 0) wait (3);
+            if (! added) wait (3);
         }
         for (auto& t : tracks)
         {
@@ -364,12 +477,16 @@ private:
             }
             peaks.finishLive (t->clip.file);
         }
-        if (const auto reason = ending.load(); reason != End::stop) onInterrupted (reason);
+        if (const auto reason = ending.load(); reason != End::stop || asyncStop) onInterrupted (reason);
     }
     PeakStore& peaks;
     const double rate;
+    const int maxBlock;
+    int delay = 0;
+    std::atomic<uint64_t> deadline { 0 };
+    std::atomic<bool> asyncStop { false };
     juce::AbstractFifo fifo;
-    juce::AudioBuffer<float> samples;
+    juce::AudioBuffer<float> samples, partnerSamples;
     std::vector<std::unique_ptr<Target>> tracks;
     std::atomic<End> ending { End::running };
     std::atomic<Frames> captured { 0 };
@@ -396,9 +513,9 @@ struct StudioEngine::Impl
     std::vector<std::pair<juce::Uuid, PartnerTakeQuality>> lastQuality;
     int chunkFrames = 0;
 
-    RecordingBlock checkInputs (double deviceRate, juce::uint64 active) const
+    RecordingBlock checkInputs (double deviceRate, juce::uint64 active, bool preview = false) const
     {
-        if (capture) return RecordingBlock::recording;
+        if (capture && ! (preview && capture->finishing())) return RecordingBlock::recording;
         if (deviceRate <= 0) return RecordingBlock::deviceStopped;
         if ((session.rateEstablished || session.length() > 0) && session.sampleRate != deviceRate)
             return RecordingBlock::rateMismatch;
@@ -565,7 +682,7 @@ bool StudioEngine::play (Frames from)
 
 RecordingBlock StudioEngine::recordingBlock() const
 {
-    return impl->checkInputs (deviceRate(), activeDeviceInputs());
+    return impl->checkInputs (deviceRate(), activeDeviceInputs(), true);
 }
 
 juce::String StudioEngine::record (Frames from, const juce::File& folder, std::set<juce::File> historyFiles,
@@ -596,6 +713,11 @@ juce::String StudioEngine::record (Frames from, const juce::File& folder, std::s
             juce::MessageManager::callAsync ([this, weak, serial, end]
             {
                 if (weak.expired() || serial != impl->generation || ! onTakeInterrupted) return;
+                if (end == End::stop)
+                {
+                    if (impl->capture) onTakeInterrupted ({});
+                    return;
+                }
                 const auto reason = end == End::device ? tr ("오디오 장치가 멈춰 테이크를 종료했습니다.")
                     : end == End::overflow ? tr ("디스크 쓰기가 입력을 따라가지 못해 테이크를 종료했습니다.")
                     : tr ("오디오 파일 쓰기에 실패해 테이크를 종료했습니다.");
@@ -631,6 +753,14 @@ juce::String StudioEngine::record (Frames from, const juce::File& folder, std::s
     impl->cursor = from;
     impl->playing = true;
     return {};
+}
+
+bool StudioEngine::finishPartnerTake()
+{
+    const juce::ScopedLock guard (*impl->lock);
+    if (! impl->capture || ! impl->capture->finishPartnerTake()) return false;
+    impl->playing = false;
+    return true;
 }
 
 Takes StudioEngine::stop()
@@ -727,8 +857,14 @@ void StudioEngine::capturePartnerRaw (const PartnerRawBlocks& blocks) noexcept
         {
             if (! raw.available || raw.participantId != input.participantId || raw.requestId != input.requestId
                 || raw.streamEpoch != input.streamEpoch || raw.frames != impl->chunkFrames || raw.channels != input.channels
-                || ! raw.left || (raw.channels == 2 && ! raw.right)) continue;
+                || (! raw.plan && (! raw.left || (raw.channels == 2 && ! raw.right)))) continue;
             if (impl->capture) impl->capture->partnerInput (input.trackId, raw);
+            if (raw.plan)
+            {
+                for (int ch = 0; ch < raw.channels; ++ch)
+                    holdPeak (impl->partnerPeaks[i][ch], &raw.plan->levels[ch], 1);
+                break;
+            }
             holdPeak (impl->partnerPeaks[i][0], raw.left, raw.frames);
             if (raw.channels == 2) holdPeak (impl->partnerPeaks[i][1], raw.right, raw.frames);
             break;

@@ -1,6 +1,7 @@
 #pragma once
 #include "CollabRoster.h"
 #include <atomic>
+#include <bitset>
 #include <functional>
 
 namespace gocue::livemix::collab
@@ -42,7 +43,9 @@ public:
     bool authorized (uint32_t source, uint32_t epoch, contracts::RawKey, uint64_t now,
                      contracts::Revision packetRevision = 0) const noexcept;
     bool acceptFrame (uint32_t source, uint32_t epoch, contracts::RawKey, uint64_t firstFrame, uint64_t now,
-                      contracts::Revision packetRevision) noexcept;
+                      contracts::Revision packetRevision, bool* recovered = nullptr) noexcept;
+    bool nextNack (uint32_t source, uint64_t cursor, uint64_t now, contracts::RawNack&) noexcept;
+    bool acceptNack (uint32_t from, const contracts::RawNack&, uint64_t now, contracts::Revision) noexcept;
 
 private:
     using Message = contracts::RawControl;
@@ -66,7 +69,10 @@ private:
         Reason reason = Reason::none;
         uint32_t renewal = 0, confirmed = 0;
         uint64_t deadline = 0, next = 0, retry = 0, stopUntil = 0;
-        uint64_t newest = 0, seen = 0;
+        static constexpr size_t window = 1024;
+        uint64_t newest = 0, nextNack = 0, nextReply = 0;
+        std::bitset<window> seen, missing, requested; // by age, bit zero is newest
+        std::array<uint64_t, window> due {}; // by absolute packet number modulo window
         bool live() const noexcept { return status == RawStatus::approved || status == RawStatus::requesting; }
         void finish (RawStatus, Reason = Reason::none) noexcept;
         void begin (uint64_t number, uint64_t now) noexcept;

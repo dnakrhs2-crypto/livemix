@@ -131,6 +131,7 @@ struct DelayedRosterAcks
     std::thread worker;
     std::atomic<bool> stop { false };
     std::atomic<c::Revision> allowThrough { UINT32_MAX }, offered { 0 }, held { 0 }, released { 0 }, lastRaw { 0 };
+    std::function<bool (const c::HeaderV2&)> drop;
 
     ~DelayedRosterAcks() { stop = true; if (worker.joinable()) worker.join(); }
     int start (int host, int guest)
@@ -157,6 +158,7 @@ struct DelayedRosterAcks
                 if (readPacketV2 (data.data(), (size_t) bytes, h, payload))
                 {
                     if (h.kind == c::Kind::rawAudio) lastRaw = h.rosterRevision;
+                    if (drop && drop (h)) continue;
                     if (from == host && h.kind == c::Kind::roster) offered = h.rosterRevision;
                     if (from == guest && h.kind == c::Kind::rosterAck && h.rosterRevision > allowThrough)
                     {
@@ -202,7 +204,7 @@ struct NativeStream
         reference.prepare (48000, frames);
     }
 
-    bool pump (int batches, bool compare = false, bool dropRaw = false)
+    bool pump (int batches, bool compare = false, bool dropRaw = false, bool lossy = false)
     {
         for (int batch = 0; batch < batches; ++batch)
         {
@@ -233,7 +235,7 @@ struct NativeStream
             if (! waitForTransport ([&]
             {
                 return room.host.engine.getCollab().getStats (source == 3 ? 1 : 0).received >= next
-                    && Access::transport (*room.host.session).getRawStats().delivered >= rawSent;
+                    && (lossy || Access::transport (*room.host.session).getRawStats().delivered >= rawSent);
             })) return false;
             for (int i = 0; i < 4; ++i)
             {
@@ -313,6 +315,9 @@ public:
     void runTest() override
     {
         nativeTake();
+        delayedTake();
+        retryTake (false);
+        retryTake (true);
         for (uint32_t source : { 1u, 2u, 3u })
         {
             rosterChanges (source, false);
@@ -325,12 +330,134 @@ public:
 private:
     bool require (bool condition) { expect (condition); return condition; }
     void nativeTake();
+    void delayedTake();
+    void retryTake (bool relay);
     void rosterChanges (uint32_t source, bool consecutive);
     void restartAndStop();
     void webTake();
     void application();
 };
 static CollabStudioTests collabStudioTests;
+
+void CollabStudioTests::delayedTake()
+{
+    beginTest ("Studio WAV stays ordered through 100 ms and 600 ms network stalls and a monitor rebuffer");
+    V2Service service;
+    RecordingRoom room (service);
+    V2Fixture singer (service);
+    if (! require (room.join (singer))) return;
+    auto& controller = room.controller;
+    auto& audio = room.host.engine.getCollab();
+    const auto id = trackFor (controller, 2);
+    controller.setRecArm (room.mic, true);
+    controller.setRecArm (id, true);
+    if (! require (room.authorised (singer))) return;
+    const auto request = room.host.session->getPartnerRawState (2, room.handle()).requestId;
+    const auto plugin = collabtest::tone (0, -0.85f);
+    constexpr int start = 60, end = 2240;
+    for (int i = 0, sent = 0; i < end; ++i)
+    {
+        if (i == start && ! require (until ([&] { return controller.getPartnerState (id).readyToRecord; })
+                                    && controller.record().isEmpty())) return;
+        if (i == 1300) audio.rebuffer();
+        if (! (i >= 140 && i < 180) && ! (i >= 670 && i < 910))
+            while (sent <= i)
+            {
+                Block ramp;
+                for (int j = 0; j < frames; ++j) ramp[j] = (sent * frames + j) / 524288.0f;
+                std::array<uint8_t, audioBytes> pcm;
+                packPcm24 (pcm.data(), ramp.data(), ramp.data(), frames);
+                c::HeaderV2 h;
+                h.session = sessionNumber; h.origin = h.linkSender = 2; h.seq = sent; h.firstFrame = sent * frames;
+                h.streamEpoch = 1; h.rosterRevision = 1; h.frames = frames;
+                h.flags = c::Flags::stereoPcm24; h.payloadBytes = audioBytes;
+                audio.receiveV2 (h, plugin.payload.data(), i * 2500000ULL);
+                h.kind = c::Kind::rawAudio; h.payloadBytes = c::rawAudioBytes;
+                audio.receiveRaw (h, { { c::RawKey { 1, request } }, pcm.data() });
+                ++sent;
+            }
+        room.render();
+    }
+    controller.stopTransport();
+    expect (! controller.isRecording() && ! controller.isPlaying());
+    if (! require (until ([&] { return ! controller.getSession().findTrack (id)->clips.empty(); }))) return;
+    const int length = (end - start) * frames;
+    const auto q = controller.getTakeQuality (id);
+    expect (audio.getStats().underruns >= 2 && q.frames == length && ! q.silentFrames && ! q.concealedFrames && ! q.playoutSilentFrames);
+    expect (matchesTake (controller, room.mic, 0, 0, 1, length, [] (int, int) { return 0.0625f; }));
+    auto wav = st::audio::openWave (controller.getSession().findTrack (id)->clips.front().file);
+    juce::AudioBuffer<float> samples (2, length);
+    if (! require (wav && wav->lengthInSamples == length && wav->read (&samples, 0, length, 0, true, true))) return;
+    bool ordered = true;
+    for (int i = 1; i < length; ++i)
+        ordered &= std::abs ((samples.getSample (0, i) - samples.getSample (0, i - 1)) * 524288 - 1) <= 0.125f;
+    expect (ordered && samples.getSample (0, 0) > 0.01f && samples.getSample (0, length - 1) > 0.50f);
+}
+
+void CollabStudioTests::retryTake (bool relay)
+{
+    beginTest (relay ? "recover raw on a lost relay downlink, stop then close the window"
+                     : "recover random 0.5% and ten consecutive raw packets, stop then immediately record again");
+    std::set<uint32_t> missing;
+    juce::Random random (19381);
+    for (uint32_t n = 40; n < 332; ++n) if (random.nextInt (200) == 0) missing.insert (n);
+    for (uint32_t n = 336; n < 346; ++n) missing.insert (n);
+    const auto count = missing.size();
+    std::atomic<int> dropped { 0 };
+    DelayedRosterAcks proxy;
+    proxy.drop = [&] (const c::HeaderV2& h)
+    {
+        if (h.kind != c::Kind::rawAudio || ! missing.erase (h.seq)) return false;
+        ++dropped;
+        return true;
+    };
+    V2Service service;
+    service.firstGuestProxy = [&] (int h, int g) { return proxy.start (h, g); };
+    RecordingRoom room (service);
+    V2Fixture singer (service), host (service);
+    const uint32_t source = relay ? 3 : 2;
+    NativeStream stream (room, singer, source);
+    if (relay)
+    {
+        if (! require (createRoom (host))) return;
+        room.host.session->joinRoom ("0842", "First");
+        if (! require (room.host.people (2))) return;
+        singer.session->joinRoom ("0842", "Second");
+    }
+    else if (! require (room.join (singer))) return;
+    auto& controller = room.controller;
+    if (! require (until ([&] { return readyToArm (controller, source); }))) return;
+    room.render();
+    const auto id = trackFor (controller, source);
+    controller.setRecArm (room.mic, true);
+    controller.setRecArm (id, true);
+    if (! require (until ([&] { return singer.engine.getCollab().rawTicket() != 0; }) && stream.pump (8)
+                  && until ([&] { return controller.getPartnerState (id).readyToRecord; }))) return;
+    if (! require (controller.record().isEmpty() && stream.pump (80, true, false, true))) return;
+    expectEquals ((size_t) dropped.load(), count);
+    controller.stopTransport();
+    expect (! controller.isRecording() && ! controller.isPlaying());
+    if (relay) controller.windowClosed();
+    else
+    {
+        if (! require (controller.record().isEmpty() && stream.pump (12, true, false, true))) return;
+        controller.stop();
+    }
+    const auto stats = Access::transport (*room.host.session).getRawStats();
+    expect (stats.nackRequests > 0 && stats.recovered == count);
+    expect (Access::transport (*singer.session).getRawStats().resent >= count);
+    if (relay) expect (Access::transport (*host.session).getRawStats().nackRequests > 0);
+    constexpr int first = 80 * 4 * frames;
+    for (int i = 0; i < (relay ? 1 : 2); ++i)
+    {
+        const int length = i ? 12 * 4 * frames : first;
+        expect (matchesTake (controller, room.mic, i, i * first, 1, length, [] (int, int) { return 0.0625f; }));
+        expect (matchesTake (controller, id, i, i * first, 2, length,
+                             [&] (int ch, int n) { return stream.expected[ch][i * first + n]; }), "including the last 100 ms");
+    }
+    const auto q = controller.getTakeQuality (id);
+    expect (! q.silentFrames && ! q.concealedFrames && ! q.playoutSilentFrames);
+}
 
 void CollabStudioTests::nativeTake()
 {
@@ -402,17 +529,22 @@ void CollabStudioTests::nativeTake()
     beginTest ("one take: short raw loss keeps receiving, extended loss counts zero padding, departure pads only the remote WAV");
     if (! require (controller.record().isEmpty())) return;
     if (! require (stream.pump (3) && stream.pump (1, false, true) && stream.pump (4))) return;
+    expect (room.directory.state (2, handle).missingFrames == 0 && controller.getTakeQuality (id).concealedFrames == 0);
+    // Keep the original spacing of both losses. Observe the first at D,
+    // while the second burst is still inside the retry window.
+    if (! require (stream.pump (10, false, true) && stream.pump (90))) return;
     const auto shortLoss = room.directory.state (2, handle);
     expect (shortLoss.status == Status::receiving && shortLoss.missingFrames == 480 && shortLoss.concealedFrames == 480
             && shortLoss.latePackets == 0 && shortLoss.lossPercent > 0 && shortLoss.longestGapMs == 10.0);
     expect (until ([&] { return controller.getPartnerState (id).concealedFrames == 480; }));
     expect (controller.getPartnerState (id).armed && controller.getTakeQuality (id).concealedFrames == 480);
-    if (! require (stream.pump (10, false, true) && stream.pump (6))) return;
+    if (! require (stream.pump (16))) return;
+    expect (until ([&] { return controller.getTakeQuality (id).playoutSilentFrames > 1900; }));
     const auto during = controller.getTakeQuality (id);
     expectEquals (during.concealedFrames, uint64_t (480 + 2880));
-    // The shared PI correction can consume one extra device frame across
+    // The device clock correction can consume one extra device frame across
     // this 100 ms wire burst. Compare the actual device counts exactly below.
-    expect (std::abs ((int) during.playoutSilentFrames - 1920) <= 1);
+    expect (std::abs ((int) during.playoutSilentFrames - 1920) <= 1, juce::String (during.playoutSilentFrames));
     expectEquals (during.silentFrames, uint64_t (0));
     const auto longLoss = room.directory.state (2, handle);
     expectEquals (during.concealedFrames + during.playoutSilentFrames, longLoss.missingFrames);
@@ -425,7 +557,7 @@ void CollabStudioTests::nativeTake()
     for (int n = 0; n < 10; ++n) room.render();
     controller.stop();
     const auto final = controller.getTakeQuality (id);
-    constexpr int total = 24 * 4 * frames + 10 * frames;
+    constexpr int total = 124 * 4 * frames + 10 * frames;
     expect (final.frames == total && final.silentFrames == 10 * frames && final.longestGapFrames == 10 * frames
             && final.concealedFrames == during.concealedFrames && final.playoutSilentFrames == during.playoutSilentFrames);
     expect (matchesTake (controller, room.mic, 1, origin + count, 1, total, [] (int, int) { return 0.0625f; }));
@@ -760,6 +892,38 @@ void CollabStudioTests::application()
         const auto sources = observer.engine.getCollab().renderSources (frames);
         expect (sources.remote[1].connected && ! sources.raw[1].available && ! sources.raw[1].left
                 && Access::transport (*observer.session).getRawStats().delivered == 0);
+        beginTest ("application shutdown joins a stopped partner take before saving and disconnecting");
+        const auto file = host.directory.file.getChildFile ("shutdown.lmrec");
+        if (! require (controller.saveAs (file).wasOk())) return;
+        juce::AudioBuffer<float> output (2, frames);
+        const auto run = [&] (int n)
+        {
+            for (int i = 0; i < n; ++i) host.engine.renderBlock (nullptr, 0, output.getArrayOfWritePointers(), 2, frames);
+        };
+        run (1);
+        for (int n = 0; n < 64; ++n)
+            audio.pushLocal (tone.data(), tone.data(), frames, { audio.rawTicket(), tone.data(), tone.data() });
+        if (! require (until ([&] { return Access::transport (*host.session).getRawStats().delivered >= 80; }))) return;
+        for (int batch = 0; batch < 8; ++batch)
+        {
+            run (4);
+            for (int n = 0; n < 4; ++n)
+                audio.pushLocal (tone.data(), tone.data(), frames, { audio.rawTicket(), tone.data(), tone.data() });
+            if (! require (waitForTransport ([&] { return Access::transport (*host.session).getRawStats().delivered
+                                                         >= (uint64_t) (84 + batch * 4); }))) return;
+        }
+        if (! require (until ([&] { return controller.getPartnerState (id).readyToRecord; }) && controller.record().isEmpty())) return;
+        run (4);
+        controller.stopTransport();
+        main.saveRecordingIfDirty();
+        st::Session saved;
+        if (! require (st::SessionFile::load (file, saved).wasOk() && saved.findTrack (id)
+                       && saved.findTrack (id)->clips.size() == 1)) return;
+        const auto& take = saved.findTrack (id)->clips.front();
+        auto wav = st::audio::openWave (take.file);
+        juce::AudioBuffer<float> samples (2, 4 * frames);
+        expect (wav && wav->lengthInSamples == 4 * frames && wav->read (&samples, 0, 4 * frames, 0, true, true)
+                && samples.getSample (0, 4 * frames - 1) > 0.19f && ! controller.getTakeQuality (id).silentFrames);
         main.setCollabSession (nullptr);
         expect (until ([&] { return audio.rawTicket() == 0; }));
         main.setCollabSession (host.session.get());

@@ -36,8 +36,10 @@ size_t lm_asrc_size(int channels);
 void lm_asrc_init(lm_asrc* s, int channels, double fs_in, double fs_out);
 /* Clears history/phase; preserves the format and current correction. */
 void lm_asrc_reset(lm_asrc* s);
-/* Clear the FIR history from first_channel onward without moving the clock. */
-void lm_asrc_clear_channels(lm_asrc* s, int first_channel);
+/* Position of the next output relative to the next unconsumed input, before
+ * filter latency. Start a new reader at that phase using preceding PCM. */
+double lm_asrc_input_offset(const lm_asrc* s);
+void lm_asrc_prime(lm_asrc* s, double phase, const float* preceding, int frames);
 /* Both instances must already have the same format. Copy timing only.
  * Returns the number of input frames held by the FIR. */
 int lm_asrc_align_clock_and_clear_history(lm_asrc* s, const lm_asrc* clock);

@@ -1,5 +1,6 @@
 #pragma once
 #include "CollabPlayout.h"
+#include "CollabRawPlayout.h"
 #include "CollabRawControl.h"
 #include "CollabSender.h"
 #include "CollabRoster.h"
@@ -27,6 +28,18 @@ public:
     void renderRemote (float* const* outputs, int numOutputs, int masterFirst, int frames) noexcept;
     // Once per callback, frames <= prepared maxBlock. Views remain valid until renderSources/prepare.
     contracts::RenderedSources renderSources (int frames) noexcept;
+    // Borrow epoch plans only while the roster is pinned. Capture can retain
+    // their packet storage in a FIFO cell released on the disk thread.
+    using Plans = std::array<const RawPlan*, contracts::remoteSlots>;
+    template <class Capture>
+    contracts::RenderedSources renderSources (int frames, Capture capture) noexcept
+    {
+        const Access access (*this);
+        Plans plans {};
+        const auto sources = render (frames, access.active, plans);
+        capture (sources.raw, plans);
+        return sources;
+    }
     // Receives the output array and master's first channel; resolves the shared master/direct/OBS route.
     void renderMonitor (const contracts::RenderedSources&, float* const* outputs, int numOutputs, int masterFirst) noexcept;
     void setSlotMonitorVolume (unsigned slotIndex, float volume01) noexcept;
@@ -90,7 +103,14 @@ public:
 private:
     friend class CollabTransport;
     friend struct CollabSourcesTestAccess;
-    struct Access;
+    struct Access
+    {
+        explicit Access (const CollabAudio& a) : owner (a) { owner.readers.fetch_add (1); active = owner.ready.load(); }
+        ~Access() { owner.readers.fetch_sub (1); }
+        const CollabAudio& owner;
+        bool active;
+    };
+    contracts::RenderedSources render (int, bool, Plans&) noexcept;
     struct SlotTable;
     void publishSlots (std::unique_ptr<SlotTable>);
     void suspend();
