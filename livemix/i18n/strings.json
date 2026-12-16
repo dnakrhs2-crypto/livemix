@@ -5002,5 +5002,17 @@
     "en": "A Collab partner's raw sound is not connected yet.",
     "ja": "コラボ相手の原音がまだ接続されていません。",
     "where": "livemix/src/studio/StudioController.cpp"
+  },
+  {
+    "ko": "녹음 중 상대 원음이 끊겼습니다. {0}",
+    "en": "A partner's raw sound dropped out during the recording. {0}",
+    "ja": "録音中に相手の原音が途切れました。{0}",
+    "where": "livemix/src/studio/StudioController.cpp"
+  },
+  {
+    "ko": "{0}({1}초)",
+    "en": "{0} ({1} s)",
+    "ja": "{0}（{1}秒）",
+    "where": "livemix/src/studio/StudioController.cpp"
   }
 ]

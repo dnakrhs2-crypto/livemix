@@ -563,7 +563,12 @@ void PartnerTests::recovery()
     resumed.left = resumed.right = zeros.data();
     r.chunk (resumed);
     expect (c.getTakeQuality (id).silentFrames == n * 10);
+    juce::String told;
+    c.onMessage = [&] (const juce::String& text) { told = text; };
     c.stop();
+    c.onMessage = nullptr;
+    // 640 missing frames at 48 kHz; the zero block above is valid silence, not a hole
+    expect (told == trf ("녹음 중 상대 원음이 끊겼습니다. {0}", trf ("{0}({1}초)", juce::String ("Voice"), juce::String ("0.01"))), told);
     const auto q = c.getTakeQuality (id);
     expect (q.frames == n * 13 && q.silentFrames == n * 10 && q.longestGapFrames == n * 10);
     expect (r.track (2).clips.size() == 1 && matches (r.track (2).clips.front(), 0, 2, n * 13, [&] (int ch, int i) {
@@ -647,7 +652,11 @@ void PartnerTests::files()
     const auto start = c.getPlayhead();
     expect (c.record().isEmpty());
     r.chunk (r.raw (20), r.raw (21, true));
+    bool told = false;
+    c.onMessage = [&] (const juce::String&) { told = true; };
     c.stop();
+    c.onMessage = nullptr;
+    expect (! told, "a take without holes says nothing");
     expect (r.track (20).clips.front().name == "Duet_01" && r.track (21).clips.front().name == "Duet 2_01");
     c.setSelection ({ start, start + n, { r.id (21) } });
     expect (c.copy());
@@ -763,7 +772,7 @@ public:
         const auto folder = temp.path.getChildFile ("Session");
         expect (folder.createDirectory().wasOk() && c.useFolder (folder).wasOk());
         window.open (&main);
-        window.setSize (1000, 700);   // all five rows
+        window.setSize (1200, 800);   // the size the window first opens at (StudioWindow firstWidth / firstHeight)
 
         // 하루 in the 합방 and coming in, 새벽 gone (its track stays), 봄비 on the web page, asked for and not come yet
         const auto haru = juce::String::fromUTF8 ("하루"), dawn = juce::String::fromUTF8 ("새벽"), rain = juce::String::fromUTF8 ("봄비");
@@ -819,6 +828,51 @@ public:
                 g.drawImageAt (content.createComponentSnapshot (content.getLocalBounds(), true, 1.0f, juce::SoftwareImageType()), 0, 0);
             }
             auto output = out.getChildFile ("partner_tracks.png").createOutputStream();
+            if (output != nullptr) { output->setPosition (0); output->truncate(); }
+            expect (output != nullptr && juce::PNGImageFormat().writeImageToStream (image, *output));
+        }
+
+        // a take in which 하루's raw line was gone for 0.4 s: the status line says so once the take stops
+        c.setRecArm (idOf (rain), false);
+        expect (c.record().isEmpty());
+        for (int k = 0; k < 340; ++k)
+        {
+            const bool hole = k >= 20 && k < 320;   // 300 blocks of 64 frames = 0.4 s at 48 kHz
+            StudioEngineTestAccess::chunk (mix.getStudio(), doc.getSession(), mic, { hole ? PartnerRawBlock {} : haruRaw, {} }, playback);
+        }
+        c.stop();
+        headers->tick();
+        {
+            juce::Image image (juce::Image::ARGB, content.getWidth(), content.getHeight(), true, juce::SoftwareImageType());
+            {
+                juce::Graphics g (image);
+                g.drawImageAt (content.createComponentSnapshot (content.getLocalBounds(), true, 1.0f, juce::SoftwareImageType()), 0, 0);
+            }
+            auto output = out.getChildFile ("partner_gap.png").createOutputStream();
+            if (output != nullptr) { output->setPosition (0); output->truncate(); }
+            expect (output != nullptr && juce::PNGImageFormat().writeImageToStream (image, *output));
+        }
+
+        // the recorder's own line drops: both partners' raw lines have a hole in the same take
+        c.setRecArm (idOf (rain), true);
+        directory.set (3, PartnerStatus::receiving);
+        const PartnerRawBlock rainRaw { 3, directory.active.at (3), 1, 1, n, left.data(), nullptr, true };
+        expect (c.record().isEmpty());
+        for (int k = 0; k < 340; ++k)
+        {
+            const bool hole = k >= 20 && k < 320, rainHole = k >= 100 && k < 180;
+            StudioEngineTestAccess::chunk (mix.getStudio(), doc.getSession(), mic,
+                                           { hole ? PartnerRawBlock {} : haruRaw, rainHole ? PartnerRawBlock {} : rainRaw }, playback);
+        }
+        c.stop();
+        headers->tick();
+        {
+            juce::Image image (juce::Image::ARGB, content.getWidth(), content.getHeight(), true, juce::SoftwareImageType());
+            {
+                juce::Graphics g (image);
+                g.drawImageAt (content.createComponentSnapshot (content.getLocalBounds(), true, 1.0f, juce::SoftwareImageType()), 0, 0);
+            }
+            auto output = out.getChildFile ("partner_gap2.png").createOutputStream();
             if (output != nullptr) { output->setPosition (0); output->truncate(); }
             expect (output != nullptr && juce::PNGImageFormat().writeImageToStream (image, *output));
         }
