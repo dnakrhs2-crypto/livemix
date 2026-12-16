@@ -225,7 +225,9 @@ class Endpoint:
         self.code=None;self.invite_file=None;self.markers=set();self.pid=None
         if spec['pc']=='local':
             self.output=str(self.local);self.control_path=str(self.control);kit=str(ROOT)
-            executable=sys.executable;probe=str(DEFAULT_PROBE if case.get('studio') else LOCAL_PROBE)
+            # The standalone studio server runs the build in place; every production-server case uses the
+            # firewall-allowed copy that prepare installs.
+            executable=sys.executable;probe=str(DEFAULT_PROBE if case.get('studio') and args.studio_bind else LOCAL_PROBE)
         else:
             self.remote=Remote(spec['pc']);kit=self.remote.root+'/soak-kit';executable=self.remote.python
             self.output=self.remote.root+f'/soak-runs/{run_id}/{case_name}/{self.name}'
@@ -237,7 +239,9 @@ class Endpoint:
                  '--probe',probe,'--people',str(len(specs(case))),
                  '--seconds',str(args.seconds),'--wait',str(args.wait),'--wire-rate',str(case.get('wireRate',48000)),
                  '--control-dir',self.control_path]
-        command+=studio_options(role,args.studio_bind,args.studio_port) if case.get('studio') else ['--server',args.server]
+        if case.get('studio') and args.studio_bind:command+=studio_options(role,args.studio_bind,args.studio_port)
+        else:command+=(['--studio'] if case.get('studio') else [])+['--server',args.server]
+        command+=['--device-rate',str(case.get('deviceRate',48000)),'--block',str(case.get('block',128))]
         if role=='host':
             if case.get('web'):command+=['--web']
             if case.get('record'):command+=['--record',case['record']]
@@ -396,10 +400,12 @@ def load_cases(args):
         if not re.fullmatch(r'[A-Za-z0-9_-]+',name) or name not in cases:raise ValueError('unknown/invalid case '+name)
         case=cases[name];people=specs(case)
         if case.get('studio'):
-            if case!=CASES['P2-roomc'] or names!=['P2-roomc']:
-                raise ValueError('run P2-roomc separately with the local host and roomc guest')
-            if not args.studio_bind:raise ValueError('P2-roomc requires --studio-bind on the local PC')
-            studio_options('host',args.studio_bind,args.studio_port)
+            if len(names)!=1 or len(people)!=2:raise ValueError('run a studio case alone with two people')
+            # --studio-bind = the standalone server on this PC's test interface (local host only);
+            # without it the pair meets on the production room server over the real internet path.
+            if args.studio_bind:
+                if case['host']!='local':raise ValueError('--studio-bind requires the local host')
+                studio_options('host',args.studio_bind,args.studio_port)
         if not 2<=len(people)<=3 or any(p['pc'] not in PCS for p in people):raise ValueError('invalid room size or PC')
         if case.get('wireRate',48000) not in (44100,48000):raise ValueError('invalid wire rate')
         if case.get('churnAt') is not None and not 0<case['churnAt']<case['churnAt']+case.get('churnGap',60)<args.seconds:
@@ -416,7 +422,7 @@ def run(args):
     if args.seconds<3 or args.wait+args.seconds+30>1800:raise ValueError('duration outside probe limit')
     cases,waves=load_cases(args);state=read_json(STATE)
     needed={p['pc'] for wave in waves for name in wave for p in specs(cases[name])}
-    if waves==[['P2-roomc']] and cases['P2-roomc'].get('studio'):
+    if len(waves)==1 and len(waves[0])==1 and cases[waves[0][0]].get('studio') and args.studio_bind:
         # Run the local build in place. No installation or restoration of a
         # probe in another checkout and no local browser preflight.
         if not DEFAULT_PROBE.is_file() or digest(DEFAULT_PROBE)!=state.get('pcs',{}).get('roomc',{}).get('probeSha256'):

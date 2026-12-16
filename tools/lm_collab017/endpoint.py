@@ -58,6 +58,8 @@ def parser():
     p.add_argument('--studio',action='store_true',help='P2-roomc Studio host and tone source')
     p.add_argument('--kbps',type=int,choices=[128,256,320],default=320)
     p.add_argument('--wire-rate',type=int,choices=[44100,48000],default=48000)
+    p.add_argument('--device-rate',type=int,choices=[44100,48000],default=48000)
+    p.add_argument('--block',type=int,default=128)
     p.add_argument('--channel',choices=['chrome','msedge'])
     p.add_argument('--force-relay',action='store_true')
     p.add_argument('--no-upnp',action='store_true',help='this native/host skips UPnP (a router without automatic port opening)')
@@ -166,7 +168,7 @@ def main():
                 endpoint=Native(args.probe,args.output/args.role,api,host=args.role=='host',code=args.code,
                     voice=0 if args.role=='host' else args.voice,web=args.web,legacy=args.legacy,wire=args.wire_rate,
                     loopback=False,reflect=args.reflect,host_port=args.port,seconds=args.wait+args.seconds+30,
-                    no_upnp=args.no_upnp)
+                    no_upnp=args.no_upnp,rate=args.device_rate,block=args.block)
                 owned.sample()
                 if args.role=='host':
                     status=until(lambda s:s.get('session',{}).get('code'),40,'host room')
