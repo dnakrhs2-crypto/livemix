@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -61,7 +62,9 @@ def room(args, folder, api, nodes, count, old=None, web=False):
     code = ''
     for i, role in enumerate(('H', 'N1', 'N2')[:count]):
         nodes[role] = Native(args.old_probe if role == old else args.probe, folder/role, api,
-                             voice=i, host=i == 0, code=code, web=web and not i, seconds=120)
+                             voice=i, host=i == 0, code=code, web=web and not i, seconds=120,
+                             rate=args.device_rate, wire=args.wire_rate, block=args.block,
+                             loopback=not args.lan, no_upnp=True)
         if i:
             nodes[role].ready()
         else:
@@ -369,6 +372,11 @@ def main():
     p.add_argument('--cases', choices=CASES, nargs='+', default=CASES)
     p.add_argument('--immediate', action='store_true', help='arm at connection, before the initial jitter measurement')
     p.add_argument('--channel', choices=['chrome', 'msedge'])
+    p.add_argument('--server', help='R2 API base including /api/livemix/collab/; omitted = owned local server')
+    p.add_argument('--lan', action='store_true', help='real LAN/public candidates instead of loopback (UPnP stays off)')
+    p.add_argument('--device-rate', type=int, choices=[44100, 48000], default=48000)
+    p.add_argument('--wire-rate', type=int, choices=[44100, 48000], default=48000)
+    p.add_argument('--block', type=int, default=128)
     args = p.parse_args()
     args.output = args.output.resolve()
     args.probe, args.old_probe = args.probe.resolve(), args.old_probe.resolve()
@@ -381,7 +389,8 @@ def main():
             summary[name] = {'path': str(path), 'sha256': hashlib.file_digest(f, 'sha256').hexdigest()}
     pool = BrowserPool(args.output, args.channel, fixture_seconds=60)
     try:
-        with local_server(args.output) as api:
+        service = contextlib.nullcontext(args.server) if args.server else local_server(args.output)
+        with service as api:
             for case in args.cases:
                 summary['cases'].append(run_case(args, pool, api, case))
                 write_json(args.output/'summary.json', summary)

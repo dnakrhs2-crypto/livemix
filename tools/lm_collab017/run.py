@@ -31,7 +31,14 @@ def write_json(path, value):
     path = Path(path)
     tmp = path.with_suffix(path.suffix+'.tmp')
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-    tmp.replace(path)
+    for attempt in range(40):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:   # the probe can be reading the previous file at that moment
+            if attempt == 39:
+                raise
+            time.sleep(.05)
 
 
 def read_json(path):

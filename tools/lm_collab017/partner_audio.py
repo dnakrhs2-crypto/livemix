@@ -55,7 +55,7 @@ def silence(pcm):
     return {'leadingZeros': int(gaps[0]), 'trailingZeros': int(gaps[-1]), 'longestZeros': int(gaps.max())}
 
 
-def inspect_file(clip, voice, case):
+def inspect_file(clip, voice, case, expected_rate=48000):
     channels = 1 if voice == 3 else 2
     meta, pcm = read_wav(Path(clip['path']), channels)
     rate = meta['rate']
@@ -70,7 +70,7 @@ def inspect_file(clip, voice, case):
     zeros = silence(pcm)
     gap = q.get('silentFrames', 0) + q.get('playoutSilentFrames', 0)
     checks = {
-        'metadata': (rate == 48000 and meta['frames'] == clip['frames'] and channels == clip['channels']
+        'metadata': (rate == expected_rate and meta['frames'] == clip['frames'] and channels == clip['channels']
                      and (not clip['partner'] or q.get('frames') == len(pcm))),
         'start': zeros['leadingZeros'] <= 1 and first['firstLevel'] > .7*LEVEL,
         'source': (min(first['correlation'], measurement['correlation']) >= MIN_CORRELATION
@@ -104,11 +104,12 @@ def inspect_ring(capture, start, end, nick, leaving):
 
 
 def inspect_take(case, clips, sources, seconds, capture, start, end, tones):
-    files = [inspect_file(f, sources[f['nick']], case) for f in clips]
+    expected_rate = start['rate']   # the recorder's engine rate (44.1 kHz devices record 44.1 kHz takes)
+    files = [inspect_file(f, sources[f['nick']], case, expected_rate) for f in clips]
     rings = [inspect_ring(capture, start, end, nick, case == 'LEAVE') for nick in tones]
     lengths = {f['frames'] for f in files}
     checks = {'tracks': sorted(f['nick'] for f in files) == sorted(sources),
               'aligned': len(lengths) == 1 and len({f['position'] for f in files}) == 1,
-              'duration': all(n >= seconds*48000 for n in lengths),
+              'duration': all(n >= seconds*expected_rate for n in lengths),
               'audio': all(f['ok'] for f in files), 'ordinaryTone': all(r['ok'] for r in rings)}
     return {'ok': all(checks.values()), 'files': files, 'rings': rings, 'checks': checks}
