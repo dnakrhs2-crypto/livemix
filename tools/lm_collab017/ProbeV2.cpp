@@ -4,6 +4,10 @@
 #endif
 #include "MixEngine.h"
 #include "CollabSession.h"
+#include "CollabPartnerDirectory.h"
+#include "MixDocument.h"
+#include "studio/StudioController.h"
+#include "../../tests/TestGainPlugin.h"
 #include "LiveMixSettings.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "../../livemix/shared/lm_obs_protocol.h"
@@ -15,8 +19,64 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <mutex>
 #include <new>
 #include <stdexcept>
+
+namespace gocue::livemix::collab
+{
+struct CollabSessionTestAccess
+{
+    static auto counts (const CollabSession& s) { return s.transport.getRawStats(); }
+};
+
+// One session per process. Keep keys across leave, because transport totals
+// reset on stop. No recorder/audio callback accesses this map.
+namespace
+{
+    struct Counts { juce::int64 encoded = 0, decoded = 0; };
+    std::map<std::array<uint32_t, 3>, Counts> paths;
+    std::mutex pathMutex;
+}
+
+void observeProbePacket (const contracts::HeaderV2& h, const uint8_t* payload, bool outgoing)
+{
+    contracts::RawAudioView raw;
+    if (! readRawAudio (payload, h.payloadBytes, raw)) return;
+    const std::lock_guard<std::mutex> lock (pathMutex);
+    auto& p = paths[{ h.origin, raw.keys[0].requesterId, raw.keys[1].requesterId }];
+    ++(outgoing ? p.encoded : p.decoded);
+}
+
+juce::var rawJson (const CollabSession& session, bool sending)
+{
+    auto* o = new juce::DynamicObject; juce::var result (o);
+    const auto stats = CollabSessionTestAccess::counts (session);
+    o->setProperty ("sending", sending);
+    o->setProperty ("sent", (juce::int64) stats.sent);
+    o->setProperty ("received", (juce::int64) stats.received);
+    o->setProperty ("delivered", (juce::int64) stats.delivered);
+    o->setProperty ("relayed", (juce::int64) stats.relayed);
+    o->setProperty ("droppedInput", (juce::int64) stats.droppedInput);
+    o->setProperty ("droppedOutput", (juce::int64) stats.droppedOutput);
+    juce::Array<juce::var> rows;
+    const auto snapshot = [] { const std::lock_guard<std::mutex> lock (pathMutex); return paths; }();
+    for (const auto& [key, counts] : snapshot)
+    {
+        auto* p = new juce::DynamicObject;
+        p->setProperty ("origin", (int) key[0]);
+        juce::Array<juce::var> requesters;
+        for (size_t i = 1; i <= 2; ++i) if (key[i]) requesters.add ((int) key[i]);
+        p->setProperty ("requesters", requesters);
+        p->setProperty ("encoded", counts.encoded);
+        p->setProperty ("decoded", counts.decoded);
+        rows.add (juce::var (p));
+    }
+    o->setProperty ("paths", rows);
+    return result;
+}
+}
 
 namespace {
 using namespace gocue::livemix;
@@ -24,6 +84,7 @@ using namespace gocue::livemix::collab;
 namespace c = gocue::livemix::collab::contracts;
 namespace r = gocue::livemix::recording;
 using Object = juce::DynamicObject;
+namespace st = gocue::livemix::studio;
 double now() { return juce::Time::getMillisecondCounterHiRes() / 1000.0; }
 void pump()
 {
@@ -114,6 +175,14 @@ public:
         file.flush();
     }
     int64_t captured() const { return (int64_t) (stored / 8); }
+    void reopen (int hz)
+    {
+        if (hz != 44100 && hz != 48000 && hz != 96000) throw std::runtime_error ("invalid clock rate");
+        stopThread (-1);
+        rate = hz;
+        engine.prepare (rate, block, juce::BigInteger (3));
+        startThread (juce::Thread::Priority::highest);
+    }
 private:
     void run() override
     {
@@ -196,6 +265,191 @@ juce::var sessionJson (const CollabSession::Snapshot& s)
     o->setProperty ("people", people); return v;
 }
 
+struct TonePlugin final : gocue::tests::TestGainPlugin
+{
+    explicit TonePlugin (double hz) : TestGainPlugin (0), frequency (hz) {}
+    void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
+    {
+        const auto step = frequency / preparedSampleRate;
+        for (int i = 0; i < buffer.getNumSamples(); ++i)
+        {
+            const float sample = (float) (0.5 * std::sin (juce::MathConstants<double>::twoPi * phase));
+            for (int ch = 0; ch < buffer.getNumChannels(); ++ch) buffer.setSample (ch, i, sample);
+            phase += step;
+            if (phase >= 1) phase -= 1;
+        }
+    }
+    const double frequency;
+    double phase = 0;
+};
+
+juce::var qualityJson (const st::PartnerTakeQuality& q)
+{
+    auto* o = new Object; juce::var result (o);
+    o->setProperty ("frames", (juce::int64) q.frames);
+    o->setProperty ("silentFrames", (juce::int64) q.silentFrames);
+    o->setProperty ("longestGapFrames", (juce::int64) q.longestGapFrames);
+    o->setProperty ("concealedFrames", (juce::int64) q.concealedFrames);
+    o->setProperty ("playoutSilentFrames", (juce::int64) q.playoutSilentFrames);
+    return result;
+}
+
+class StudioProbe
+{
+public:
+    StudioProbe (MixDocument& d, LiveMixSettings& s, CollabSession& c, const juce::File& folder)
+        : doc (d), settings (s), session (c), directory (c), base (folder.getChildFile ("studio")) {}
+
+    bool command (const juce::String& action, const juce::var& cmd)
+    {
+        detail.clear();
+        if (action == "studioOpen")
+        {
+            if (controller) return false;
+            const auto folder = base.getChildFile ("session-" + juce::String (++generation));
+            check (folder.createDirectory());
+            settings.setRecordingOptions ({ r::Format::wav, 320, folder.getFullPathName().toStdString() });
+            controller = std::make_unique<st::StudioController> (doc.getEngine().getStudio(), doc, settings);
+            controller->setPartnerDirectory (&directory);
+            controller->windowOpened();
+            check (controller->saveAs (folder.getChildFile ("take.lmrec")));
+            return true;
+        }
+        if (! controller) return false;
+        if (action == "studioArm" || action == "studioMic")
+        {
+            const bool partner = action == "studioArm", on = cmd["on"];
+            const auto nick = cmd["nick"].toString();
+            juce::Uuid id = juce::Uuid::null();
+            for (const auto& t : controller->getSession().tracks)
+                if (partner ? t.partner && t.partner->nickname == nick : t.kind() == st::TrackKind::channel)
+                {
+                    if (! id.isNull()) return false; // do not select a namesake
+                    id = t.id;
+                }
+            if (id.isNull() || ! cmd.hasProperty ("on")) return false;
+            controller->setRecArm (id, on);
+            return on == (partner ? controller->getPartnerState (id).armRequested
+                                  : controller->getSession().findTrack (id)->recArm);
+        }
+        if (action == "studioRecord")
+        {
+            if (controller->isRecording()) return false;
+            detail = controller->record();
+            return detail.isEmpty() && controller->isRecording();
+        }
+        if (action == "studioStop")
+        {
+            if (! controller->isRecording()) return false;
+            finish();
+            return true;
+        }
+        if (action == "studioClose") { close(); return true; }
+        throw std::runtime_error ("unknown studio command");
+    }
+
+    void close()
+    {
+        if (! controller) return;
+        finish();
+        controller->cancelPartnerRequests();
+        controller->windowClosed();
+        controller.reset();
+    }
+
+    juce::var snapshot() const
+    {
+        auto* o = new Object; juce::var result (o);
+        o->setProperty ("open", controller != nullptr);
+        o->setProperty ("recording", controller && controller->isRecording());
+        o->setProperty ("detail", detail);
+        o->setProperty ("files", files);
+        if (! controller) return result;
+        o->setProperty ("file", controller->getFile().getFullPathName());
+        o->setProperty ("playhead", controller->getPlayhead());
+        juce::Array<juce::var> tracks;
+        const auto peers = session.getStudioPeers();
+        for (const auto& t : controller->getSession().tracks)
+        {
+            auto* p = new Object; tracks.add (juce::var (p));
+            p->setProperty ("id", t.id.toString());
+            p->setProperty ("partner", t.partner.has_value());
+            p->setProperty ("armed", t.recArm);
+            if (! t.partner) continue;
+            const auto s = controller->getPartnerState (t.id);
+            static constexpr const char* statuses[] {
+                "absent", "checkingSupport", "unsupportedLegacy", "updateRequired", "hostUpdateRequired",
+                "webUnsupported", "readyToArm", "requesting", "buffering", "receiving", "recovering",
+                "requestFailed", "disconnected" };
+            static constexpr const char* failures[] { "none", "rejected", "timeout", "unavailable", "unsupported", "hostUnsupported" };
+            p->setProperty ("nick", t.partner->nickname);
+            p->setProperty ("web", s.isWeb);
+            p->setProperty ("participantId", (int) s.participantId);
+            p->setProperty ("status", statuses[(int) s.status]);
+            p->setProperty ("failure", failures[(int) s.failure]);
+            p->setProperty ("canArm", s.canArm);
+            p->setProperty ("canDisarm", s.canDisarm);
+            p->setProperty ("armRequested", s.armRequested);
+            p->setProperty ("armed", s.armed);
+            p->setProperty ("readyToRecord", s.readyToRecord);
+            p->setProperty ("streamEpoch", (int) s.streamEpoch);
+            p->setProperty ("missingFrames", (juce::int64) s.missingFrames);
+            p->setProperty ("concealedFrames", (juce::int64) s.concealedFrames);
+            p->setProperty ("latePackets", (juce::int64) s.latePackets);
+            p->setProperty ("lossPercent", s.lossPercent);
+            p->setProperty ("longestGapMs", s.longestGapMs);
+            p->setProperty ("quality", qualityJson (controller->getTakeQuality (t.id)));
+            for (const auto& peer : peers)
+                if (peer.participantId == s.participantId)
+                {
+                    p->setProperty ("connection", (juce::int64) peer.connection);
+                    p->setProperty ("handle", (juce::int64) peer.requestHandle);
+                    const auto raw = session.getPartnerRawState (s.participantId, peer.requestHandle);
+                    p->setProperty ("wireRequest", (juce::int64) raw.requestId);
+                    p->setProperty ("realFrames", (juce::int64) raw.playout.realFrames);
+                }
+        }
+        o->setProperty ("tracks", tracks);
+        return result;
+    }
+
+private:
+    static void check (const juce::Result& r)
+    {
+        if (r.failed()) throw std::runtime_error (r.getErrorMessage().toStdString());
+    }
+    void finish()
+    {
+        controller->stop();
+        for (const auto& t : controller->getSession().tracks)
+            for (const auto& clip : t.clips)
+            {
+                const auto path = clip.file.getFullPathName();
+                if (std::any_of (files.begin(), files.end(), [&] (const auto& f) { return f["path"].toString() == path; })) continue;
+                auto* f = new Object;
+                f->setProperty ("trackId", t.id.toString());
+                f->setProperty ("partner", t.partner.has_value());
+                f->setProperty ("nick", t.partner ? t.partner->nickname : juce::String());
+                f->setProperty ("path", path);
+                f->setProperty ("position", clip.position);
+                f->setProperty ("frames", clip.fileLength);
+                f->setProperty ("channels", clip.fileChannels);
+                if (t.partner) f->setProperty ("quality", qualityJson (controller->getTakeQuality (t.id)));
+                files.add (juce::var (f));
+            }
+        check (controller->save());
+    }
+    MixDocument& doc;
+    LiveMixSettings& settings;
+    CollabSession& session;
+    CollabPartnerDirectory directory;
+    juce::File base;
+    std::unique_ptr<st::StudioController> controller;
+    juce::Array<juce::var> files;
+    juce::String detail;
+    int generation = 0;
+};
+
 int drive (const juce::File& configFile)
 {
     const auto cfg = juce::JSON::parse (configFile);
@@ -229,8 +483,10 @@ int drive (const juce::File& configFile)
         r::Recorder::TestHooks hooks; hooks.wavLimitBytes = (uint64_t) limit;
         new (&recorder) r::Recorder (hooks);
     }
-    MixSession mix; mix.addChannel(); mix.channels[0].stereo = true;
-    engine.applySession (mix); engine.prepare (rate, block); engine.setObsEnabled (true);
+    MixDocument doc (engine);
+    auto& mix = doc.getSession();
+    mix = MixSession {}; mix.addChannel(); mix.channels[0].stereo = true;
+    engine.applySession (mix); engine.prepare (rate, block, juce::BigInteger (3)); engine.setObsEnabled (true);
     engine.getCollab().setMonitor (1, true); engine.getCollab().setRoute (CollabAudio::Route::direct, 2);
     EngineClock clock (engine, rate, block, voice, maxSeconds, reflect);
     auto* root = new Object; juce::var result (root);
@@ -263,6 +519,9 @@ int drive (const juce::File& configFile)
         session = std::make_unique<CollabSession> (engine, settings);
         if (host) session->createRoom (nick); else session->joinRoom (cfg["code"].toString(), nick);
     }
+    std::unique_ptr<StudioProbe> studio;
+    if (session) studio = std::make_unique<StudioProbe> (doc, settings, *session, output);
+    juce::Array<juce::var> changes;
     clock.startThread (juce::Thread::Priority::highest);
     int commandId = 0, code = 0; bool stopping = false, invited = false;
     double nextStatus = 0, recCpu = 0, recWall = 0;
@@ -295,7 +554,28 @@ int drive (const juce::File& configFile)
             if (command.isObject() && (int) command["id"] > commandId)
             {
                 commandId = (int) command["id"]; const auto action = command["action"].toString();
+                root->setProperty ("commandOk", true);
                 if (action == "stop") stopping = true;
+                else if (action.startsWith ("studio") && studio)
+                    root->setProperty ("commandOk", studio->command (action, command));
+                else if (action == "tone")
+                {
+                    const double hz = command["hz"];
+                    if (! (hz > 0 && hz < 20000)) throw std::runtime_error ("invalid tone frequency");
+                    engine.getChannelChain (mix.channels.front().id)->addPlugin (std::make_unique<TonePlugin> (hz));
+                    root->setProperty ("toneHz", hz);
+                }
+                else if (action == "reopen")
+                {
+                    const int hz = command.getProperty ("rate", root->getProperty ("rate"));
+                    clock.reopen (hz);
+                    auto* change = new Object;
+                    change->setProperty ("frame", (juce::int64) clock.frame.load());
+                    change->setProperty ("rate", hz);
+                    changes.add (juce::var (change));
+                    root->setProperty ("rateChanges", changes);
+                    root->setProperty ("rate", hz);
+                }
                 else if (action == "leave") { if (session) session->leave(); else oldTransport.stop(); }
                 else if (action == "join" && session) session->joinRoom (command["code"].toString(), nick);
                 else if (action == "gain" && session) session->setPersonMonitorVolume ((uint32_t) (int) command["person"], (float) (double) command["gain"]);
@@ -323,6 +603,8 @@ int drive (const juce::File& configFile)
             {
                 const auto s = session->getSnapshot();
                 root->setProperty ("session", sessionJson (s));
+                root->setProperty ("studio", studio->snapshot());
+                root->setProperty ("raw", rawJson (*session, engine.getCollab().rawTicket() != 0));
                 if (! connected && s.state == CollabSession::State::connected) connected = now();
                 if (host && (bool) cfg["web"] && ! invited && s.canCreateWebInvite)
                 { session->createWebInvite(); invited = true; }
@@ -366,9 +648,15 @@ int drive (const juce::File& configFile)
         }
         if (! stopping) { code = 3; root->setProperty ("error", "driver deadline"); }
         finishTake();
+        if (studio)
+        {
+            studio->close();
+            root->setProperty ("studio", studio->snapshot());
+        }
     }
     catch (const std::exception& e) { code = 4; root->setProperty ("error", juce::String (e.what())); finishTake(); }
     clock.stopThread (-1);
+    studio.reset();
     if (session) session->leave(); else oldTransport.stop();
     session.reset(); engine.getRecorder().finish();
     clock.writeCapture (output.getChildFile ("capture.f32"));

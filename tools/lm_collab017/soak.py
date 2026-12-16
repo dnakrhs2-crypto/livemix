@@ -37,6 +37,7 @@ PCS={'local':{'root':str(ROOT),'python':sys.executable,'channel':None},
 # office (local, gompc) hosts LiveMix guests from roomc only with 0.17.6+ guests (its router drops a flow whose
 # far side spoke first; 0.17.6 guests open theirs with low-TTL hellos).
 CASES={
+    'P2-roomc':{'host':'local','native':['roomc'],'studio':True,'hostNoUpnp':True},
     'W3-roomc':{'host':'roomc','native':['local'],'web':'gompc','record':'wav'},
     'W3-gompc44':{'host':'gompc','native':['local'],'web':'roomc','wireRate':44100},
     'N3':{'host':'roomc','native':['local','gompc']},
@@ -114,7 +115,7 @@ class Remote:
 
 def payload():
     names=('endpoint.py','run.py','audio.py','browser.py','browser.mjs','observer.js','rtc_observer.js',
-           'recordings.py','entry.html','telemetry.py','soak_worker.py')
+           'recordings.py','entry.html','telemetry.py','soak_worker.py','partners.py','partner_audio.py')
     files={f'soak-kit/tools/lm_collab017/{name}':HERE/name for name in names}
     for name in ('run_http.py','run_browser.py'):files['soak-kit/tests/livemix017/r6/'+name]=ROOT/'tests/livemix017/r6'/name
     for p in (ROOT/'livemix/webjoin').rglob('*.js'):
@@ -202,6 +203,18 @@ def specs(case):
     return result
 
 
+def studio_options(role, address, port):
+    # This pair uses the standalone room server on the local test interface.
+    # Both endpoints receive the same URL, including the remote SSH command.
+    from ipaddress import IPv4Address
+    ip=IPv4Address(address)
+    if not ip.is_private or ip.is_loopback or ip.is_unspecified or not 1<=port<=65535:
+        raise ValueError('P2-roomc requires a reachable private IPv4 address and port')
+    options=['--studio','--server',f'http://{ip}:{port}/api/livemix/collab/']
+    if role=='host':options+=['--bind',str(ip),'--server-port',str(port)]
+    return options
+
+
 class Endpoint:
     def __init__(self,case_name,spec,case,args,run_id,code='',invite=None):
         self.spec=spec;self.name=f'{spec["role"]}@{spec["pc"]}';self.remote=None
@@ -212,7 +225,7 @@ class Endpoint:
         self.code=None;self.invite_file=None;self.markers=set();self.pid=None
         if spec['pc']=='local':
             self.output=str(self.local);self.control_path=str(self.control);kit=str(ROOT)
-            executable=sys.executable;probe=str(LOCAL_PROBE)
+            executable=sys.executable;probe=str(DEFAULT_PROBE if case.get('studio') else LOCAL_PROBE)
         else:
             self.remote=Remote(spec['pc']);kit=self.remote.root+'/soak-kit';executable=self.remote.python
             self.output=self.remote.root+f'/soak-runs/{run_id}/{case_name}/{self.name}'
@@ -221,9 +234,10 @@ class Endpoint:
             self.remote.write(self.control_path+'/ready.json','{}')
         role='native' if spec['role'].startswith('native') else spec['role']
         command=[executable,'-u','-X','utf8',kit+'/tools/lm_collab017/endpoint.py',role,'--output',self.output,
-                 '--probe',probe,'--server',args.server,'--people',str(len(specs(case))),
+                 '--probe',probe,'--people',str(len(specs(case))),
                  '--seconds',str(args.seconds),'--wait',str(args.wait),'--wire-rate',str(case.get('wireRate',48000)),
                  '--control-dir',self.control_path]
+        command+=studio_options(role,args.studio_bind,args.studio_port) if case.get('studio') else ['--server',args.server]
         if role=='host':
             if case.get('web'):command+=['--web']
             if case.get('record'):command+=['--record',case['record']]
@@ -381,6 +395,11 @@ def load_cases(args):
     for name in names:
         if not re.fullmatch(r'[A-Za-z0-9_-]+',name) or name not in cases:raise ValueError('unknown/invalid case '+name)
         case=cases[name];people=specs(case)
+        if case.get('studio'):
+            if case!=CASES['P2-roomc'] or names!=['P2-roomc']:
+                raise ValueError('run P2-roomc separately with the local host and roomc guest')
+            if not args.studio_bind:raise ValueError('P2-roomc requires --studio-bind on the local PC')
+            studio_options('host',args.studio_bind,args.studio_port)
         if not 2<=len(people)<=3 or any(p['pc'] not in PCS for p in people):raise ValueError('invalid room size or PC')
         if case.get('wireRate',48000) not in (44100,48000):raise ValueError('invalid wire rate')
         if case.get('churnAt') is not None and not 0<case['churnAt']<case['churnAt']+case.get('churnGap',60)<args.seconds:
@@ -397,6 +416,12 @@ def run(args):
     if args.seconds<3 or args.wait+args.seconds+30>1800:raise ValueError('duration outside probe limit')
     cases,waves=load_cases(args);state=read_json(STATE)
     needed={p['pc'] for wave in waves for name in wave for p in specs(cases[name])}
+    if waves==[['P2-roomc']] and cases['P2-roomc'].get('studio'):
+        # Run the local build in place. No installation or restoration of a
+        # probe in another checkout and no local browser preflight.
+        if not DEFAULT_PROBE.is_file() or digest(DEFAULT_PROBE)!=state.get('pcs',{}).get('roomc',{}).get('probeSha256'):
+            raise RuntimeError('prepare --pcs roomc with the current probe first')
+        needed.remove('local')
     if not needed<=state.get('pcs',{}).keys():raise RuntimeError('prepare required for '+','.join(sorted(needed-set(state.get('pcs',{})))))
     args.output=args.output.resolve();args.output.mkdir(parents=True,exist_ok=False)
     run_id=time.strftime('%Y%m%d-%H%M%S-')+uuid.uuid4().hex[:8]
@@ -469,6 +494,8 @@ def main():
     execute.add_argument('--case-file',type=Path);execute.add_argument('--seconds',type=int,default=600)
     execute.add_argument('--wait',type=int,default=180);execute.add_argument('--output',type=Path,required=True)
     execute.add_argument('--keep-audio',action='store_true');execute.add_argument('--server',default=PRODUCTION)
+    execute.add_argument('--studio-bind',help='local private IPv4 address reachable from roomc for the standalone room server')
+    execute.add_argument('--studio-port',type=int,default=8897)
     clean=commands.add_parser('cleanup');clean.add_argument('--pcs',default='local,roomc,gompc')
     commands.add_parser('restore');commands.add_parser('cases')
     args=p.parse_args()

@@ -55,6 +55,7 @@ def parser():
     p.add_argument('--rtt',action='store_true')
     p.add_argument('--legacy',action='store_true')
     p.add_argument('--record',choices=['wav','mp3'])
+    p.add_argument('--studio',action='store_true',help='P2-roomc Studio host and tone source')
     p.add_argument('--kbps',type=int,choices=[128,256,320],default=320)
     p.add_argument('--wire-rate',type=int,choices=[44100,48000],default=48000)
     p.add_argument('--channel',choices=['chrome','msedge'])
@@ -74,18 +75,31 @@ def analyse(endpoint, start, end, args):
             'measuredSeconds':(b-a)/rate,'ok':True}
     if b<=a or b>len(pcm):
         raise ValueError('capture does not cover measurement')
-    if args.rtt:
+    if args.studio and args.role=='host':
+        from partner_audio import inspect_take as inspect_studio
+        from partners import loss_delta
+        nick='R9-N1'
+        take=inspect_studio('P2',end['studio']['files'],{'':0,nick:1},args.seconds,pcm,start,end,[nick])
+        loss=loss_delta(start,end,nick)
+        take['takeLoss']=loss
+        take['checks']['zero loss']=not any(loss.values())
+        take['checks']['raw received']=end['raw']['delivered']>start['raw']['delivered']
+        take['ok']=all(take['checks'].values())
+        result.update(recordings=[take],ok=take['ok'])
+    elif args.rtt:
         result['roundtrip']=roundtrip(pcm[a:b,:2],heard,rate)
         result['ok']=result['roundtrip']['ok']
     elif args.reflect:
         result['scope']='reflector; audio RTT is measured on the host clock'
     else:
+        if args.studio:
+            result['ok']=end['raw']['sent']>start['raw']['sent']
         s=start['session']
         if args.role=='web':sources=[VOICE_NAMES[m['nick']] for m in s['members'] if m['participantId']!=s['selfId']]
         elif args.legacy:sources=[0]
         else:sources=[VOICE_NAMES[m['nick']] for m in s['people'] if not m['self']]
         result['monitor']=matrix(heard,rate,sources)
-        result['ok']=result['monitor']['ok'] and all(c['events']==0 for c in result['monitor']['continuity'].values())
+        result['ok'] &= result['monitor']['ok'] and all(c['events']==0 for c in result['monitor']['continuity'].values())
         if args.churn_at is not None and args.role!='web':
             # Retain the web's deliberate silence as measured, never turn it into zero.
             result['plannedWebAbsence']={'atSeconds':args.churn_at,'gapSeconds':args.churn_gap,
@@ -165,12 +179,19 @@ def main():
                       all(m['state']==2 for m in s['session']['people'])),40,'all people ready')
             # Keep the established three-second settling interval, with telemetry.
             settle=time.monotonic()+3
+            if args.studio:
+                from partners import arm, command
+                from partner_audio import PLUGIN_HZ
+                if args.role=='native':command(endpoint,'tone',hz=PLUGIN_HZ)
             until(lambda s:time.monotonic()>=settle,5,'settle',phase='settling')
+            if args.studio and args.role=='host':arm(endpoint,['R9-N1'],mic=True)
             print('READY',flush=True)
             if args.control_dir:
                 until(lambda s:(args.control_dir/'start.json').exists(),args.wait,'measurement start barrier')
             if args.record and args.role=='host':endpoint.record('soak',args.record,args.kbps)
-            start=endpoint.mark();start_cpu=owned.sample();started=time.monotonic()
+            studio_host=args.studio and args.role=='host'
+            start=command(endpoint,'studioRecord') if studio_host else endpoint.mark()
+            start_cpu=owned.sample();started=time.monotonic()
             timeline.action('measureStart',frame=start['frame']);sample('measuring',True)
             print('STARTED',flush=True)
             left=False;rejoined=False
@@ -187,7 +208,9 @@ def main():
                 sample('absent' if endpoint is None else 'measuring')
                 time.sleep(min(.25,max(0,args.seconds-(time.monotonic()-started))))
             if endpoint is None:raise RuntimeError('web did not rejoin')
-            end=endpoint.mark();end_cpu=owned.sample();sample('measured',True)
+            end=command(endpoint,'studioStop') if studio_host else endpoint.mark()
+            if studio_host:command(endpoint,'studioClose')
+            end_cpu=owned.sample();sample('measured',True)
             segments.append((endpoint,start,end));timeline.action('measureEnd',frame=end['frame'])
             if args.role=='web':endpoint.finish_capture()
             if args.record and args.role=='host':endpoint.command('recordStop')

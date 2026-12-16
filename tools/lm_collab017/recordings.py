@@ -13,18 +13,18 @@ from audio import align_exact, amplitudes, marker_positions, matrix
 HIDDEN = (subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS) if __import__('sys').platform == 'win32' else 0
 
 
-def read_wav(path: Path):
+def read_wav(path: Path, channels=2):
     with wave.open(str(path), 'rb') as f:
         meta = {'rate': f.getframerate(), 'channels': f.getnchannels(), 'bits': f.getsampwidth()*8, 'frames': f.getnframes()}
-        if meta['channels'] != 2 or meta['bits'] != 24:
-            raise ValueError('expected stereo PCM24')
+        if meta['channels'] != channels or meta['bits'] != 24:
+            raise ValueError(f'expected {channels}-channel PCM24, got {meta}')
         data = np.frombuffer(f.readframes(f.getnframes()), dtype=np.uint8)
-    if len(data) != meta['frames'] * 6:
+    if len(data) != meta['frames'] * channels * 3:
         raise ValueError('WAV header exceeds readable PCM')
     b = data.reshape(-1, 3).astype(np.int32)
     pcm = b[:, 0] | b[:, 1] << 8 | b[:, 2] << 16
-    pcm = ((pcm ^ 0x800000) - 0x800000).reshape(-1, 2)
-    meta.update(durationSeconds=len(pcm)/meta['rate'], bitrateKbps=meta['rate']*48/1000, bytes=path.stat().st_size)
+    pcm = ((pcm ^ 0x800000) - 0x800000).reshape(-1, channels)
+    meta.update(durationSeconds=len(pcm)/meta['rate'], bitrateKbps=meta['rate']*24*channels/1000, bytes=path.stat().st_size)
     return meta, pcm
 
 
