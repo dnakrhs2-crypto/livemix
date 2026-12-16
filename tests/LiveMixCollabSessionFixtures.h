@@ -121,6 +121,7 @@ namespace c = livemix::collab::contracts;
 class V2Service
 {
 public:
+    std::function<int (int, int)> firstGuestProxy;
     CollabRoom::RequestFunction requests() { return [this] (const auto& request) { return call (request); }; }
     void holdHeartbeats() { std::lock_guard<std::mutex> lock (mutex); holdHeartbeatReplies = true; }
     int heldHeartbeats() { std::lock_guard<std::mutex> lock (mutex); return heldHeartbeatReplies; }
@@ -237,10 +238,12 @@ private:
         {
             if (members.size() >= 3) return { 409, "{\"error\":\"full\"}" };
             const int id = nextId++;
-            members.push_back ({ id, body["nick"].toString(), "native", (int) body["port"], "connecting" }); ++revision;
+            int hostPort = members[0].port, guestPort = (int) body["port"];
+            if (id == 2 && firstGuestProxy) guestPort = hostPort = firstGuestProxy (hostPort, guestPort);
+            members.push_back ({ id, body["nick"].toString(), "native", guestPort, "connecting" }); ++revision;
             auto value = room(); auto* o = value.getDynamicObject();
             o->setProperty ("hostNick", members[0].nick); o->setProperty ("sameNetwork", true);
-            o->setProperty ("candidates", juce::Array<juce::var> { object ({ { "ip", "127.0.0.1" }, { "port", members[0].port } }) });
+            o->setProperty ("candidates", juce::Array<juce::var> { object ({ { "ip", "127.0.0.1" }, { "port", hostPort } }) });
             o->setProperty ("participantId", id); o->setProperty ("connectionGeneration", id); o->setProperty ("streamEpoch", 1);
             return response (value);
         }

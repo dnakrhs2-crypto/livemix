@@ -195,7 +195,6 @@ struct CollabTransport::Impl
         c::Revision offerRevision = 0;
         OfferV2 offer;
         RosterSnapshot acknowledged, pendingRoster;
-        c::Revision previousRawRevision = 0;
         std::array<Datagram, 64> output {};
         size_t outputRead = 0, outputCount = 0;
         std::array<QueuedRaw, 64> rawOutput {};
@@ -364,9 +363,6 @@ struct CollabTransport::Impl
     }
     void confirmRoster (Link& l)
     {
-        // An ACK and the last datagrams sent under the preceding ACK can cross.
-        if (l.acknowledged.revision != l.pendingRoster.revision)
-            l.previousRawRevision = l.acknowledged.revision;
         l.acknowledged = l.pendingRoster; l.rosterAckPending = false;
         l.txV2 = l.rxV2 = true; publishLink (l); linkState (l, State::connected);
         if (rawReady (l) && l.acknowledged.revision == roster.revision) raw.acknowledge (l.id, l.generation);
@@ -700,12 +696,9 @@ struct CollabTransport::Impl
             || h.linkSender != l.id || (starHost && h.origin != l.id)) return;
         if (h.kind == c::Kind::rawControl || h.kind == c::Kind::rawAudio)
         {
-            // The guest may have sent its ACK before the host sees it. Only a
-            // request already confirmed on this link can span that transition.
-            if (! fromWeb && rawReady (l)
-                && (h.rosterRevision == l.acknowledged.revision || h.rosterRevision == l.previousRawRevision
-                    || (starHost && h.rosterRevision == l.pendingRoster.revision)))
-                receiveRaw (l, h, payload, d.arrival);
+            // Several rosters can overtake an ACK. CollabRawControl checks the
+            // revision against each request's start and the installed roster.
+            if (! fromWeb && rawReady (l)) receiveRaw (l, h, payload, d.arrival);
             return;
         }
         if (h.kind == c::Kind::audio)

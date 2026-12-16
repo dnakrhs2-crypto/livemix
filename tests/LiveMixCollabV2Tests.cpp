@@ -596,15 +596,35 @@ public:
             audio.seq = 2; audio.firstFrame = 240;
             guest.send (port, audio, bytes.data()); guest.send (port, audio, bytes.data());
             expect (until ([&] { return host.trace->rawSize > 0; }));
-            // A packet already sent on the confirmed link can arrive after the
-            // third participant's roster ACK. Its replay under the new ACK is still a duplicate.
+            // Record in both directions. The guest cancels its own subscription
+            // on the intermediate roster, whose ACK is overtaken by the next roster.
+            const auto guestRequest = [&] (c::RawCommand command, c::Revision revision)
+            {
+                ctrl.rosterRevision = revision;
+                c::RawControl request { command, 0, {}, 2, 1, 1, command == c::RawCommand::query ? 0u : 1u, 0, 22 };
+                writeRawControl (info.data(), info.size(), request);
+                guest.send (port, ctrl, info.data());
+            };
+            guestRequest (c::RawCommand::query, r.revision);
+            guestRequest (c::RawCommand::start, r.revision);
+            expect (until ([&] { return host.audio.rawTicket() != 0; }));
             auto joined = room ({ 1, 2, 3 }); joined.revision = 2;
+            joined.members[2].state = c::ConnectionState::connecting;
             host.transport.updateRoster (joined);
             expect (guest.v2 (c::Kind::roster, h, 2000, joined.revision));
+            ack.seq = h.seq; ack.rosterRevision = joined.revision;
+            ++joined.revision; joined.members[2].state = c::ConnectionState::connected;
+            host.transport.updateRoster (joined);
+            expect (guest.v2 (c::Kind::roster, h, 2000, joined.revision));
+            guest.send (port, ack);
+            guestRequest (c::RawCommand::stop, ack.rosterRevision);
             ack.seq = h.seq; ack.rosterRevision = joined.revision; guest.send (port, ack);
             expect (until ([&] { return host.transport.getStats (2).rosterRevision == joined.revision; }));
+            // An original-revision packet can still arrive after both changes.
+            // Its replay under the new ACK is a duplicate.
             audio.seq = 3; audio.firstFrame = 360; guest.send (port, audio, bytes.data());
             expect (until ([&] { return host.trace->rawSize == 2; }));
+            expect (host.audio.rawTicket() == 0);
             audio.rosterRevision = joined.revision; guest.send (port, audio, bytes.data());
             audio.seq = 4; audio.firstFrame = 480; guest.send (port, audio, bytes.data());
             expect (until ([&] { return host.trace->rawSize >= 3; }));

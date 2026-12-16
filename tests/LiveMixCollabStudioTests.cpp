@@ -123,6 +123,55 @@ bool waitForTransport (const std::function<bool()>& done)
     return true;
 }
 
+// Put the first guest's real roster ACKs in flight. Both peers keep processing
+// audio and control packets, including while the host replaces a pending roster.
+struct DelayedRosterAcks
+{
+    juce::DatagramSocket socket { false };
+    std::thread worker;
+    std::atomic<bool> stop { false };
+    std::atomic<c::Revision> allowThrough { UINT32_MAX }, offered { 0 }, held { 0 }, released { 0 }, lastRaw { 0 };
+
+    ~DelayedRosterAcks() { stop = true; if (worker.joinable()) worker.join(); }
+    int start (int host, int guest)
+    {
+        if (! socket.bindToPort (0, "127.0.0.1")) return 0;
+        worker = std::thread ([this, host, guest]
+        {
+            std::map<c::Revision, std::vector<uint8_t>> pending;
+            while (! stop)
+            {
+                while (! pending.empty() && pending.begin()->first <= allowThrough)
+                {
+                    const auto& [revision, ack] = *pending.begin();
+                    socket.write ("127.0.0.1", host, ack.data(), (int) ack.size());
+                    released = revision;
+                    pending.erase (pending.begin());
+                }
+                if (socket.waitUntilReady (true, 10) != 1) continue;
+                std::array<uint8_t, c::maxPacketBytes> data;
+                juce::String address; int from = 0;
+                const auto bytes = socket.read (data.data(), (int) data.size(), false, address, from);
+                if (bytes <= 0) continue;
+                c::HeaderV2 h; const uint8_t* payload = nullptr;
+                if (readPacketV2 (data.data(), (size_t) bytes, h, payload))
+                {
+                    if (h.kind == c::Kind::rawAudio) lastRaw = h.rosterRevision;
+                    if (from == host && h.kind == c::Kind::roster) offered = h.rosterRevision;
+                    if (from == guest && h.kind == c::Kind::rosterAck && h.rosterRevision > allowThrough)
+                    {
+                        pending[h.rosterRevision].assign (data.begin(), data.begin() + bytes);
+                        held = h.rosterRevision;
+                        continue;
+                    }
+                }
+                socket.write ("127.0.0.1", from == host ? guest : host, data.data(), bytes);
+            }
+        });
+        return socket.getBoundPort();
+    }
+};
+
 // No audio driver runs in the fixtures. Send a few blocks, let the real UDP
 // worker publish them, then run the same number of device callbacks.
 struct NativeStream
@@ -264,9 +313,11 @@ public:
     void runTest() override
     {
         nativeTake();
-        rosterChanges (1);
-        rosterChanges (2);
-        rosterChanges (3);
+        for (uint32_t source : { 1u, 2u, 3u })
+        {
+            rosterChanges (source, false);
+            rosterChanges (source, true);
+        }
         restartAndStop();
         webTake();
         application();
@@ -274,7 +325,7 @@ public:
 private:
     bool require (bool condition) { expect (condition); return condition; }
     void nativeTake();
-    void rosterChanges (uint32_t source);
+    void rosterChanges (uint32_t source, bool consecutive);
     void restartAndStop();
     void webTake();
     void application();
@@ -388,12 +439,19 @@ void CollabStudioTests::nativeTake()
     expect (data.getMagnitude (0, total - 20 * frames, 10 * frames) > 0.18f);
 }
 
-void CollabStudioTests::rosterChanges (uint32_t source)
+void CollabStudioTests::rosterChanges (uint32_t source, bool consecutive)
 {
-    beginTest (source == 1 ? "guest records host through another guest joining, restarting and leaving"
-             : source == 2 ? "host records guest through another guest joining, restarting and leaving"
-                           : "guest records guest as the relay restarts its own stream and links ACK separately");
+    if (consecutive)
+        beginTest (source == 1 ? "guest records host across consecutive rosters and late ACKs on join and rejoin"
+                 : source == 2 ? "host records guest across consecutive rosters and late ACKs on join and rejoin"
+                               : "guest records guest across consecutive rosters and late ACKs at the relay");
+    else
+        beginTest (source == 1 ? "guest records host through another guest joining, restarting and leaving"
+                 : source == 2 ? "host records guest through another guest joining, restarting and leaving"
+                               : "guest records guest as the relay restarts its own stream and links ACK separately");
+    DelayedRosterAcks acks;
     V2Service service;
+    if (consecutive) service.firstGuestProxy = [&] (int h, int g) { return acks.start (h, g); };
     RecordingRoom room (service);
     V2Fixture singer (service), relay (service);
     NativeStream stream (room, singer, source);
@@ -423,17 +481,22 @@ void CollabStudioTests::rosterChanges (uint32_t source)
     // Publish the host table first, as in CollabSession. The guest worker sees
     // the roster on UDP, but cannot ACK it until its audio table is installed.
     auto roster = Access::roster (*host.session);
-    const auto change = [&] (uint32_t changed, uint32_t epoch)
+    const auto publish = [&]
     {
-        const auto prior = roster.revision++;
+        ++roster.revision;
         host.engine.getCollab().applyRoster (roster, 1);
         upstream.updateRoster (roster);
-        if (! waitForTransport ([&] { return downstream.getRawPeer (changed).sourceEpoch == epoch; })) return false;
         if (source == 3)
         {
             singer.engine.getCollab().applyRoster (roster, 3);
             if (! waitForTransport ([&] { return upstream.getStats (3).rosterRevision == roster.revision; })) return false;
         }
+        return true;
+    };
+    const auto change = [&] (uint32_t changed, uint32_t epoch)
+    {
+        const auto prior = roster.revision;
+        if (! publish() || ! waitForTransport ([&] { return downstream.getRawPeer (changed).sourceEpoch == epoch; })) return false;
         if (! stream.pump (12, true)) return false; // 120 ms, twice the PLC limit
         expect (upstream.getStats (2).rosterRevision == prior && downstream.getStats (1).rosterRevision == prior);
         expect (receiver.getRawPeer (source) == request && controller.isRecording());
@@ -441,12 +504,58 @@ void CollabStudioTests::rosterChanges (uint32_t source)
         return waitForTransport ([&] { return upstream.getStats (2).rosterRevision == roster.revision; })
             && stream.pump (6, true);
     };
-    if (source == 3)
+    const auto consecutiveChanges = [&] (uint32_t joining)
+    {
+        const auto prior = roster.revision;
+        acks.allowThrough = prior;
+        if (source == 3) ++roster.members[0].streamEpoch;
+        else
+        {
+            roster.members[2] = collabtest::rosterFor ({ 1, 2, joining }).members[2];
+            roster.members[2].state = c::ConnectionState::connecting;
+            roster.memberCount = 3;
+        }
+        if (! publish()) return false;
+        guest.engine.getCollab().applyRoster (roster, 2);
+        if (! waitForTransport ([&] { return acks.held == prior + 1; }) || ! stream.pump (10, true)) return false;
+
+        // The room is full for a relay. Change the host's device information
+        // twice, leaving both endpoints of the recorded stream untouched.
+        if (source == 3) roster.members[0].inputLatencyUs += 1000;
+        else roster.members[2].state = c::ConnectionState::connected;
+        if (! publish() || ! waitForTransport ([&] { return acks.offered == prior + 2; })) return false;
+        acks.allowThrough = prior + 1;
+        if (! waitForTransport ([&] { return acks.released == prior + 1; })) return false;
+        // Uplink carries the intermediate revision while the host has already
+        // superseded it. Its late ACK must not advance the host's link.
+        if (! stream.pump (source == 2 ? 15 : 5, true)) return false;
+        expect (upstream.getStats (2).rosterRevision == prior && downstream.getStats (1).rosterRevision == prior + 1);
+        expectEquals (acks.lastRaw.load(), source == 2 ? prior + 1 : prior);
+        guest.engine.getCollab().applyRoster (roster, 2);
+        if (! waitForTransport ([&] { return acks.held == prior + 2; })) return false;
+        // Downlink still carries the original revision, now two behind.
+        if (! stream.pump (source == 2 ? 5 : 15, true)) return false;
+        expect (upstream.getStats (2).rosterRevision == prior && downstream.getStats (1).rosterRevision == prior + 2);
+        expectEquals (acks.lastRaw.load(), source == 2 ? prior + 2 : prior);
+        expect (receiver.getRawPeer (source) == request && controller.isRecording());
+        acks.allowThrough = UINT32_MAX;
+        return waitForTransport ([&] { return upstream.getStats (2).rosterRevision == roster.revision; })
+            && stream.pump (6, true);
+    };
+    if (consecutive)
+    {
+        if (! require (consecutiveChanges (3))) return;
+        if (source != 3)
+        {
+            roster.memberCount = 2;
+            if (! require (change (3, 0) && consecutiveChanges (4))) return;
+        }
+        expectEquals (acks.lastRaw.load(), roster.revision);
+    }
+    else if (source == 3)
     {
         ++roster.members[0].streamEpoch;
         if (! require (change (1, roster.members[0].streamEpoch))) return;
-        expectEquals (upstream.getRawStats().relayed, stream.rawSent);
-        expectEquals (upstream.getRawStats().delivered, uint64_t (0));
     }
     else
     {
@@ -459,7 +568,13 @@ void CollabStudioTests::rosterChanges (uint32_t source)
         if (! require (change (3, 0))) return;
     }
     controller.stop();
-    const auto count = (source == 3 ? 1 : 3) * 18 * 4 * frames;
+    if (source == 3)
+    {
+        expectEquals (upstream.getRawStats().relayed, stream.rawSent);
+        expectEquals (upstream.getRawStats().delivered, uint64_t (0));
+        expectEquals (upstream.getRawStats().droppedOutput, uint64_t (0));
+    }
+    const auto count = (int) stream.expected[0].size();
     const auto q = controller.getTakeQuality (id);
     expect (q.frames == count && ! q.silentFrames && ! q.playoutSilentFrames && ! q.concealedFrames);
     expect (matchesTake (controller, id, 0, 0, 2, count, [&] (int ch, int n) { return stream.expected[ch][n]; }));

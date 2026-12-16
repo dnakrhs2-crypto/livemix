@@ -212,23 +212,27 @@ public:
             expect (s.peer (3, 2).status == RawStatus::left && s.peer (1, 2).status == RawStatus::left);
         }
 
-        beginTest ("a third participant joins and restarts: only the original pair can exchange raw before ACK");
+        beginTest ("connecting then connected before ACK: only the original pair can exchange raw");
         {
             Star s; s.roster = collabtest::rosterFor ({ 1, 2 }); s.install(); s.connect();
             const c::RawKey host { 2, s.start (2, 1) }, guest { 1, s.start (1, 2) };
             s.drain();
-            s.roster = collabtest::rosterFor ({ 1, 2, 3 }, 2); s.install();
+            s.roster = collabtest::rosterFor ({ 1, 2, 3 }, 2);
+            s.roster.members[2].state = c::ConnectionState::connecting; s.install();
+            ++s.roster.revision; s.roster.members[2].state = c::ConnectionState::connected; s.install();
             const c::RawKey third { 1, s.start (1, 3) };
             const c::RawKey newcomer { 3, s.start (3, 1) };
             s.tick (500); s.drain();
             expect (s.nodes[1]->outgoing (500) == c::RawKeys { host } && s.nodes[2]->outgoing (500) == c::RawKeys { guest });
             expect (s.nodes[3]->outgoing (500) == c::RawKeys {} && ! s.nodes[3]->authorized (1, 1, newcomer, 500));
+            expect (s.nodes[2]->acceptFrame (1, 1, host, 0, 500, 1) && s.nodes[1]->acceptFrame (2, 1, guest, 0, 500, 2));
+            expect (! s.nodes[2]->acceptFrame (1, 1, host, 120, 500, 4));
             s.ack (2); s.tick (1000); s.drain();
             expect (s.nodes[3]->outgoing (1000) == c::RawKeys {} && s.nodes[1]->outgoing (1000) == c::RawKeys { host });
             s.ack (3); s.tick (1500); s.drain(); s.tick (1500); s.drain();
             expect (s.nodes[3]->outgoing (1500) == c::RawKeys { third } && s.nodes[1]->outgoing (1500)[1] == newcomer);
-            expect (! s.nodes[1]->acceptFrame (3, 1, third, 120, 1500, 1));
-            expect (s.nodes[1]->acceptFrame (3, 1, third, 120, 1500, 2));
+            expect (! s.nodes[1]->acceptFrame (3, 1, third, 120, 1500, 2));
+            expect (s.nodes[1]->acceptFrame (3, 1, third, 120, 1500, 3));
 
             ++s.roster.revision; ++s.roster.members[2].streamEpoch; s.install();
             s.tick (2000); s.drain();
@@ -236,13 +240,18 @@ public:
             expect (s.nodes[1]->acceptFrame (2, 1, guest, 120, 2000, 2) && s.nodes[2]->acceptFrame (1, 1, host, 120, 2000, 2));
             s.nodes[2]->stop (1, host.requestId, 2000); s.drain();
             expect (s.nodes[1]->outgoing (2000) == c::RawKeys { newcomer });
-            const auto next = s.start (2, 1); s.drain();
+            const c::RawKey next { 2, s.start (2, 1) }; s.drain();
             expect (s.nodes[1]->outgoing (2000) == c::RawKeys { newcomer });
             s.ack(); s.tick (2500); s.drain(); s.tick (2500); s.drain();
-            expect (s.nodes[1]->outgoing (2500)[0] == c::RawKey { 2, next });
-            expect (! s.nodes[2]->acceptFrame (1, 1, { 2, next }, 240, 2500, 2));
-            expect (s.nodes[2]->acceptFrame (1, 1, { 2, next }, 240, 2500, 3));
+            expect (s.nodes[1]->outgoing (2500)[0] == next);
+            expect (! s.nodes[2]->acceptFrame (1, 1, next, 240, 2500, 3));
+            expect (s.nodes[2]->acceptFrame (1, 1, next, 240, 2500, 4));
             expect (s.nodes[3]->outgoing (2500)[0].requestId > third.requestId);
+
+            const auto restarted = s.nodes[3]->outgoing (2500)[0];
+            s.nodes[3]->close(); ++s.roster.revision; s.roster.memberCount = 2; s.install();
+            expect (s.nodes[1]->outgoing (2500) == c::RawKeys { next });
+            expect (! s.nodes[1]->acceptFrame (3, 2, restarted, 240, 2500, 4));
         }
 
         beginTest ("a host device restart keeps the guest relay renewing across different link revisions");
@@ -252,11 +261,13 @@ public:
             s.drain();
             ++s.roster.revision; ++s.roster.members[0].streamEpoch; s.install();
             s.ack (3);
+            ++s.roster.revision; s.roster.members[0].inputLatencyUs += 1000; s.install();
+            s.ack (3);
             for (uint64_t t = 500; t <= 3000; t += 500)
             {
                 s.tick (t); s.drain();
                 expect (s.nodes[3]->outgoing (t) == c::RawKeys { key });
-                expect (s.nodes[1]->acceptFrame (3, 1, key, t * 48, t, 2));
+                expect (s.nodes[1]->acceptFrame (3, 1, key, t * 48, t, 3));
                 expect (s.nodes[2]->acceptFrame (3, 1, key, t * 48, t, 1));
             }
             s.ack (2);
