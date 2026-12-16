@@ -58,10 +58,13 @@ struct Reference
     lm_asrc* filter = reinterpret_cast<lm_asrc*> (storage.data());
     int next = -1, pause = 0, remaining = 0, fade = 0;
     double coordinate = -1;
-    std::vector<int> stops, starts;
+    std::vector<int> stops;
+    struct Gap { int start, frames; };
+    std::vector<Gap> gaps;
     CollabPlc plc;
     bool loss = false;
     std::function<int (int)> observedGap;
+    std::function<bool (int, int)> packetLate;
     const int fadeFrames;
     explicit Reference (int rate) : fadeFrames ((int) std::lround (0.005 * rate))
     {
@@ -74,7 +77,7 @@ struct Reference
         next = (int) first;
         lm_asrc_prime (filter, first - next, wire.data() + 2 * std::max (0, next - 32), std::min (32, next));
     }
-    void render (const RawSpan& span, int device, int& duration, juce::AudioBuffer<float>& expected)
+    void render (const RawSpan& span, int device, int duration, juce::AudioBuffer<float>& expected)
     {
         if (! span.frames) return;
         if (next < 0) prime (coordinate = span.first);
@@ -82,22 +85,27 @@ struct Reference
         lm_asrc_set_correction_ppm (filter, span.ppm);
         for (int i = 0; i < span.frames; ++i)
         {
-            if (pause < (int) stops.size() && next >= stops[pause])
+            const int t = device + i;
+            if (packetLate && next % framesPerPacket == 0 && packetLate (next, t))
             {
-                starts.push_back (device + i);
-                if (observedGap)
-                {
-                    duration = observedGap (device + i);
-                    if (loss) std::fill_n (wire.data() + 2 * stops[pause], 2 * duration, 0.0f);
-                }
+                if (gaps.empty() || gaps.back().start + gaps.back().frames != t)
+                    gaps.push_back ({ t, 0 });
+                gaps.back().frames += framesPerPacket;
+                remaining = framesPerPacket;
+                std::fill_n (wire.data() + 2 * next, 2 * framesPerPacket, 0.0f);
+            }
+            else if (pause < (int) stops.size() && next >= stops[pause])
+            {
+                if (observedGap) duration = observedGap (t);
+                gaps.push_back ({ t, duration });
                 remaining = duration;
                 ++pause;
             }
             if (! loss && remaining > 0) { --remaining; fade = fadeFrames; continue; }
             if (fade == fadeFrames)
             {
-                prime (coordinate + (i * step - duration));
-                coordinate -= duration;
+                prime (coordinate + (i * step - gaps.back().frames));
+                coordinate -= gaps.back().frames;
             }
             float pair[2] {};
             int used = 0;
@@ -137,7 +145,14 @@ public:
             run ({ Line::web100, Event::pause, 1400, 44100, 1024, 0, 100 });
             run ({ Line::relay, Event::pause, 1400, 48000, 128, 500, 35 });
             run ({ Line::web100, Event::stopAfter, 1400, 48000, 128, 0, 100 });
-            run ({ Line::native, Event::backlog, 2000, 48000, 128, 300 });
+            for (auto line : { Line::native, Line::web100 })
+                for (int ms : { 300, 800, 1500 })
+                {
+                    run ({ line, Event::backlog, 2000, 48000, 128, ms });
+                    run ({ line, Event::backlog, 2000, 48000, 256, ms });
+                    run ({ line, Event::backlog, 2000, 44100, 1024, ms });
+                }
+            run ({ Line::native, Event::backlog, 1500, 48000, 128, 800 });
             return;
         }
         run ({ Line::native, Event::recover, 350, 48000, 128, 640 });
@@ -171,7 +186,8 @@ private:
         const auto label = juce::String (web ? (test.line == Line::web100 ? "web100" : "web300") : relay ? "relay" : "native")
                          + "-" + names[(int) test.event] + "-" + juce::String (test.ms) + "-"
                          + juce::String (test.recoveryMs) + "-" + juce::String (rate)
-                         + (resumed ? "-extra" + juce::String (test.extraMs) : juce::String());
+                         + (resumed ? "-extra" + juce::String (test.extraMs) : juce::String())
+                         + (backlog ? "-block" + juce::String (block) : juce::String());
         beginTest (label);
         recording::checks::Temp temp;
         LiveMixSettings settings (temp.path.getChildFile ("settings"));
@@ -207,11 +223,11 @@ private:
                       : test.event == Event::stopAfter ? stop + duration + (web ? 7200 : 1920)
                       : test.event == Event::twice ? second + duration * 2 + 2 * rate
                       : resumed && test.ms == 1400 && test.extraMs == 35 ? start + rate * 16
-                      : stop + duration + 2 * rate + rate * test.recoveryMs / 1000;
+                      : stop + duration + (backlog && test.recoveryMs == 800 ? 10 : 2) * rate + rate * test.recoveryMs / 1000;
         const int length = end - start;
         Reference reference (rate);
         reference.loss = test.event == Event::loss || backlog;
-        if (! recovery) reference.stops = { stop };
+        if (! recovery && ! backlog) reference.stops = { stop };
         if (test.event == Event::twice) reference.stops.push_back (second);
         const int packets = (end + 2 * rate) / framesPerPacket;
         reference.wire.resize (packets * framesPerPacket * 2);
@@ -257,19 +273,14 @@ private:
             const double jitter = test.event == Event::jitter ? (10 - 10 * std::cos ((frame - stop) * 0.0009)) * 48 : 0;
             return frame + duration + (test.event == Event::twice && frame >= second ? duration : 0) + jitter;
         };
-        int gapFrames = duration;
         if (backlog)
         {
-            // Position tracking is off during the gap. Compare the known
-            // packet arrival times to the original delayed device callbacks.
-            reference.observedGap = [&] (int first)
+            // A large callback may have the first recovered packet but
+            // still miss later ones. Check each packet at its own deadline.
+            reference.packetLate = [&] (int frame, int t)
             {
-                for (int n = 0; n < duration; n += framesPerPacket)
-                {
-                    const int due = start + (first + rate + n - start) / block * block;
-                    if (arrival (stop + n) <= due) return n;
-                }
-                return duration;
+                const int due = start + (t + rate - start) / block * block;
+                return frame >= stop && arrival (frame) > due + 1.e-7;
             };
         }
         else if (test.extraMs && test.event != Event::stopAfter)
@@ -297,6 +308,7 @@ private:
         actual.clear(); expected.clear();
         int sent = 0, relayed = 0;
         double target = 0, peakErrorMs = 0, finalErrorMs = 0;
+        double maxSlip = 0, initialOffset = 0, endLag = 0;
         bool frozen = true;
         const auto deliver = [&] (int device)
         {
@@ -365,7 +377,18 @@ private:
                     const auto& b = raw[k];
                     if (b.participantId != 2 || ! plans[k]) continue;
                     const auto& plan = *plans[k];
-                    if (device < end) reference.render (plan.span, device, gapFrames, expected);
+                    if (backlog && device < end && plan.span.frames)
+                    {
+                        // The sender never paused. Its original coordinate
+                        // includes the advertised slew but no segment shift.
+                        if (device < stop) initialOffset = plan.span.first - device;
+                        else
+                        {
+                            maxSlip = std::max (maxSlip, std::abs (reference.coordinate - plan.span.first));
+                            endLag = device + initialOffset - plan.span.first;
+                        }
+                    }
+                    if (device < end) reference.render (plan.span, device, duration, expected);
                     if (device >= start && device < end)
                     {
                         st::PartnerRawBlocks inputs {};
@@ -405,24 +428,28 @@ private:
         juce::AudioBuffer<float> samples (wav->numChannels, length);
         if (! check (wav->read (&samples, 0, length, 0, true, true))) return;
         int wanted = 0, repeated = 0, mismatches = 0, phase = 0, fade = 0, firstBad = -1;
-        for (int a : reference.starts)
-            wanted += std::max (0, std::min (a + gapFrames, end) - std::max (start, a));
         const int plcLimit = rate * 60 / 1000;
-        const int resumedAt = reference.starts.empty() ? start : reference.starts.back() + gapFrames;
+        int resumedAt = start, plcBudget = 0;
+        for (auto [a, count] : reference.gaps)
+        {
+            resumedAt = a + count;
+            wanted += std::max (0, std::min (resumedAt, end) - std::max (start, a));
+            plcBudget += std::min (count, plcLimit);
+        }
         const int tail = std::clamp (end - resumedAt, 0, rate / 10);
         int realTail = 0;
         for (int j = 0; j < length; ++j)
         {
             const int t = start + j;
             bool gap = false, ramp = false;
-            for (int a : reference.starts)
+            for (auto [a, count] : reference.gaps)
             {
-                if (t >= a && t < a + gapFrames)
+                if (t >= a && t < a + count)
                 {
                     gap = true;
                     if (t >= a + plcLimit && samples.getSample (0, j) != 0) ++repeated;
                 }
-                if (t >= a + gapFrames && t < a + gapFrames + reference.fadeFrames) ramp = true;
+                if (t >= a + count && t < a + count + reference.fadeFrames) ramp = true;
             }
             for (int ch = 0; ch < samples.getNumChannels(); ++ch)
             {
@@ -430,7 +457,7 @@ private:
                 const auto got = pcm (samples.getSample (ch, j));
                 if (! ch && j >= length - tail && got && got == pcm (expected.getSample (ch, t))) ++realTail;
                 if (got != pcm (actual.getSample (ch, j))) ++mismatches;
-                if (! gap && got != pcm (expected.getSample (ch, t)))
+                if ((! gap || backlog) && got != pcm (expected.getSample (ch, t)))
                 {
                     if (firstBad < 0) firstBad = j;
                     if (ramp) ++fade; else ++phase;
@@ -445,17 +472,20 @@ private:
             + " phase=" + juce::String (phase) + " fade=" + juce::String (fade) + " first=" + juce::String (firstBad)
             + " late=" + juce::String (stats.latePackets) + " relayed=" + juce::String (relayed)
             + " peakMs=" + juce::String (peakErrorMs, 2) + " endMs=" + juce::String (finalErrorMs, 2)
-            + (resumed ? " tail=" + juce::String (realTail) + "/" + juce::String (tail) : juce::String()));
+            + (resumed ? " tail=" + juce::String (realTail) + "/" + juce::String (tail) : juce::String())
+            + (backlog ? " slipFrames=" + juce::String (maxSlip, 3)
+                       + " endLagMs=" + juce::String (endLag * 1000 / rate, 3) : juce::String()));
         expect (! web || std::abs (target - (test.line == Line::web100 ? 100 : 300)) < 1);
         expect (! relay || relayed == sent);
-        expect (reference.starts.size() == reference.stops.size());
+        expect (backlog ? ! reference.gaps.empty() : reference.gaps.size() == reference.stops.size());
         expect (frozen, "no position tracking across a possible pause");
         expect (missing == (uint64_t) wanted && stats.latePackets <= (backlog ? (uint64_t) wanted / framesPerPacket : 0),
                 "replace only the stop or packets that missed their original deadlines");
-        expect (! repeated && q.concealedFrames <= reference.starts.size() * plcLimit, "no audio after 60 ms of PLC until restart");
+        expect (! repeated && q.concealedFrames <= (uint64_t) plcBudget, "no audio after 60 ms of PLC until restart");
         expect (! mismatches, "delayed device and WAV agree sample by sample");
         expect (! fade && ! phase, "original PCM order and 5 ms fade from the first resumed sample");
         if (resumed) expect (tail > 0 && realTail == tail, "take ends with real source PCM");
+        if (backlog) expect (maxSlip == 0, "the drained queue stays on the original source timeline");
     }
     bool check (bool value) { expect (value); return value; }
 };

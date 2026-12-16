@@ -90,6 +90,34 @@ struct ArrivalClock
     double checkpoint = 0, priorShift = 0;
     int gains = 0;
 
+    // Start at the end of the first batch. Keep two successive 50 ms
+    // observations so a run of normal arrivals can retire an earlier burst.
+    struct Arrival { double time = 0; uint64_t end = 0; };
+    Arrival base, recent;
+
+    bool holdRestart (bool first, uint64_t high, double speed, uint64_t gapEnd, double untilRestart) noexcept
+    {
+        constexpr double window = 0.050;
+        if (first) base = recent = { now, high };
+        if (now - recent.time >= window)
+        {
+            base = recent;
+            recent = { now, high };
+        }
+        const double elapsed = now - base.time;
+        const double normal = elapsed * speed;
+        const double gain = (high - base.end) - normal;
+        if (gain <= 0.025 * speed) return false; // ordinary arrival jitter
+        // Do not shorten the restart during a fast initial drain while
+        // collecting the first full interval for the rate estimate.
+        if (elapsed < window) return true;
+
+        // Project the cumulative excess rate against the moving reader.
+        // The next complete packet must arrive before the held restart.
+        const auto needed = gapEnd + framesPerPacket - high;
+        return needed * normal < untilRestart * gain;
+    }
+
     void estimate (uint32_t wire, bool advanced) noexcept
     {
         if (now >= 2.0 * (windows + 1))
@@ -146,15 +174,11 @@ struct ArrivalClock
                 if (boundary.canResumeOriginal (high)) decision = 0;
                 else
                 {
-                    // While a backlog arrives faster than twice real time
-                    // (allow one packet for quantisation), keep the previous
-                    // estimate. Otherwise a moving restart could cross the
-                    // reader just before the backlog reaches it.
-                    const bool burst = ! first && initial - shift > 0.025 * wire
-                                    && high - latest > 2 * (now - lastTime) * speed + framesPerPacket;
+                    const double untilRestart = at - (double) pending - unread;
+                    const bool hold = holdRestart (first, high, speed, boundary.gapEnd.load(), untilRestart);
                     // An updated estimate cannot move the first resumed
                     // sample into the part already emitted as a gap.
-                    const double residual = burst ? -(double) pending : std::round (shift);
+                    const double residual = hold ? -(double) pending : std::round (shift);
                     decision = -(int64_t) std::max (residual, std::floor (unread - at));
                 }
             }
