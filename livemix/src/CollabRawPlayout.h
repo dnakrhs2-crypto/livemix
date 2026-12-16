@@ -46,7 +46,7 @@ public:
                    bool publishCursor, uint64_t deadlineMs = 0) noexcept;
     void reset() noexcept { initialized = false; tail = {}; }
 private:
-    void prime (const RawPackets&, uint64_t, double, uint64_t deadline) noexcept;
+    void prime (const RawPackets&, uint64_t, double, uint64_t stop, uint64_t deadline) noexcept;
     std::vector<double> storage;
     lm_asrc* asrc = nullptr;
     CollabPlc plc;

@@ -7,6 +7,54 @@ namespace gocue::livemix::collab
 {
 namespace c = contracts;
 
+// Each reservation keeps its original segment until its source coordinate
+// reaches stop + shift. Both readers may meet the decision first (the writer
+// on stop). A negative shift is provisional, a positive one is immutable.
+// An undecided candidate has no steady arrival line yet.
+struct PauseBoundary
+{
+    static constexpr int64_t waiting = -2, undecided = -1;
+    std::atomic<uint64_t> stop { 0 };
+    std::atomic<bool> passed { false };
+    mutable std::atomic<int64_t> shift { 0 };
+
+    int64_t resolve (double last, const std::atomic<uint64_t>& latest,
+                     uint32_t wire, uint64_t deadline) const noexcept
+    {
+        auto value = shift.load();
+        if (value >= 0) return value;
+        const auto high = latest.load();
+        const auto began = deadline ? RawReader::nowMs() : 0;
+        while (value < 0)
+        {
+            const auto at = stop.load();
+            // If D already passed the stop, even a lagging disk reader must
+            // leave that gap alone. Only the restart can change its output.
+            if (last < at) break;
+            if (value != waiting && passed.load() && last < at - (double) value) break;
+            if (deadline && RawReader::nowMs() < deadline)
+            {
+                std::this_thread::sleep_for (std::chrono::milliseconds (2));
+                value = shift.load();
+                continue;
+            }
+            if (value == waiting)
+            {
+                // A stopped device may receive its first late packets during
+                // the final wait without another callback to observe them.
+                if (deadline && ! passed.load() && latest.load() > at) return 0;
+                break;
+            }
+            // At transport stop the receiver may outlive the last device
+            // callback. Count any additional catch-up during the writer wait.
+            const bool caughtUp = deadline && latest.load() > high + (RawReader::nowMs() - began + 25) * wire / 1000;
+            const auto decided = value == undecided || caughtUp ? 0 : -value;
+            if (shift.compare_exchange_strong (value, decided)) return decided;
+        }
+        return value;
+    }
+};
+
 // The device callback timestamps the leading edge of the raw stream. In a
 // two-second window keep the packet furthest ahead of nominal time, so a
 // late burst, reordering or a retransmission cannot slow down the estimate.
@@ -19,8 +67,9 @@ struct ArrivalClock
     size_t windows = 0;
     double now = 0, ppm = 0, lastTime = 0;
     uint64_t latest = 0;
-    double candidateTime = 0, shift = 0, before = 0;
-    uint64_t stoppedAt = 0;
+    double candidateTime = 0, initial = 0, shift = 0, before = 0;
+    double checkpoint = 0, priorShift = 0;
+    int gains = 0;
 
     void estimate (uint32_t wire, bool advanced) noexcept
     {
@@ -43,31 +92,67 @@ struct ArrivalClock
     // A hole in packet numbers advances the source clock. A pause instead
     // leaves a persistent step in the arrival line. Let a burst catch up
     // before deciding, keeping the old end open to late packets meanwhile.
-    double observe (uint64_t high, uint32_t wire, bool started) noexcept
+    void observe (uint64_t high, uint32_t wire, bool started, bool passed, PauseBoundary& boundary) noexcept
     {
-        if (high <= latest) return 0;
-        const double speed = wire * (1 + ppm * 1.e-6);
-        if (started && latest && ! stoppedAt && now - lastTime > 0.300 && high - latest <= 0.050 * wire)
+        auto pending = boundary.shift.load();
+        if (pending == 0 && started && latest && now - lastTime > 0.300)
         {
-            stoppedAt = latest;
-            candidateTime = now;
-            // Compare the two leading edges, not the last packet's position
-            // inside a device callback. Ignore a stale edge after a path change.
-            const auto& point = best.time >= 0 ? best : history[(windows + history.size() - 1) % history.size()];
-            const auto lag = point.lead * wire + (lastTime - point.time) * (speed - wire) - (latest - lastTime * wire);
-            before = lastTime - (point.time >= 0 && lag > 0 && lag < 0.050 * wire ? lag / speed : 0.0);
-            shift = (now - before) * speed;
+            // Protect the stopped number before the transport can publish
+            // its reuse. This is a read limit only, not a segment change.
+            boundary.stop.store (latest);
+            boundary.passed.store (passed);
+            pending = PauseBoundary::waiting;
+            boundary.shift.store (pending);
+        }
+        if (pending == PauseBoundary::waiting && passed) boundary.passed.store (true);
+        if (high <= latest) return;
+        const double speed = wire * (1 + ppm * 1.e-6);
+        if (pending == PauseBoundary::waiting)
+        {
+            candidateTime = checkpoint = now;
+            gains = 0;
+            priorShift = initial = shift = (now - before) * speed - (high - latest);
+            const bool candidate = high - latest <= 0.050 * wire && initial > 0.300 * wire;
+            boundary.shift.store (candidate ? proposal (boundary, true) : 0);
+        }
+        else if (pending < 0)
+        {
+            // Compare arrival lines throughout D. Quantisation and up to 20 ms
+            // of jitter can move a single observation without indicating a burst.
+            const double lag = (now - before) * speed - (high - boundary.stop.load());
+            shift = std::min (shift, lag);
+            const bool advancing = shift <= 0.300 * wire || initial - shift > 0.025 * wire;
+            // Slow queue drainage can gain less than the jitter allowance
+            // over D. A leading edge still improving for successive windows
+            // is not a steady clock. In doubt keep the original samples.
+            if (now - checkpoint >= 0.100)
+            {
+                gains = priorShift - shift > 0.001 * wire ? gains + 1 : 0;
+                priorShift = shift;
+                checkpoint = now;
+            }
+            const bool uncertain = now - candidateTime < 0.020 || gains >= 3 || lag - shift > 0.025 * wire;
+            // A finishing take may already have frozen this boundary.
+            boundary.shift.compare_exchange_strong (pending, advancing ? 0 : proposal (boundary, uncertain));
         }
         latest = high;
-        if (stoppedAt)
-        {
-            shift = std::min (shift, (now - before) * speed - (high - stoppedAt));
-            // More than 50 ms of catch-up means the sender was advancing.
-            if (shift <= 0.300 * wire || shift < (candidateTime - lastTime - 0.050) * speed) stoppedAt = 0;
-            else if (now - candidateTime < 0.080) return 0;
-        }
         lastTime = now;
-        return stoppedAt ? shift : 0;
+        if (boundary.shift.load() >= 0)
+        {
+            // Retain the pre-stall leading edge even if the device is silent
+            // for longer than the history used by the oscillator estimate.
+            const auto& point = best.time >= 0 ? best : history[(windows + history.size() - 1) % history.size()];
+            const auto lag = point.lead * wire + (now - point.time) * (speed - wire) - (latest - now * wire);
+            before = now - (point.time >= 0 && lag > 0 && lag < 0.050 * wire ? lag / speed : 0.0);
+        }
+    }
+
+    int64_t proposal (const PauseBoundary& boundary, bool uncertain) const noexcept
+    {
+        // Before D, cancelling a doubtful split preserves the original PCM.
+        // Once the old time has already been output as a gap, it is too late
+        // to do that. Keep the estimated restart so its first frame survives.
+        return uncertain && ! boundary.passed.load() ? PauseBoundary::undecided : -std::llround (shift);
     }
 };
 
@@ -99,25 +184,12 @@ struct RawPackets
     const Slot& at (uint64_t frame) const noexcept { return slots[(frame / framesPerPacket) % slots.size()]; }
     mutable std::atomic<uint64_t> cursor { 0 };
     std::atomic<uint64_t> latest { 0 };
-    std::atomic<uint64_t> limit { UINT64_MAX };
+    uint32_t wire = 0;
     ArrivalClock clock;
 
-    // A paused device can resume numbering exactly where it stopped. Close
-    // the old segment at that point, so pending audio in either reader cannot
-    // consume the resumed PCM twice. The shift also corrects the reservations
-    // made while the arrival line was being confirmed.
-    struct Boundary
-    {
-        std::atomic<uint64_t> stop { UINT64_MAX };
-        std::atomic<double> shift { 0 };
-    };
-    std::array<Boundary, 32> ends {};
-    Boundary& boundary (unsigned s) noexcept { return ends[s % ends.size()]; }
-    const Boundary& boundary (unsigned s) const noexcept { return ends[s % ends.size()]; }
-    uint64_t end (unsigned segment) const noexcept
-    {
-        return boundary (segment).stop.load();
-    }
+    std::array<PauseBoundary, 32> ends {};
+    PauseBoundary& boundary (unsigned s) noexcept { return ends[s % ends.size()]; }
+    const PauseBoundary& boundary (unsigned s) const noexcept { return ends[s % ends.size()]; }
     bool fetch (uint64_t frame, uint64_t request, Packet& dst, uint64_t deadline) const noexcept
     {
         const auto& slot = at (frame);
@@ -147,6 +219,7 @@ void CollabRawPlayout::prepare (double deviceRate, int maxBlock, uint32_t wire)
     ratio = wire / rate;
     plan = {};
     plan.packets = std::make_shared<RawPackets>();
+    plan.packets->wire = wire;
     plan.wire = wire;
     reader.prepare (rate, maxBlock, wire);
     segment = 0;
@@ -229,7 +302,7 @@ void RawReader::prepare (double rate, int block, uint32_t wire)
     reset();
 }
 
-void RawReader::prime (const RawPackets& packets, uint64_t request, double first, uint64_t deadline) noexcept
+void RawReader::prime (const RawPackets& packets, uint64_t request, double first, uint64_t stop, uint64_t deadline) noexcept
 {
     const auto whole = (uint64_t) first;
     next = whole - whole % framesPerPacket;
@@ -244,7 +317,7 @@ void RawReader::prime (const RawPackets& packets, uint64_t request, double first
         const auto start = (end - 1) / framesPerPacket * framesPerPacket;
         const int n = std::min (offset, (int) (end - start));
         offset -= n; // walk backwards in the destination as well as the source
-        if (packets.fetch (start, request, packet, deadline))
+        if (start < stop && packets.fetch (start, request, packet, deadline))
             std::copy_n (packet.data() + (end - start - n) * channels, n * channels,
                          prior.data() + offset * channels);
         end -= n;
@@ -258,15 +331,15 @@ RawReader::Result RawReader::render (const RawPackets& packets, uint64_t request
                                      float* left, float* right, bool publishCursor, uint64_t deadline) noexcept
 {
     auto span = reservation;
-    const auto stop = packets.end (span.segment);
-    if (stop != UINT64_MAX)
+    const auto& boundary = packets.boundary (span.segment);
+    const double step = ratio * (1 + span.ppm * 1.e-6);
+    const auto shift = boundary.resolve (span.first + (span.frames - 1) * step, packets.latest, packets.wire, deadline);
+    const auto stop = shift ? boundary.stop.load() : UINT64_MAX;
+    if (shift > 0)
     {
-        // The restart can be inside a reservation made during confirmation.
-        // Resume at the first new source frame, including the part which was
-        // already queued on the writer. Neither replay it nor drop 80 ms.
-        const auto shift = packets.boundary (span.segment).shift.load();
-        const double step = ratio * (1 + span.ppm * 1.e-6);
-        const auto until = std::ceil ((stop + shift - span.first) / step);
+        // Previously queued reservations can straddle the restart. Consume
+        // the old segment up to the first output sample on the new side.
+        const auto until = std::ceil ((stop + (double) shift - span.first) / step);
         if (until < span.frames)
         {
             const int prefix = (int) std::max (0.0, until);
@@ -291,7 +364,7 @@ RawReader::Result RawReader::render (const RawPackets& packets, uint64_t request
     {
         const bool resumed = initialized && span.segment != segment;
         segment = span.segment;
-        prime (packets, request, span.first, deadline);
+        prime (packets, request, span.first, stop, deadline);
         skip = (int) ((uint64_t) span.first % framesPerPacket);
         fade = span.realign ? 2 * fadeFrames : resumed ? fadeFrames : 0;
     }
@@ -300,16 +373,15 @@ RawReader::Result RawReader::render (const RawPackets& packets, uint64_t request
     {
         if (position == framesPerPacket)
         {
-            const auto end = std::min (stop, packets.limit.load());
             if (publishCursor)
             {
                 // Only the device reader publishes the deadline. A prolonged
                 // stall may resume at the last packet, even after D elapsed.
                 const auto& source = packets.clock;
-                const auto ceiling = source.now - source.lastTime > 0.300 ? std::min (end, source.latest) : end;
+                const auto ceiling = source.now - source.lastTime > 0.300 ? std::min (stop, source.latest) : stop;
                 packets.cursor.store (std::min (next + framesPerPacket, ceiling));
             }
-            real = next < end && packets.fetch (next, request, packet, deadline);
+            real = next < stop && packets.fetch (next, request, packet, deadline);
             if (! real) { ++result.missingPackets; packet.fill (0); }
             next += framesPerPacket;
             position = skip; skip = 0;
@@ -364,7 +436,7 @@ c::PartnerRawBlock CollabRawPlayout::pull (CollabPlayout::Clock clock, float* le
         started = false;
         reader.reset();
         plan.packets->clock = {};
-        plan.packets->limit.store (UINT64_MAX);
+        plan.packets->boundary (++segment).shift.store (0);
         plan.packets->cursor.store (0);
     }
     plan.span = {};
@@ -381,23 +453,19 @@ c::PartnerRawBlock CollabRawPlayout::pull (CollabPlayout::Clock clock, float* le
     auto& source = packets.clock;
     const auto latest = packets.latest.load();
     const bool advanced = latest > source.latest;
-    const double paused = source.observe (latest, plan.wire, started);
+    auto& boundary = packets.boundary (segment);
+    const bool passed = buffered && spans[head].segment == segment && spans[head].first > source.latest;
+    source.observe (latest, plan.wire, started, passed, boundary);
     source.estimate (plan.wire, advanced);
     source.now += n / rate;
-    if (paused > 0)
+    // Confirmation can precede the restart (large monitor buffer), or
+    // follow it by almost D. Never rewind a still pre-restart reservation.
+    const auto shift = boundary.shift.load();
+    if (shift > 0 && first >= boundary.stop.load() + (double) shift)
     {
-        if (started)
-        {
-            auto& before = packets.boundary (segment);
-            packets.boundary (++segment).stop.store (UINT64_MAX);
-            before.shift.store (paused);
-            before.stop.store (source.stoppedAt);
-            first -= paused;
-        }
-        source.stoppedAt = 0;
+        first -= shift;
+        packets.boundary (++segment).shift.store (0);
     }
-    // Withhold the ambiguous range from the old segment during confirmation.
-    packets.limit.store (source.stoppedAt ? source.stoppedAt : UINT64_MAX);
 
     // A block is reserved in sender coordinates and read D device frames
     // later. The monitor supplies only the initial position and phase error.
@@ -411,7 +479,8 @@ c::PartnerRawBlock CollabRawPlayout::pull (CollabPlayout::Clock clock, float* le
     const double capacity = (double) packets.slots.size() * framesPerPacket;
     const bool realign = latest - first > capacity - 1.25 * plan.wire;
     if (realign) first = latest - 0.050 * plan.wire;
-    const double error = clock.playing && ! source.stoppedAt ? (clock.frame - first) / plan.wire : 0.0;
+    const bool following = clock.playing && ! packets.boundary (segment).shift.load();
+    const double error = following ? (clock.frame - first) / plan.wire : 0.0;
     // Ignore sub-quarter-ms movement of the monitor within a packet. Slew
     // phase gently and keep the entire resampling correction within one
     // part per thousand, including the measured clock difference.
