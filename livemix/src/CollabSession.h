@@ -121,7 +121,11 @@ public:
     std::vector<StudioPeer> getStudioPeers() const;
     uint64_t requestPartnerRaw (uint32_t participantId);
     void stopPartnerRaw (uint32_t participantId, uint64_t handle);
-    RawPeerState getPartnerRawState (uint32_t participantId, uint64_t handle) const;
+    struct PartnerRawState : RawPeerState
+    {
+        RawPlaybackStats playout; // Studio readiness is playout.playback == RawPlayback::receiving
+    };
+    PartnerRawState getPartnerRawState (uint32_t participantId, uint64_t handle) const;
     static juce::StringArray lanAddresses();
 
 private:

@@ -1,6 +1,7 @@
 #pragma once
 #include "CollabProtocol.h"
 #include "CollabPlc.h"
+#include "CollabRawPlayout.h"
 #include "lm_asrc.h"
 #include <atomic>
 #include <memory>
@@ -23,15 +24,18 @@ public:
         double targetMs, fillMs, correctionPpm, lossPercent10s;
         uint64_t received, lost, late, underruns;
     };
-    void prepare (double deviceRate, int maxBlock, uint32_t roomRate = defaultWireRate); // lifecycle: both users excluded
+    void prepare (double deviceRate, int maxBlock, uint32_t roomRate = defaultWireRate, bool paired = false);
     bool push (const Header&, const uint8_t* payload, uint64_t arrivalNs) noexcept; // receiver only
     // CollabAudio supplies one instance per roster origin/epoch; the packet cannot adopt a new epoch.
     bool pushV2 (const contracts::HeaderV2&, const uint8_t* payload, uint64_t arrivalNs) noexcept;
     void pull (float* left, float* right, int frames) noexcept; // audio only
+    contracts::PartnerRawBlock pull (float* left, float* right, int frames, CollabRawPlayout*,
+                                     float* rawLeft, float* rawRight) noexcept;
     void rebuffer() noexcept { rebufferRequest.fetch_add (1); }
     Stats getStats() const noexcept;
 
 private:
+    friend class CollabRawPlayout;
     static constexpr size_t slotCount = 1024; // at least 2.56 seconds, indexed by wire frame number
     struct Slot
     {
@@ -47,10 +51,10 @@ private:
     double startFloorMs() const noexcept { return profile == Profile::web ? webFloorMs : packetMs; }
     double ceilingMs() const noexcept { return profile == Profile::web ? webCeilingMs : 120.0; }
     bool pushPacket (const Header&, const uint8_t*, uint64_t arrivalNs, bool mono) noexcept;
-    void resetPlayback (uint64_t epoch, bool newSender) noexcept;
+    void resetPlayback (uint64_t epoch, bool newSender, CollabRawPlayout*) noexcept;
     bool startPlayback (int frames) noexcept;
-    bool loadPacket() noexcept;
-    void beginRefill (bool missing = false) noexcept;
+    bool loadPacket (CollabRawPlayout*) noexcept;
+    void beginRefill (CollabRawPlayout*, bool missing = false, bool discard = false) noexcept;
     void resetDrift() noexcept;
     int queued() const noexcept;
     void recordPacket (bool missing) noexcept;
@@ -58,6 +62,11 @@ private:
     std::unique_ptr<Slot[]> slots;
     std::vector<double> asrcStorage;
     std::vector<float> output;
+    // v2 only. The clock always advances four channels, with zeroes in 2/3
+    // until a request has matching PCM at the selected packet boundary.
+    std::array<float, framesPerPacket * 4> pairedPacket {};
+    std::vector<float> pairedOutput;
+    uint64_t rawGeneration = 0;
     CollabPlc plc;
     bool refillLoss = false;
     lm_asrc* asrc = nullptr;

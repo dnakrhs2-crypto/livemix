@@ -21,7 +21,8 @@ public:
     void prepare (double rate);
     void reset() noexcept;
     void receive (float* interleaved, int frames) noexcept;
-    void conceal (float* interleaved, int frames) noexcept;
+    // Returns the length covered by prediction/release, excluding zero padding.
+    int conceal (float* interleaved, int frames) noexcept;
     bool needsRecovery() const noexcept { return erasing || recoveryLeft > 0; }
 
 private:

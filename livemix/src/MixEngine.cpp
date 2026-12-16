@@ -716,6 +716,8 @@ void MixEngine::finishOutput (float* const* outputs, int numOutputs, int offset,
                              float* const* splitBuffer, MonitorOutput* monitorOutput,
                              collab::contracts::AudioSourceView masterSource) noexcept
 {
+    // sources.raw is the recording input for this same device block. The
+    // monitor and recorder below consume only sources.remote.
     const auto sources = collab.renderSources (frames);
     recorder.push (masterSource, sources.remote[0], sources.remote[1], frames);
     for (size_t slot = 0; slot < sources.remote.size(); ++slot)

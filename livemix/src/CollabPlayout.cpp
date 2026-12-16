@@ -5,15 +5,18 @@
 
 namespace gocue::livemix::collab
 {
-void CollabPlayout::prepare (double rate, int maxBlock, uint32_t roomRate)
+void CollabPlayout::prepare (double rate, int maxBlock, uint32_t roomRate, bool paired)
 {
     if (! isValidWireRate (roomRate)) return;
     wireRate = roomRate; packetMs = packetDurationMs (wireRate);
     deviceRate = rate; blockSize = std::max (1, maxBlock);
     slots = std::make_unique<Slot[]> (slotCount);
-    asrcStorage.resize ((lm_asrc_size (channels) + sizeof (double) - 1) / sizeof (double));
+    const auto width = paired ? 4 : channels;
+    rawGeneration = 0;
+    pairedOutput.resize (paired ? (size_t) blockSize * 4 : 0);
+    asrcStorage.resize ((lm_asrc_size (width) + sizeof (double) - 1) / sizeof (double));
     asrc = reinterpret_cast<lm_asrc*> (asrcStorage.data());
-    lm_asrc_init (asrc, channels, wireRate, rate);
+    lm_asrc_init (asrc, width, wireRate, rate);
     output.assign ((size_t) blockSize * channels, 0.0f);
     plc.prepare (rate); refillLoss = false;
     readyFrames.store (0); publishedEpoch.store (0); cursorEpoch.store (0); cursor.store (0);
@@ -194,8 +197,9 @@ int CollabPlayout::queued() const noexcept
     return std::max (0, readyFrames.load()) + (packetReal ? framesPerPacket - packetPosition : 0);
 }
 
-void CollabPlayout::beginRefill (bool missing) noexcept
+void CollabPlayout::beginRefill (CollabRawPlayout* raw, bool missing, bool discard) noexcept
 {
+    if (raw) raw->refill (missing, discard);
     refillLoss = missing;
     if (! missing) plc.reset(); // manual/epoch/target resets keep their existing release
     const bool hadAudio = playing || lastOutput[0] != 0.0f || lastOutput[1] != 0.0f;
@@ -209,10 +213,10 @@ void CollabPlayout::beginRefill (bool missing) noexcept
     state.store (State::buffering);
 }
 
-void CollabPlayout::resetPlayback (uint64_t epoch, bool newSender) noexcept
+void CollabPlayout::resetPlayback (uint64_t epoch, bool newSender, CollabRawPlayout* raw) noexcept
 {
     audioEpoch = epoch;
-    beginRefill();
+    beginRefill (raw, false, ! newSender);
     for (size_t i = 0; i < slotCount; ++i)
     {
         auto& slot = slots[i]; unsigned expected = 2;
@@ -271,7 +275,7 @@ void CollabPlayout::recordPacket (bool missing) noexcept
     if (missing) { ++recentLost[lossBucket]; lost.fetch_add (1); }
 }
 
-bool CollabPlayout::loadPacket() noexcept
+bool CollabPlayout::loadPacket (CollabRawPlayout* raw) noexcept
 {
     cursor.store (nextFrame + framesPerPacket);
     auto& slot = slots[(nextFrame / framesPerPacket) % slotCount];
@@ -286,7 +290,7 @@ bool CollabPlayout::loadPacket() noexcept
     if (! found && readyFrames.load() == 0)
     {
         recordPacket (true); underruns.fetch_add (1);
-        target = std::min (ceilingMs(), target + packetMs); holdFloor = target; holdSeconds = underrunHoldSeconds; beginRefill (true);
+        target = std::min (ceilingMs(), target + packetMs); holdFloor = target; holdSeconds = underrunHoldSeconds; beginRefill (raw, true);
         return false;
     }
     recordPacket (! found);
@@ -311,6 +315,17 @@ bool CollabPlayout::loadPacket() noexcept
         }
     }
     lastInput = { packet[packet.size() - 2], packet.back() };
+    if (! pairedOutput.empty())
+    {
+        if (raw) raw->load (nextFrame, start);
+        for (size_t i = 0; i < framesPerPacket; ++i)
+        {
+            pairedPacket[i * 4] = packet[i * 2];
+            pairedPacket[i * 4 + 1] = packet[i * 2 + 1];
+            pairedPacket[i * 4 + 2] = raw ? raw->packet[i * 2] : 0.0f;
+            pairedPacket[i * 4 + 3] = raw ? raw->packet[i * 2 + 1] : 0.0f;
+        }
+    }
     packetPosition = start; packetReal = found;
     nextFrame += framesPerPacket;
     return true;
@@ -318,21 +333,37 @@ bool CollabPlayout::loadPacket() noexcept
 
 void CollabPlayout::pull (float* left, float* right, int frames) noexcept
 {
-    if (frames <= 0) return;
-    if (asrc == nullptr) { std::fill_n (left, frames, 0.0f); std::fill_n (right, frames, 0.0f); return; }
+    pull (left, right, frames, nullptr, nullptr, nullptr);
+}
+
+contracts::PartnerRawBlock CollabPlayout::pull (float* left, float* right, int frames, CollabRawPlayout* raw,
+                                                float* rawLeft, float* rawRight) noexcept
+{
+    if (frames <= 0) return {};
+    if (asrc == nullptr) { std::fill_n (left, frames, 0.0f); std::fill_n (right, frames, 0.0f); return {}; }
+    const auto generation = raw && ! pairedOutput.empty() ? raw->approved.load() : 0;
+    if (generation != rawGeneration)
+    {
+        rawGeneration = generation;
+        lm_asrc_clear_channels (asrc, channels);
+        for (size_t i = 0; i < framesPerPacket; ++i)
+            pairedPacket[i * 4 + 2] = pairedPacket[i * 4 + 3] = 0;
+    }
+    if (generation) raw->begin (generation, frames);
+    else raw = nullptr;
     const auto epoch = publishedEpoch.load();
-    if (epoch != audioEpoch) resetPlayback (epoch, true);
+    if (epoch != audioEpoch) resetPlayback (epoch, true, raw);
     const auto request = rebufferRequest.load();
     if (request != seenRebuffer)
     {
         seenRebuffer = request; measurementRequest.fetch_add (1);
-        resetPlayback (audioEpoch, false); target = startTargetMs(); floor = startFloorMs(); holdFloor = holdSeconds = 0.0;
+        resetPlayback (audioEpoch, false, raw); target = startTargetMs(); floor = startFloorMs(); holdFloor = holdSeconds = 0.0;
     }
     const auto measurement = measuredVersion.load();
     if (measurement != seenVersion)
     {
         seenVersion = measurement; floor = measuredFloor.load();
-        if (std::abs (target - floor) > packetMs) beginRefill();
+        if (std::abs (target - floor) > packetMs) beginRefill (raw);
         target = floor;
         const double estimate = measuredClock.load();
         if (std::isfinite (estimate))
@@ -361,16 +392,35 @@ void CollabPlayout::pull (float* left, float* right, int frames) noexcept
         std::array<float, 2> unmaskedTail {};
         while (playing && made < n)
         {
-            if (packetPosition == framesPerPacket && ! loadPacket()) break;
+            if (packetPosition == framesPerPacket && ! loadPacket (raw)) break;
             int used = 0;
             auto* audio = output.data() + (size_t) made * channels;
-            const int produced = lm_asrc_process (asrc, packet.data() + (size_t) packetPosition * channels, framesPerPacket - packetPosition,
-                                                 &used, audio, n - made);
+            int produced;
+            if (pairedOutput.empty())
+                produced = lm_asrc_process (asrc, packet.data() + (size_t) packetPosition * channels,
+                                            framesPerPacket - packetPosition, &used, audio, n - made);
+            else
+            {
+                produced = lm_asrc_process (asrc, pairedPacket.data() + (size_t) packetPosition * 4,
+                                            framesPerPacket - packetPosition, &used, pairedOutput.data(), n - made);
+                for (int i = 0; i < produced; ++i)
+                {
+                    const auto* sample = pairedOutput.data() + (size_t) i * 4;
+                    audio[(size_t) i * 2] = sample[0]; audio[(size_t) i * 2 + 1] = sample[1];
+                    if (raw)
+                    {
+                        auto* dst = raw->output.data() + (size_t) (made + i) * 2;
+                        dst[0] = sample[2]; dst[1] = sample[3];
+                    }
+                }
+                if (raw) raw->render (made, produced);
+            }
             if (produced > 0) unmaskedTail = { audio[(size_t) produced * 2 - 2], audio[(size_t) produced * 2 - 1] };
             if (packetReal) plc.receive (audio, produced); else plc.conceal (audio, produced);
             made += produced;
             packetPosition += used;
         }
+        if (raw) raw->finishChunk (rawLeft + offset, rawRight + offset, made, n, refillLoss);
         if (! playing && releaseRemaining > 0)
         {
             // A mid-block underrun releases from this block's last sample, never from the preceding block.
@@ -422,6 +472,7 @@ void CollabPlayout::pull (float* left, float* right, int frames) noexcept
     for (size_t i = 0; i < recentTotal.size(); ++i) { total += recentTotal[i]; missing += recentLost[i]; }
     lossPercent.store (total == 0 ? 0.0 : missing * 100.0 / total);
     targetMs.store (target); fillMs.store (queued() * 1000.0 / wireRate); ppm.store (drift.ppm);
+    return raw ? raw->finish (rawLeft, rawRight, playing) : contracts::PartnerRawBlock {};
 }
 
 CollabPlayout::Stats CollabPlayout::getStats() const noexcept

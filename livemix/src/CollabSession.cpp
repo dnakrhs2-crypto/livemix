@@ -497,7 +497,15 @@ void CollabSession::applyRoster (const RosterSnapshot& next)
     const bool sameRoom = next.session == roster.session;
     roster = next; snapshot.rosterRevision = next.revision;
     for (auto& r : studioRequests)
-        if (! findMember (next, r.participantId) || next.mode != c::RoomMode::v2) r = {};
+    {
+        const auto* m = findMember (next, r.participantId);
+        if (! sameRoom || ! m || m->state != c::ConnectionState::connected || next.mode != c::RoomMode::v2) r = {};
+        else if (r.sourceEpoch != m->streamEpoch)
+        {
+            r.sourceEpoch = m->streamEpoch;
+            if (m->kind == c::ParticipantKind::native) r.requestId = 0;
+        }
+    }
     snapshot.people = {}; snapshot.personCount = 0;
     std::array<c::ParticipantId, 2> seats {};
     if (sameRoom)
@@ -564,8 +572,8 @@ void CollabSession::startTransport (const PeerInfo& local, const std::vector<Col
         CollabTransport::V2Callbacks callbacks;
         callbacks.onAudio = [this, id] (const auto& h, const auto* p, auto time)
         { if (impl->generation.load() == id) audio.receiveV2 (h, p, time); };
-        // W1b will install the separate raw playout sink here. The transport
-        // validates and counts delivery even with onRawAudio empty.
+        callbacks.onRawAudio = [this, id] (const auto& h, const auto& view, uint64_t)
+        { if (impl->generation.load() == id) audio.receiveRaw (h, view); };
         callbacks.onRoster = [this, id, serial] (const auto& r)
         { impl->complete (id, [this, serial, r] { if (serial == transportSerial) applyRoster (r); }); };
         callbacks.isRosterInstalled = [this, id] (const auto& r)
@@ -949,6 +957,8 @@ uint64_t CollabSession::requestPartnerRaw (uint32_t source)
     if (studioRequests[1].participantId == source || (slot->participantId && slot->participantId != source))
         slot = &studioRequests[1];
     const auto handle = transport.requestPartnerRaw (source);
+    if (! handle) return 0;
+    audio.setPartnerRaw (source, handle);
     *slot = { source, m->streamEpoch, RawStatus::checking, m->kind == c::ParticipantKind::web ? RawStatus::web : RawStatus::requesting,
               c::RawReason::none, handle, handle };
     return handle;
@@ -960,24 +970,32 @@ void CollabSession::stopPartnerRaw (uint32_t source, uint64_t handle)
         if (handle && r.participantId == source && r.handle == handle)
         {
             r.status = RawStatus::stopped;
+            audio.setPartnerRaw (source, 0);
             transport.stopPartnerRaw (source, handle);
         }
 }
-RawPeerState CollabSession::getPartnerRawState (uint32_t source, uint64_t handle) const
+CollabSession::PartnerRawState CollabSession::getPartnerRawState (uint32_t source, uint64_t handle) const
 {
     messageThread();
     const auto* m = findMember (roster, source);
     if (! m || m->state != c::ConnectionState::connected || source == snapshot.selfId) return {};
-    if (! transportV2) return { source, m->streamEpoch, RawStatus::legacy, RawStatus::legacy };
+    if (! transportV2) return { { source, m->streamEpoch, RawStatus::legacy, RawStatus::legacy }, {} };
     const auto state = transport.getRawPeer (source);
     for (const auto& r : studioRequests)
-        if (r.participantId == source && r.handle == handle)
+        if (handle && r.participantId == source && r.handle == handle)
         {
-            if (r.status == RawStatus::stopped) return r;
-            if (state.handle == handle && state.sourceEpoch == m->streamEpoch) return state;
-            return r;
+            if (r.status == RawStatus::stopped) return { r, {} };
+            const auto& current = state.handle == handle && state.sourceEpoch == m->streamEpoch ? state : r;
+            auto playout = audio.getRawPlayback (source, m->streamEpoch, handle);
+            if (current.status == RawStatus::approved || current.status == RawStatus::web)
+            {
+                if (playout.playback == RawPlayback::inactive) playout.playback = RawPlayback::buffering;
+            }
+            else if (current.status != RawStatus::requesting || playout.playback != RawPlayback::recovering)
+                playout.playback = RawPlayback::inactive;
+            return { current, playout };
         }
-    return { source, m->streamEpoch, state.support, RawStatus::stopped };
+    return { { source, m->streamEpoch, state.support, RawStatus::stopped }, {} };
 }
 
 CollabSession::Snapshot CollabSession::getSnapshot() const

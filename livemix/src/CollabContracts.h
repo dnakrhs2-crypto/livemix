@@ -130,10 +130,25 @@ struct AudioSourceView
     std::uint8_t channels = 2;
     bool connected = false;
 };
+// A recording source has its own provenance. Only the raw playout creates an
+// available block. A silent microphone is available, including a PCM16 web mic.
+struct PartnerRawBlock
+{
+    ParticipantId participantId = noParticipant;
+    std::uint64_t handle = 0; // Studio request, stable across source restarts
+    StreamEpoch streamEpoch = 0;
+    int channels = 0, frames = 0;
+    const float* left = nullptr;
+    const float* right = nullptr;
+    bool available = false;
+    int concealedFrames = 0, silentFrames = 0;
+    float peak = 0;
+};
 struct RenderedSources
 {
     std::array<AudioSourceView, remoteSlots> remote {};
     int frames = 0;
+    std::array<PartnerRawBlock, remoteSlots> raw {};
 };
 
 // Transport context contains no HTTP credentials. Established by web/accept.

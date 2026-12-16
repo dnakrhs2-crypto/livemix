@@ -493,6 +493,11 @@ public:
         CollabTransport transport;
         audio.attach (transport);
         audio.setRawRequests (c::RawKeys {{ { 2, 57 }, {} }});
+        audio.setPartnerRaw (2, 81); audio.setPartnerRaw (3, 82);
+        CollabRawControl::Peers approvals {};
+        approvals[0] = { 2, 1, RawStatus::available, RawStatus::approved, c::RawReason::none, 81, 81 };
+        audio.setRawApprovals (approvals);
+        bool rawPlayed = false;
         std::array<float, 120> left {}, right {};
         float* outputs[] { left.data(), right.data() };
         bool played = false;
@@ -512,7 +517,11 @@ public:
                 for (uint64_t n = 0; n < 1600; ++n)
                 {
                     receive (audio, sourcePacket (2, false, n)); receive (audio, sourcePacket (3, true, n, 0.5f));
+                    auto raw = sourcePacket (2, false, n, 0.125f);
+                    raw.header.kind = c::Kind::rawAudio; raw.header.payloadBytes = c::rawAudioBytes;
+                    if (n % 50) audio.receiveRaw (raw.header, { { c::RawKey { 1, 81 } }, raw.payload.data() });
                     const auto sources = audio.renderSources (120);
+                    rawPlayed |= sources.raw[0].peak > 0.1f && sources.raw[1].peak > 0.4f;
                     left.fill (0); right.fill (0); audio.renderMonitor (sources, outputs, 2, 0);
                     audio.pushLocal (left.data(), right.data(), 64, { audio.rawTicket(), right.data(), left.data() });
                 }
@@ -528,7 +537,7 @@ public:
         beginTest ("Debug CRT: 1600 two-person callbacks perform zero allocations, reallocations or frees");
         expectEquals (allocations, 0u);
 #endif
-        expect (played); expectEquals (audio.getStats (0).received, uint64_t (1600));
+        expect (played && rawPlayed); expectEquals (audio.getStats (0).received, uint64_t (1600));
         expectEquals (audio.getStats (1).received, uint64_t (1600));
         int pairs = 0;
         audio.drainPaired ([&] (const auto&, auto, const auto& v) { if (v.pcm) ++pairs; });

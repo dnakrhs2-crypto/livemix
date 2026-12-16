@@ -293,6 +293,7 @@ target_sources(LiveMixCore INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabRawControl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabSender.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabPlayout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabRawPlayout.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabPlc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabTransport.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabAudio.cpp

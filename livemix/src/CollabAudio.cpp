@@ -29,6 +29,7 @@ struct CollabAudio::SlotTable
         c::ParticipantKind kind = c::ParticipantKind::none;
         bool connected = false;
         std::shared_ptr<CollabPlayout> playout;
+        std::shared_ptr<CollabRawPlayout> raw;
     };
     std::array<Slot, c::remoteSlots> remote;
     uint64_t session = 0;
@@ -64,11 +65,15 @@ void CollabAudio::prepare (double rate, int maxBlock)
     // v1 always keeps the source clock, as before.
     if (ownedSlots->v2 && (uint32_t) rate == (uint32_t) publishedRate.load()) sender.resetSession();
     for (auto& slot : ownedSlots->remote)
-        if (slot.playout) slot.playout->prepare (rate, maxBlock, wireRate.load());
+    {
+        if (slot.playout) slot.playout->prepare (rate, maxBlock, wireRate.load(), ownedSlots->v2);
+        if (slot.raw) slot.raw->prepare (rate, maxBlock);
+    }
     rampFrames = std::max (1, (int) std::lround (rate * 0.005));
     for (auto& slot : monitor)
     {
         slot.left.assign ((size_t) maxBlock, 0); slot.right.assign ((size_t) maxBlock, 0);
+        slot.rawLeft.resize ((size_t) maxBlock); slot.rawRight.resize ((size_t) maxBlock);
         slot.gain = slot.gainTarget = monitorOn.load() ? slot.volume.load() : 0.0f;
         slot.gainRemaining = 0;
     }
@@ -113,6 +118,7 @@ void CollabAudio::detach()
 void CollabAudio::transportStopped() noexcept
 {
     transport = nullptr; attached.store (false); connected.store (false);
+    setRawApprovals ({});
     setRawRequests ({});
 }
 void CollabAudio::startSession()
@@ -215,9 +221,43 @@ void CollabAudio::applyRoster (const RosterSnapshot& roster, c::ParticipantId se
         {
             slot.playout = std::make_shared<CollabPlayout> (slot.kind == c::ParticipantKind::web ? CollabPlayout::Profile::web
                                                                                                 : CollabPlayout::Profile::native);
-            if (ready.load()) slot.playout->prepare (publishedRate.load(), (int) monitor[0].left.size(), wireRate.load());
+            if (ready.load()) slot.playout->prepare (publishedRate.load(), (int) monitor[0].left.size(), wireRate.load(), next->v2);
+        }
+        if (sameRoom && next->v2 && slot.connected && previous.raw && previous.id == slot.id && previous.kind == slot.kind)
+        {
+            if (slot.epoch == previous.epoch) slot.raw = previous.raw;
+            else
+            {
+                slot.raw = std::make_shared<CollabRawPlayout> (slot.id, slot.epoch, slot.kind == c::ParticipantKind::web,
+                                                               previous.raw->handle, previous.raw.get());
+                if (ready.load()) slot.raw->prepare (publishedRate.load(), (int) monitor[0].left.size());
+            }
         }
     }
+    publishSlots (std::move (next));
+}
+
+void CollabAudio::setPartnerRaw (uint32_t origin, uint64_t handle)
+{
+    const juce::ScopedLock lock (lifecycle);
+    if (! origin || ! ownedSlots->v2) return;
+    auto next = std::make_unique<SlotTable> (*ownedSlots);
+    for (auto& slot : next->remote)
+        if (slot.id == origin && slot.connected)
+        {
+            if (handle)
+            {
+                slot.raw = std::make_shared<CollabRawPlayout> (origin, slot.epoch, slot.kind == c::ParticipantKind::web, handle);
+                if (ready.load()) slot.raw->prepare (publishedRate.load(), (int) monitor[0].left.size());
+            }
+            else slot.raw.reset();
+            publishSlots (std::move (next));
+            return;
+        }
+}
+
+void CollabAudio::publishSlots (std::unique_ptr<SlotTable> next)
+{
     publishedSlots.store (next.get());
     auto retired = std::move (ownedSlots);
     ownedSlots = std::move (next);
@@ -262,9 +302,62 @@ void CollabAudio::receiveV2 (const c::HeaderV2& h, const uint8_t* payload, uint6
         if (slot.id != 0 && slot.id == h.origin && slot.epoch == h.streamEpoch && slot.playout)
         {
             const auto format = slot.kind == c::ParticipantKind::web ? c::Flags::monoPcm16 : c::Flags::stereoPcm24;
-            if (h.flags == format) slot.playout->pushV2 (h, payload, ns);
+            if (h.flags != format) return;
+            // Only a validated web microphone has a local tap. Its packet is
+            // published before the same frame can start the shared clock.
+            if (slot.raw && slot.kind == c::ParticipantKind::web)
+                slot.raw->push (h, payload, slot.raw->handle);
+            slot.playout->pushV2 (h, payload, ns);
             return;
         }
+}
+
+void CollabAudio::setRawApprovals (const CollabRawControl::Peers& peers) noexcept
+{
+    const Access access (*this);
+    if (! access.active) return;
+    for (const auto& slot : publishedSlots.load()->remote)
+        if (slot.raw && slot.kind == c::ParticipantKind::native)
+        {
+            uint64_t wire = 0;
+            for (const auto& p : peers)
+                if (p.participantId == slot.id && p.sourceEpoch == slot.epoch && p.handle == slot.raw->handle
+                    && p.status == RawStatus::approved) wire = p.requestId;
+            slot.raw->approve (wire);
+        }
+}
+
+void CollabAudio::receiveRaw (const c::HeaderV2& h, const c::RawAudioView& view) noexcept
+{
+    const Access access (*this);
+    if (! access.active) return;
+    const auto& table = *publishedSlots.load();
+    if (! table.v2 || h.session != table.session || h.rosterRevision > table.revision
+        || view.keys[0].requesterId != table.self || ! (view.keys[1] == c::RawKey {})) return;
+    for (const auto& slot : table.remote)
+        if (slot.raw && slot.kind == c::ParticipantKind::native && slot.id == h.origin && slot.epoch == h.streamEpoch)
+        {
+            slot.raw->push (h, view.pcm, view.keys[0].requestId);
+            return;
+        }
+}
+
+RawPlaybackStats CollabAudio::getRawPlayback (uint32_t origin, uint32_t epoch, uint64_t handle) const noexcept
+{
+    const Access access (*this);
+    if (access.active)
+        for (const auto& slot : publishedSlots.load()->remote)
+            if (slot.id == origin && slot.epoch == epoch && slot.raw && slot.raw->handle == handle) return slot.raw->stats();
+    return {};
+}
+
+float CollabAudio::readRawPeak (uint32_t origin, uint64_t handle) noexcept
+{
+    const Access access (*this);
+    if (access.active)
+        for (const auto& slot : publishedSlots.load()->remote)
+            if (slot.id == origin && slot.raw && slot.raw->handle == handle) return slot.raw->readPeak();
+    return 0.0f;
 }
 void CollabAudio::drain (const CollabSender::Sink& sink)
 {
@@ -315,7 +408,9 @@ contracts::RenderedSources CollabAudio::renderSources (int frames) noexcept
         view.kind = table.v2 ? slot.kind : c::ParticipantKind::native;
         view.channels = view.kind == c::ParticipantKind::web ? 1 : 2;
         view.connected = table.v2 ? slot.connected : online;
-        if (slot.playout && (table.v2 || online)) slot.playout->pull (buffer.left.data(), buffer.right.data(), n);
+        if (slot.playout && (table.v2 || online))
+            sources.raw[index] = slot.playout->pull (buffer.left.data(), buffer.right.data(), n, slot.raw.get(),
+                                                     buffer.rawLeft.data(), buffer.rawRight.data());
         else
         {
             std::fill_n (buffer.left.data(), n, 0.0f); std::fill_n (buffer.right.data(), n, 0.0f);

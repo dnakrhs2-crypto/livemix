@@ -909,6 +909,7 @@ struct CollabTransport::Impl
         publishRaw();
         if (access.audio != nullptr)
         {
+            access.audio->setRawApprovals (previousRaw);
             access.audio->setRawRequests (restartEpoch ? c::RawKeys {} : raw.outgoing (ms));
             access.audio->drainPaired (localSink);
         }
@@ -921,7 +922,11 @@ struct CollabTransport::Impl
     {
         raw.close();
         const AudioAccess access (*this);
-        if (access.audio) access.audio->setRawRequests ({});
+        if (access.audio)
+        {
+            access.audio->setRawApprovals ({});
+            access.audio->setRawRequests ({});
+        }
         for (auto& l : links) clearRawQueue (l);
         for (auto& l : links)
             if (l.enabled && (l.bound || l.web))

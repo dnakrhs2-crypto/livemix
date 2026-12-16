@@ -1,5 +1,6 @@
 #pragma once
 #include "CollabPlayout.h"
+#include "CollabRawControl.h"
 #include "CollabSender.h"
 #include "CollabRoster.h"
 #include "ObsSender.h"
@@ -73,6 +74,11 @@ public:
     // Transport receiver/sender entry points. The same entry points support offline packet tests.
     void receive (const Header&, const uint8_t*, uint64_t arrivalNs) noexcept;
     void receiveV2 (const contracts::HeaderV2&, const uint8_t*, uint64_t arrivalNs) noexcept;
+    void receiveRaw (const contracts::HeaderV2&, const contracts::RawAudioView&) noexcept;
+    void setRawApprovals (const CollabRawControl::Peers&) noexcept; // transport worker
+    void setPartnerRaw (uint32_t origin, uint64_t handle); // message thread, zero stops
+    RawPlaybackStats getRawPlayback (uint32_t origin, uint32_t epoch, uint64_t handle) const noexcept;
+    float readRawPeak (uint32_t origin, uint64_t handle) noexcept;
     void applyRoster (const RosterSnapshot&, contracts::ParticipantId selfId); // control thread; already validated by R3
     bool hasInstalledRoster (uint64_t session, contracts::Revision) const noexcept;
     void drain (const CollabSender::Sink&);
@@ -86,6 +92,7 @@ private:
     friend struct CollabSourcesTestAccess;
     struct Access;
     struct SlotTable;
+    void publishSlots (std::unique_ptr<SlotTable>);
     void suspend();
     void startSession();
     void transportStopped() noexcept;
@@ -108,6 +115,7 @@ private:
     struct MonitorSlot
     {
         std::vector<float> left, right; // stable across roster changes, until the next renderSources/prepare
+        std::vector<float> rawLeft, rawRight;
         std::atomic<float> volume { 1.0f };
         float gain = 1.0f, gainTarget = 1.0f, gainStep = 0.0f;
         int gainRemaining = 0;

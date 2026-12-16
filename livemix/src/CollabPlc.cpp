@@ -204,9 +204,9 @@ std::array<float, 2> CollabPlc::synthesize() noexcept
     return value;
 }
 
-void CollabPlc::conceal (float* audio, int frames) noexcept
+int CollabPlc::conceal (float* audio, int frames) noexcept
 {
-    if (frames <= 0) return;
+    if (frames <= 0) return 0;
     if (! erasing)
     {
         if (recoveryLeft == 0) beginLoss();
@@ -224,12 +224,16 @@ void CollabPlc::conceal (float* audio, int frames) noexcept
         erasing = true; recoveryLeft = 0;
         written = available = 0; // Only contiguous, genuinely received audio is history.
     }
+    const int predictionLeft = (pitch > 0 ? muteFrames : fallbackFrames) - elapsed;
+    const int releaseLeft = realJoin == std::array<float, 2> {} ? 0 : (int) std::ceil (joinFrames) - joinPosition;
+    const int covered = std::clamp (std::max (predictionLeft, releaseLeft), 0, frames);
     for (int i = 0; i < frames; ++i)
     {
         const auto value = synthesize();
         audio[(size_t) i * 2] = value[0]; audio[(size_t) i * 2 + 1] = value[1];
     }
     tail = { audio[(size_t) frames * 2 - 2], audio[(size_t) frames * 2 - 1] };
+    return covered;
 }
 
 void CollabPlc::receive (float* audio, int frames) noexcept

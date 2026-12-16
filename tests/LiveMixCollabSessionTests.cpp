@@ -1126,11 +1126,12 @@ public:
     void description (uint32_t, const juce::String&, const juce::String&) override { ++descriptions; }
     void candidate (uint32_t, const juce::String&, const juce::String&, int) override { ++candidates; }
     void endCandidates (uint32_t) override { ++ends; }
-    void sendTestAudio (uint32_t callbackGeneration)
+    void sendTestAudio (uint32_t callbackGeneration, uint32_t sequence = 0)
     {
         std::lock_guard<std::mutex> lock (mutex);
         c::HeaderV2 h; h.session = current.session; h.origin = h.linkSender = current.guestId;
         h.streamEpoch = current.guestEpoch; h.rosterRevision = lastRoster; h.frames = 120; h.payloadBytes = 240;
+        h.seq = sequence; h.firstFrame = sequence * 120;
         h.flags = c::Flags::monoPcm16;
         std::array<float, 120> mono; mono.fill (0.25f); std::array<uint8_t, 240> payload;
         packPcm16 (payload.data(), mono.data(), 120);
@@ -1139,6 +1140,7 @@ public:
     }
     bool send (uint32_t generation, const uint8_t* data, size_t bytes, bool audio) override
     {
+        if (bytes >= 6 && (data[5] == (uint8_t) c::Kind::rawControl || data[5] == (uint8_t) c::Kind::rawAudio)) ++rawPackets;
         if (audio) { ++audioPackets; return true; }
         c::HeaderV2 h; const uint8_t* payload = nullptr;
         if (! readPacketV2 (data, bytes, h, payload)) return false;
@@ -1161,6 +1163,7 @@ public:
         wake.wait (lock, [&] { return ! delivering; }); ++closes;
     }
     std::atomic<int> starts { 0 }, closes { 0 }, descriptions { 0 }, candidates { 0 }, ends { 0 }, audioPackets { 0 };
+    std::atomic<int> rawPackets { 0 };
     WebGuestTransport::Options getOptions()
     {
         std::lock_guard<std::mutex> lock (mutex); return lastOptions;
@@ -1565,10 +1568,36 @@ public:
             }));
             const auto handle = first.session->requestPartnerRaw (3);
             expect (handle && until ([&] { return first.session->getPartnerRawState (3, handle).status == RawStatus::approved; }));
+            expect (first.session->getPartnerRawState (3, handle).playout.playback == RawPlayback::buffering);
             first.session->stopPartnerRaw (3, handle);
             expect (first.session->getPartnerRawState (3, handle).status == RawStatus::stopped);
             const auto nextHandle = first.session->requestPartnerRaw (3);
             expect (nextHandle > handle && until ([&] { return first.session->getPartnerRawState (3, nextHandle).status == RawStatus::approved; }));
+            auto& source = second.engine.getCollab();
+            expect (until ([&] { return source.rawTicket() != 0; }));
+            std::array<float, 120> plugin {}, mic {};
+            plugin.fill (0.85f); mic.fill (0.2f);
+            auto& receiver = first.engine.getCollab();
+            bool aligned = false;
+            // Maintain the playout reserve while the eight real blocks accrue.
+            // A single backlog would be trimmed to the normal 10 ms target.
+            for (uint64_t batch = 1; batch <= 8; ++batch)
+            {
+                for (int i = 0; i < 4; ++i)
+                    source.pushLocal (plugin.data(), plugin.data(), 120, { source.rawTicket(), mic.data(), mic.data() });
+                expect (until ([&] { return CollabSessionTestAccess::transport (*first.session).getRawStats().delivered >= batch * 4; }));
+                for (int i = 0; i < 4; ++i)
+                {
+                    const auto sources = receiver.renderSources (120);
+                    const auto& raw = sources.raw[1];
+                    aligned |= raw.available && raw.participantId == 3 && raw.handle == nextHandle && raw.streamEpoch == 1
+                            && std::abs (raw.peak - 0.2f) < 0.00001f && sources.remote[1].left[90] > 0.8f;
+                }
+            }
+            expect (aligned);
+            expect (first.session->getPartnerRawState (3, nextHandle).playout.playback == RawPlayback::receiving);
+            expect (first.session->getPartnerRawState (3, handle).playout.playback == RawPlayback::inactive);
+            expectEquals (CollabSessionTestAccess::transport (*host.session).getRawStats().delivered, uint64_t (0));
             host.engine.getRecorder().finish();
             auto files = takes.findChildFiles (juce::File::findFiles, true, "*.wav");
             expect (std::any_of (files.begin(), files.end(), [] (const auto& f) { return f.getFileName() == "B_First.wav"; }));
@@ -1664,6 +1693,15 @@ public:
                     && studioPeers[1].connected && studioPeers[1].support == RawStatus::web);
             const auto webHandle = host.session->requestPartnerRaw (3);
             expect (webHandle && host.session->getPartnerRawState (3, webHandle).status == RawStatus::web);
+            expect (host.session->getPartnerRawState (3, webHandle).playout.playback == RawPlayback::buffering);
+            const auto webGeneration = CollabSessionTestAccess::webConnection (*host.session).generation;
+            for (uint32_t n = 0; n < 80; ++n) host.web->sendTestAudio (webGeneration, n);
+            auto& local = host.engine.getCollab();
+            expect (until ([&] { return local.getStats (1).received >= 72; }));
+            for (int n = 0; n < 20; ++n) local.renderSources (120);
+            expect (host.session->getPartnerRawState (3, webHandle).playout.playback == RawPlayback::receiving);
+            expectWithinAbsoluteError (local.readRawPeak (3, webHandle), 0.25f, 0.0001f);
+            expectEquals (host.web->rawPackets.load(), 0);
             host.session->stopPartnerRaw (3, webHandle);
             juce::AudioBuffer<float> output (2, 120);
             for (int n = 0; n < 4; ++n) host.engine.renderBlock (nullptr, 0, output.getArrayOfWritePointers(), 2, 120);
@@ -1701,6 +1739,14 @@ public:
             guest.session->joinRoom ("0842", "Guest");
             expect (until ([&] { return CollabSessionTestAccess::transport (*guest.session).getStats (1).v2; }));
             expectEquals ((int) guest.engine.getCollab().getWireRate(), 44100);
+            expect (until ([&]
+            {
+                const auto peers = host.session->getStudioPeers();
+                return peers.size() == 1 && peers.front().connected && peers.front().support == RawStatus::available;
+            }));
+            const auto handle = host.session->requestPartnerRaw (2);
+            expect (handle && until ([&] { return host.session->getPartnerRawState (2, handle).status == RawStatus::approved; }));
+            const auto oldWire = host.session->getPartnerRawState (2, handle).requestId;
             guest.engine.prepare (96000, 120);
             expect (until ([&]
             {
@@ -1709,6 +1755,26 @@ public:
             }));
             expectEquals ((int) guest.engine.getCollab().getWireRate(), 44100);
             expectEquals (guest.settings.getCollabRate(), 48000);
+            auto& sender = guest.engine.getCollab();
+            auto& receiver = host.engine.getCollab();
+            expect (until ([&]
+            {
+                const auto state = host.session->getPartnerRawState (2, handle);
+                return state.status == RawStatus::approved && state.sourceEpoch == 2 && state.requestId > oldWire
+                    && state.playout.playback == RawPlayback::recovering && sender.rawTicket();
+            }));
+            // A muted mic in the new epoch still makes this take ready.
+            std::array<float, 120> zero {};
+            for (uint64_t batch = 1; batch <= 8; ++batch)
+            {
+                for (int i = 0; i < 8; ++i)
+                    sender.pushLocal (zero.data(), zero.data(), 120, { sender.rawTicket(), zero.data(), zero.data() });
+                expect (until ([&] { return receiver.getStats().received >= batch * 441 / 120; }));
+                for (int i = 0; i < 4; ++i) receiver.renderSources (120);
+            }
+            const auto received = host.session->getPartnerRawState (2, handle);
+            expect (received.handle == handle && received.playout.epochChanges == 1
+                    && received.playout.playback == RawPlayback::receiving && received.playout.realFrames >= 960);
         }
         beginTest ("a legacy guest selects v1, then leaving restores the host's v2 invitation");
         {
