@@ -54,6 +54,8 @@ private:
     std::array<float, framesPerPacket * channels> packet {};
     std::array<float, 2> tail {};
     uint64_t next = 0, gap = 0;
+    double ratio = 1;
+    unsigned segment = 0;
     int position = framesPerPacket, fade = 0, fadeFrames = 1;
     bool initialized = false, real = false, history = false;
 };
@@ -86,6 +88,7 @@ private:
     const uint64_t epochChanges;
     std::atomic<uint64_t> approved { 0 }, ready { 0 };
     std::atomic<float> peak { 0 };
+    std::array<std::atomic<float>, 2> receivedPeaks {};
     std::atomic<double> errorMs { 0 }, tracking { 0 };
 
     RawPlan plan;
@@ -95,7 +98,6 @@ private:
     double rate = 0, ratio = 0, first = 0;
     int buffered = 0, goodFrames = 0, goodBlocks = 0;
     bool started = false;
-    int unclocked = 0;
     unsigned segment = 0;
 };
 }

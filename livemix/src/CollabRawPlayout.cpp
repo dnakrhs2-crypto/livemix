@@ -7,6 +7,70 @@ namespace gocue::livemix::collab
 {
 namespace c = contracts;
 
+// The device callback timestamps the leading edge of the raw stream. In a
+// two-second window keep the packet furthest ahead of nominal time, so a
+// late burst, reordering or a retransmission cannot slow down the estimate.
+// All times are device seconds. Only the audio thread mutates this state.
+struct ArrivalClock
+{
+    struct Point { double time = -1, lead = 0; };
+    std::array<Point, 8> history {};
+    Point best;
+    size_t windows = 0;
+    double now = 0, ppm = 0, lastTime = 0;
+    uint64_t latest = 0;
+    double candidateTime = 0, shift = 0, before = 0;
+    uint64_t stoppedAt = 0;
+
+    void estimate (uint32_t wire, bool advanced) noexcept
+    {
+        if (now >= 2.0 * (windows + 1))
+        {
+            const auto& old = history[windows % history.size()];
+            if (old.time >= 0 && best.time > old.time)
+            {
+                const double slope = (best.lead - old.lead) * 1.e6 / (best.time - old.time);
+                // A step in path delay is not a change in oscillator speed.
+                if (std::abs (slope) <= 1200) ppm += (std::clamp (slope, -1000.0, 1000.0) - ppm) * 0.25;
+            }
+            history[windows++ % history.size()] = best;
+            best = {};
+        }
+        const double lead = (double) latest / wire - now;
+        if (advanced && (best.time < 0 || lead > best.lead)) best = { now, lead };
+    }
+
+    // A hole in packet numbers advances the source clock. A pause instead
+    // leaves a persistent step in the arrival line. Let a burst catch up
+    // before deciding, keeping the old end open to late packets meanwhile.
+    double observe (uint64_t high, uint32_t wire, bool started) noexcept
+    {
+        if (high <= latest) return 0;
+        const double speed = wire * (1 + ppm * 1.e-6);
+        if (started && latest && ! stoppedAt && now - lastTime > 0.300 && high - latest <= 0.050 * wire)
+        {
+            stoppedAt = latest;
+            candidateTime = now;
+            // Compare the two leading edges, not the last packet's position
+            // inside a device callback. Ignore a stale edge after a path change.
+            const auto& point = best.time >= 0 ? best : history[(windows + history.size() - 1) % history.size()];
+            const auto lag = point.lead * wire + (lastTime - point.time) * (speed - wire) - (latest - lastTime * wire);
+            before = lastTime - (point.time >= 0 && lag > 0 && lag < 0.050 * wire ? lag / speed : 0.0);
+            shift = (now - before) * speed;
+        }
+        latest = high;
+        if (stoppedAt)
+        {
+            shift = std::min (shift, (now - before) * speed - (high - stoppedAt));
+            // More than 50 ms of catch-up means the sender was advancing.
+            if (shift <= 0.300 * wire || shift < (candidateTime - lastTime - 0.050) * speed) stoppedAt = 0;
+            else if (now - candidateTime < 0.080) return 0;
+        }
+        lastTime = now;
+        return stoppedAt ? shift : 0;
+    }
+};
+
 // Retain more than the Studio FIFO's four seconds. The transport is the only
 // producer. Two readers can borrow a published slot at once. No audio-thread
 // wait, allocation, or destruction on roster changes.
@@ -20,18 +84,12 @@ struct RawPackets
         std::atomic<uint64_t> frame { UINT64_MAX };
         uint64_t request = 0;
         Packet pcm {};
-        std::array<float, 2> levels {};
-
-        bool read (uint64_t at, uint64_t id, Packet* out, std::array<float, 2>* meter = nullptr) const noexcept
+        bool read (uint64_t at, uint64_t id, Packet* out) const noexcept
         {
-            // A meter looking for a not-yet-arrived packet must not reserve
-            // its empty slot against the producer.
             if (frame.load (std::memory_order_acquire) != at) return false;
             const auto state = users.fetch_add (1, std::memory_order_acquire);
             const bool valid = ! (state & writing) && request == id && frame == at;
             if (valid && out) *out = pcm;
-            if (valid && meter)
-                for (int i = 0; i < channels; ++i) (*meter)[i] = std::max ((*meter)[i], levels[i]);
             users.fetch_sub (1, std::memory_order_release);
             return valid;
         }
@@ -41,15 +99,24 @@ struct RawPackets
     const Slot& at (uint64_t frame) const noexcept { return slots[(frame / framesPerPacket) % slots.size()]; }
     mutable std::atomic<uint64_t> cursor { 0 };
     std::atomic<uint64_t> latest { 0 };
+    std::atomic<uint64_t> limit { UINT64_MAX };
+    ArrivalClock clock;
 
     // A paused device can resume numbering exactly where it stopped. Close
     // the old segment at that point, so pending audio in either reader cannot
-    // consume the resumed PCM twice. Only backwards jumps > 300 ms split it.
-    std::array<std::atomic<uint64_t>, 32> ends {};
+    // consume the resumed PCM twice. The shift also corrects the reservations
+    // made while the arrival line was being confirmed.
+    struct Boundary
+    {
+        std::atomic<uint64_t> stop { UINT64_MAX };
+        std::atomic<double> shift { 0 };
+    };
+    std::array<Boundary, 32> ends {};
+    Boundary& boundary (unsigned s) noexcept { return ends[s % ends.size()]; }
+    const Boundary& boundary (unsigned s) const noexcept { return ends[s % ends.size()]; }
     uint64_t end (unsigned segment) const noexcept
     {
-        const auto e = ends[segment % ends.size()].load();
-        return e ? e - 1 : UINT64_MAX;
+        return boundary (segment).stop.load();
     }
     bool fetch (uint64_t frame, uint64_t request, Packet& dst, uint64_t deadline) const noexcept
     {
@@ -85,11 +152,21 @@ void CollabRawPlayout::prepare (double deviceRate, int maxBlock, uint32_t wire)
     segment = 0;
     spans.resize ((size_t) RawPlan::delay (rate) + 2); // even one-frame callbacks
     ready.store (0); peak.store (0);
+    for (auto& p : receivedPeaks) p.store (0);
 }
 
 void CollabRawPlayout::approve (uint64_t requestId) noexcept
 {
-    if (! web && approved.load() != requestId) approved.store (requestId);
+    if (web || approved.load() == requestId) return;
+    ready.store (0);
+    peak.store (0);
+    for (auto& p : receivedPeaks) p.store (0);
+    if (plan.packets)
+    {
+        plan.packets->latest.store (0);
+        plan.packets->cursor.store (0);
+    }
+    approved.store (requestId);
 }
 
 bool CollabRawPlayout::push (const c::HeaderV2& h, const uint8_t* pcm, uint64_t request) noexcept
@@ -116,16 +193,20 @@ bool CollabRawPlayout::push (const c::HeaderV2& h, const uint8_t* pcm, uint64_t 
     if (publish)
     {
         slot.request = request;
-        slot.pcm = input; slot.levels = levels;
+        slot.pcm = input;
         slot.frame.store (h.firstFrame, std::memory_order_release);
     }
     slot.users.fetch_sub (RawPackets::Slot::writing, std::memory_order_release);
     if (publish)
     {
         packets.latest.store (std::max (packets.latest.load(), h.firstFrame + framesPerPacket));
-        const auto level = std::max (levels[0], levels[1]);
-        float held = peak.load();
-        while (held < level && ! peak.compare_exchange_weak (held, level)) {}
+        const auto hold = [] (std::atomic<float>& cell, float level)
+        {
+            float held = cell.load();
+            while (held < level && ! cell.compare_exchange_weak (held, level)) {}
+        };
+        for (int ch = 0; ch < channels; ++ch) hold (receivedPeaks[ch], levels[ch]);
+        hold (peak, std::max (levels[0], levels[1]));
     }
     return publish;
 }
@@ -138,6 +219,7 @@ uint64_t RawReader::nowMs() noexcept
 
 void RawReader::prepare (double rate, int block, uint32_t wire)
 {
+    ratio = wire / rate;
     storage.resize ((lm_asrc_size (channels) + sizeof (double) - 1) / sizeof (double));
     asrc = reinterpret_cast<lm_asrc*> (storage.data());
     lm_asrc_init (asrc, channels, wire, rate);
@@ -156,40 +238,77 @@ void RawReader::prime (const RawPackets& packets, uint64_t request, double first
     // the pre-chain PCM of this request, even if the monitor used PLC.
     constexpr int taps = 32;
     std::array<float, taps * channels> prior {};
-    int remaining = (int) std::min<uint64_t> (taps, whole);
-    for (uint64_t end = whole; remaining > 0;)
+    int offset = taps;
+    for (uint64_t end = whole; offset > 0 && end > 0;)
     {
         const auto start = (end - 1) / framesPerPacket * framesPerPacket;
-        const int n = std::min (remaining, (int) (end - start));
+        const int n = std::min (offset, (int) (end - start));
+        offset -= n; // walk backwards in the destination as well as the source
         if (packets.fetch (start, request, packet, deadline))
             std::copy_n (packet.data() + (end - start - n) * channels, n * channels,
-                         prior.data() + (taps - remaining) * channels);
+                         prior.data() + offset * channels);
         end -= n;
-        remaining -= n;
     }
     lm_asrc_prime (asrc, first - whole, prior.data(), taps);
     plc.reset();
     gap = 0; history = false; initialized = true;
 }
 
-RawReader::Result RawReader::render (const RawPackets& packets, uint64_t request, const RawSpan& span,
+RawReader::Result RawReader::render (const RawPackets& packets, uint64_t request, const RawSpan& reservation,
                                      float* left, float* right, bool publishCursor, uint64_t deadline) noexcept
 {
+    auto span = reservation;
+    const auto stop = packets.end (span.segment);
+    if (stop != UINT64_MAX)
+    {
+        // The restart can be inside a reservation made during confirmation.
+        // Resume at the first new source frame, including the part which was
+        // already queued on the writer. Neither replay it nor drop 80 ms.
+        const auto shift = packets.boundary (span.segment).shift.load();
+        const double step = ratio * (1 + span.ppm * 1.e-6);
+        const auto until = std::ceil ((stop + shift - span.first) / step);
+        if (until < span.frames)
+        {
+            const int prefix = (int) std::max (0.0, until);
+            Result a;
+            if (prefix)
+            {
+                auto before = span;
+                before.frames = prefix;
+                a = render (packets, request, before, left, right, publishCursor, deadline);
+            }
+            span.first += prefix * step - shift;
+            span.frames -= prefix;
+            ++span.segment;
+            auto b = render (packets, request, span, left + prefix, right + prefix, publishCursor, deadline);
+            return { a.concealed + b.concealed, a.silent + b.silent, a.missingPackets + b.missingPackets,
+                     std::max (a.longest, b.longest) };
+        }
+    }
     Result result;
     int skip = 0;
-    if (! initialized || span.realign)
+    if (! initialized || span.realign || span.segment != segment)
     {
+        const bool resumed = initialized && span.segment != segment;
+        segment = span.segment;
         prime (packets, request, span.first, deadline);
         skip = (int) ((uint64_t) span.first % framesPerPacket);
-        fade = span.realign ? 2 * fadeFrames : 0;
+        fade = span.realign ? 2 * fadeFrames : resumed ? fadeFrames : 0;
     }
     lm_asrc_set_correction_ppm (asrc, span.ppm);
     for (int made = 0; made < span.frames;)
     {
         if (position == framesPerPacket)
         {
-            const auto end = packets.end (span.segment);
-            if (publishCursor) packets.cursor.store (std::min (next + framesPerPacket, end));
+            const auto end = std::min (stop, packets.limit.load());
+            if (publishCursor)
+            {
+                // Only the device reader publishes the deadline. A prolonged
+                // stall may resume at the last packet, even after D elapsed.
+                const auto& source = packets.clock;
+                const auto ceiling = source.now - source.lastTime > 0.300 ? std::min (end, source.latest) : end;
+                packets.cursor.store (std::min (next + framesPerPacket, ceiling));
+            }
             real = next < end && packets.fetch (next, request, packet, deadline);
             if (! real) { ++result.missingPackets; packet.fill (0); }
             next += framesPerPacket;
@@ -241,9 +360,11 @@ c::PartnerRawBlock CollabRawPlayout::pull (CollabPlayout::Clock clock, float* le
     {
         plan.request = request;
         head = tail = 0;
-        goodFrames = goodBlocks = buffered = unclocked = 0;
+        goodFrames = goodBlocks = buffered = 0;
         started = false;
         reader.reset();
+        plan.packets->clock = {};
+        plan.packets->limit.store (UINT64_MAX);
         plan.packets->cursor.store (0);
     }
     plan.span = {};
@@ -253,46 +374,82 @@ c::PartnerRawBlock CollabRawPlayout::pull (CollabPlayout::Clock clock, float* le
     std::fill_n (left, n, 0.0f);
     std::fill_n (right, n, 0.0f);
 
-    // Advance the sender clock at device time, then delay its decisions by
-    // exactly D device frames. Thus even a stop before D has an exact start.
-    // During a refill coast on the last clock estimate. Never inherit seeks.
+    // Peaks describe newly received microphone samples, even when the
+    // reservation is ahead of the network or in the middle of a refill.
+    for (int ch = 0; ch < channels; ++ch) plan.levels[ch] = receivedPeaks[ch].exchange (0);
+    auto& packets = *plan.packets;
+    auto& source = packets.clock;
+    const auto latest = packets.latest.load();
+    const bool advanced = latest > source.latest;
+    const double paused = source.observe (latest, plan.wire, started);
+    source.estimate (plan.wire, advanced);
+    source.now += n / rate;
+    if (paused > 0)
+    {
+        if (started)
+        {
+            auto& before = packets.boundary (segment);
+            packets.boundary (++segment).stop.store (UINT64_MAX);
+            before.shift.store (paused);
+            before.stop.store (source.stoppedAt);
+            first -= paused;
+        }
+        source.stoppedAt = 0;
+    }
+    // Withhold the ambiguous range from the old segment during confirmation.
+    packets.limit.store (source.stoppedAt ? source.stoppedAt : UINT64_MAX);
+
+    // A block is reserved in sender coordinates and read D device frames
+    // later. The monitor supplies only the initial position and phase error.
     if (! started)
     {
         if (! clock.playing) return block;
         first = clock.frame;
     }
-    const double error = clock.playing ? (clock.frame - first) / plan.wire : 0.0;
-    const bool realign = clock.playing && (std::abs (error) > 0.300 || unclocked > RawPlan::delay (rate));
-    if (error < -0.300)
-    {
-        const auto resume = (uint64_t) clock.frame / framesPerPacket * framesPerPacket;
-        auto& packets = *plan.packets;
-        packets.ends[segment % packets.ends.size()].store (resume + 1);
-        packets.ends[++segment % packets.ends.size()].store (0);
-        if (packets.cursor.load() > resume) packets.cursor.store (resume);
-    }
-    unclocked = clock.playing ? 0 : std::min (unclocked + n, RawPlan::delay (rate) + 1);
-    if (realign) first = clock.frame;
-    const double adjust = realign ? 0.0 : std::clamp (error * 1.0e6 / 30.0, -300.0, 300.0);
+    // The only forward seek protects the delayed reader from a ring wrap.
+    // Reserve D plus 250 ms of headroom, independently of the monitor.
+    const double capacity = (double) packets.slots.size() * framesPerPacket;
+    const bool realign = latest - first > capacity - 1.25 * plan.wire;
+    if (realign) first = latest - 0.050 * plan.wire;
+    const double error = clock.playing && ! source.stoppedAt ? (clock.frame - first) / plan.wire : 0.0;
+    // Ignore sub-quarter-ms movement of the monitor within a packet. Slew
+    // phase gently and keep the entire resampling correction within one
+    // part per thousand, including the measured clock difference.
+    const double distance = std::max (0.0, std::abs (error) - 0.00025);
+    // Keep normal tracking at 300 ppm. For displacements beyond 100 ms
+    // gradually raise the catch-up limit to 900 ppm at 300 ms.
+    const double limitPpm = std::clamp (distance * 3000.0, 300.0, 900.0);
+    const double correction = std::min (distance * 1.e6 / 20.0, limitPpm);
+    const double adjust = std::clamp (std::copysign (correction, error), -1000.0 - source.ppm, 1000.0 - source.ppm);
+    const double ppm = source.ppm + adjust;
     errorMs.store (error * 1000.0);
     tracking.store (adjust);
-    const double ppm = clock.ppm + adjust;
     const double step = ratio * (1.0 + ppm * 1.0e-6);
-    const auto last = (uint64_t) (first + (n - 1) * step);
-    bool complete = true;
-    for (auto f = (uint64_t) first / framesPerPacket * framesPerPacket; f <= last; f += framesPerPacket)
-        complete &= plan.packets->at (f).read (f, request, nullptr, &plan.levels);
-    if (! started && ! complete) return block;
-    started = true;
     if (ready.load() != request)
     {
-        if (! complete || ! clock.playing) goodFrames = goodBlocks = 0;
-        else
+        const auto complete = [&] (uint64_t begin, uint64_t last)
         {
-            goodFrames += n;
+            for (auto f = begin - begin % framesPerPacket; f <= last; f += framesPerPacket)
+                if (! packets.at (f).read (f, request, nullptr)) return false;
+            return true;
+        };
+        const auto last = (uint64_t) (first + (n - 1) * step);
+        const bool present = clock.playing && last < latest && complete ((uint64_t) first, last);
+        // If the raw path is later than the monitor, verify actual consecutive
+        // microphone frames at the arrival edge instead of waiting for a
+        // future reservation to be filled before it has even been transmitted.
+        const auto required = (uint64_t) std::ceil (0.020 * plan.wire);
+        const bool behind = clock.playing && last >= latest && latest >= required
+                         && complete (latest - required, latest - 1);
+        if (! present && ! behind) goodFrames = goodBlocks = 0;
+        if (! started && ! present && ! behind) return block;
+        if (present || (behind && advanced))
+        {
+            goodFrames += present ? n : (int) std::ceil (rate * 0.020);
             if (++goodBlocks >= 2 && goodFrames >= (int) std::ceil (rate * 0.020)) ready.store (request);
         }
     }
+    started = true;
     plan.span = { first, ppm, n, realign, segment };
     first += n * step;
     spans[tail] = plan.span;
@@ -305,12 +462,9 @@ c::PartnerRawBlock CollabRawPlayout::pull (CollabPlayout::Clock clock, float* le
         auto& current = spans[head];
         auto part = current;
         part.frames = std::min (current.frames, n - offset);
-        // Once even D has elapsed with the device clock stopped, keep the
-        // receiver open at the last actual packet until its clock resumes.
-        const bool stalled = unclocked >= RawPlan::delay (rate);
-        if (stalled) plan.packets->cursor.store (std::min (plan.packets->cursor.load(), plan.packets->latest.load()));
-        const auto q = reader.render (*plan.packets, request, part, left + offset, right + offset, ! stalled);
+        const auto q = reader.render (packets, request, part, left + offset, right + offset, true);
         current.realign = false;
+        current.first += part.frames * ratio * (1.0 + current.ppm * 1.e-6);
         current.frames -= part.frames;
         if (! current.frames) head = (head + 1) % spans.size();
         offset += part.frames;

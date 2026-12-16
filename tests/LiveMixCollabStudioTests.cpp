@@ -4,7 +4,7 @@
 #include "MixDocument.h"
 #include "studio/StudioController.h"
 #include "studio/StudioAudio.h"
-#include "reference/CollabPlayoutW1a.h"
+#include "lm_asrc.h"
 #include "TestGainPlugin.h"
 #include "../livemix/src/ui/MainComponent.h"
 #include "ui/studio/StudioWindow.h"
@@ -174,6 +174,33 @@ struct DelayedRosterAcks
     }
 };
 
+// Equal clocks in these short takes. Independently filter the original wire
+// samples at unity and index them from the initial monitor position. A player
+// running PI on four-packet batches would impose its own varying pitch.
+struct NominalPcm
+{
+    std::vector<double> storage = std::vector<double> ((lm_asrc_size (2) + sizeof (double) - 1) / sizeof (double));
+    lm_asrc* filter = reinterpret_cast<lm_asrc*> (storage.data());
+    std::array<std::vector<float>, 2> samples;
+    NominalPcm() { lm_asrc_init (filter, 2, 48000, 48000); }
+
+    void append (const uint8_t* pcm, bool mono = false)
+    {
+        std::array<float, 2 * frames> input, output;
+        if (mono)
+        {
+            Block decoded;
+            unpackPcm16 (pcm, decoded.data(), frames);
+            for (int i = 0; i < frames; ++i) input[2 * i] = input[2 * i + 1] = decoded[i];
+        }
+        else unpackPcm24 (pcm, input.data(), frames);
+        int used = 0;
+        lm_asrc_process (filter, input.data(), frames, &used, output.data(), frames);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < frames; ++i) samples[ch].push_back (output[2 * i + ch]);
+    }
+};
+
 // No audio driver runs in the fixtures. Send a few blocks, let the real UDP
 // worker publish them, then run the same number of device callbacks.
 struct NativeStream
@@ -181,7 +208,7 @@ struct NativeStream
     RecordingRoom& room;
     V2Fixture& guest;
     uint32_t source;
-    CollabPlayoutW1a reference;
+    NominalPcm reference;
     std::array<std::vector<float>, 2> expected;
     juce::AudioBuffer<float> output { 2, frames };
     uint64_t next = 0, rawSent = 0;
@@ -201,7 +228,6 @@ struct NativeStream
         auto plugin = std::make_unique<ReplacementTone>();
         effect = plugin.get();
         guest.engine.getChannelChain (mic.id)->addPlugin (std::move (plugin));
-        reference.prepare (48000, frames);
     }
 
     bool pump (int batches, bool compare = false, bool dropRaw = false, bool lossy = false)
@@ -226,29 +252,24 @@ struct NativeStream
                 const float* input[] { l.data(), r.data() };
                 guest.engine.renderBlock (input, 2, output.getArrayOfWritePointers(), 2, frames);
                 ++rawSent;
-                Header h;
-                h.sender = source; h.firstFrame = next * frames; h.frames = frames; h.payloadBytes = audioBytes;
                 std::array<uint8_t, audioBytes> pcm;
                 packPcm24 (pcm.data(), l.data(), r.data(), frames);
-                reference.push (h, pcm.data(), next * 2500000);
+                reference.append (pcm.data());
             }
             if (! waitForTransport ([&]
             {
                 return room.host.engine.getCollab().getStats (source == 3 ? 1 : 0).received >= next
                     && (lossy || Access::transport (*room.host.session).getRawStats().delivered >= rawSent);
             })) return false;
-            for (int i = 0; i < 4; ++i)
-            {
-                Block l, r;
-                reference.pull (l.data(), r.data(), frames);
-                if (compare)
-                {
-                    expected[0].insert (expected[0].end(), l.begin(), l.end());
-                    expected[1].insert (expected[1].end(), r.begin(), r.end());
-                }
-            }
             if (compare)
             {
+                // Initial fill = 10 ms + one device block + half a packet.
+                const auto start = next * frames - (480 + frames + frames / 2);
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    auto first = reference.samples[ch].begin() + start;
+                    expected[ch].insert (expected[ch].end(), first, first + 4 * frames);
+                }
                 const juce::ScopedLock held (CollabSourcesTestAccess::lifecycle (room.host.engine.getCollab()));
                 std::thread callback ([&]
                 {
@@ -813,41 +834,35 @@ void CollabStudioTests::webTake()
     controller.setRecArm (id, true);
     expect (room.directory.state (2, room.handle()).status == Status::buffering);
     const auto generation = Access::webConnection (*host.session).generation;
-    CollabPlayoutW1a reference (CollabPlayoutW1a::Profile::web);
-    reference.prepare (48000, frames);
+    NominalPcm reference;
     for (uint32_t i = 0; i < 84; ++i)
     {
         Block mono;
         for (int j = 0; j < frames; ++j)
             mono[(size_t) j] = 0.31f * (float) std::sin (0.059 * (i * frames + j));
         host.web->sendTestAudio (generation, i, mono.data());
-        c::HeaderV2 h;
-        h.session = sessionNumber; h.origin = h.linkSender = 2; h.seq = i; h.firstFrame = i * frames;
-        h.streamEpoch = 1; h.rosterRevision = 1; h.frames = frames;
-        h.flags = c::Flags::monoPcm16; h.payloadBytes = c::monoPcm16Bytes;
         std::array<uint8_t, c::monoPcm16Bytes> pcm;
         packPcm16 (pcm.data(), mono.data(), frames);
-        reference.pushV2 (h, pcm.data(), i * 2500000);
+        reference.append (pcm.data(), true);
     }
     if (! require (until ([&] { return host.engine.getCollab().getStats().received == 84; }))) return;
-    Block left, right;
-    for (int n = 0; n < 16; ++n)
-    {
-        reference.pull (left.data(), right.data(), frames);
-        room.render();
-    }
+    for (int n = 0; n < 16; ++n) room.render();
     if (! require (until ([&] { return controller.getPartnerState (id).readyToRecord; }))) return;
     if (! require (controller.record().isEmpty())) return;
-    std::array<Block, 12> expected;
-    for (auto& mono : expected)
-    {
-        reference.pull (mono.data(), right.data(), frames);
-        room.render();
-    }
+    for (int n = 0; n < 12; ++n) room.render();
     controller.stop();
-    expect (matchesTake (controller, id, 0, 0, 1, 12 * frames, [&] (int, int n) { return expected[n / frames][n % frames]; }));
+    // Web starts from a 100 ms target. Record after 16 device blocks.
+    constexpr int start = 84 * frames - (4800 + frames + frames / 2) + 16 * frames;
+    expect (matchesTake (controller, id, 0, 0, 1, 12 * frames, [&] (int, int n) { return reference.samples[0][start + n]; }));
     const auto q = controller.getTakeQuality (id);
     expect (q.frames == 12 * frames && ! q.silentFrames && ! q.concealedFrames && ! q.playoutSilentFrames);
+    controller.readInputLevel (id, 0);
+    Block level;
+    level.fill (0.125f);
+    host.web->sendTestAudio (generation, 84, level.data());
+    if (! require (until ([&] { return host.engine.getCollab().getStats().received == 85; }))) return;
+    room.render();
+    expect (std::abs (controller.readInputLevel (id, 0) - 0.125f) < 0.0001f && controller.readInputLevel (id, 1) == 0);
     controller.setRecArm (id, false);
     expectEquals (host.web->rawPackets.load(), 0);
 }
