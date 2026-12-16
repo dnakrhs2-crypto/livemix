@@ -14,7 +14,7 @@ namespace gocue::livemix::studio
     takes the tracks between; a name too long for its box keeps its start and last word, the tooltip has it whole),
     ● record arm, I the mic's own ON/OFF, S solo, M mute, and the mic's raw input meter. A track's bottom edge drags
     its height, as in the lanes.
-    A 합방 partner's track (gom 2026-12-16, its raw sound only): ● asks the partner for it - the dot turns red while it
+    A 합방 partner's track (gom 2026-12-16, its raw sound only; a people mark starts its name box): ● asks the partner for it - the dot turns red while it
     has not come yet, the button lights once it comes in, a click while asked for turns it off; a ● that cannot be
     asked for (the partner not in the 합방, or LiveMix to update) is dim and a click says why. */
 class StudioTrackHeaders : public juce::Component, public juce::TooltipClient
@@ -25,9 +25,6 @@ public:
 
     /** Why a partner's ● does nothing, or that the partner's raw sound did not come: the status line's warning. */
     std::function<void (const juce::String&)> onWarning;
-
-    /** The partner mark's place for the design comparison (0 name, 1 colour strip, 2 the I button); removed once chosen. */
-    static inline int partnerMarkForShots = 0;
 
     /** The window's timer (30 Hz): the meters, and an I switched in the main window meanwhile. */
     void tick();

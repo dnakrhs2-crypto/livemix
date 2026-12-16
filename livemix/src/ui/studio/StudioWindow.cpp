@@ -738,6 +738,7 @@ void StudioWindow::closeButtonPressed()
 {
     controller->cancelImport();
     controller->stop();   // a take running becomes a region before anything is asked
+    controller->cancelPartnerRequests();   // no partner keeps sending raw sound while 저장 is asked
     juce::Component::SafePointer<StudioWindow> safe (this);
     content->withSessionSecured ([safe]
     {
@@ -848,6 +849,7 @@ void StudioWindow::secureSession (std::function<void (bool)> then)
 {
     controller->cancelImport();
     controller->stop();   // a take running becomes a region first
+    controller->cancelPartnerRequests();
     if (! controller->isDirty())
     {
         then (true);

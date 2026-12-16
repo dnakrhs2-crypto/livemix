@@ -57,9 +57,9 @@ juce::String partnerUnavailableText (PartnerStatus status, const juce::String& n
 }
 
 /** The mock's .tb: a dark edge rounded 2 px, a 1 px light ring inside it, a top-to-bottom gradient; ● is an 8 px dot,
-    in 'dot' when given (a partner's ● asked for, its raw sound not come yet). 'icon24' stands in for the letter. */
+    in 'dot' when given (a partner's ● asked for, its raw sound not come yet). */
 void drawButton (juce::Graphics& g, juce::Rectangle<int> r, const look::ButtonLit* lit, const juce::String& letter, float alpha,
-                 std::optional<juce::Colour> dot = std::nullopt, const juce::Path* icon24 = nullptr)
+                 std::optional<juce::Colour> dot = std::nullopt)
 {
     using namespace look;
     if (alpha < 1.0f)
@@ -75,12 +75,7 @@ void drawButton (juce::Graphics& g, juce::Rectangle<int> r, const look::ButtonLi
     g.setColour (lit != nullptr ? lit->ring : tbRing);
     g.drawRoundedRectangle (face.reduced (0.5f), 1.0f, 1.0f);
 
-    if (icon24 != nullptr)
-    {
-        icon::draw (g, *icon24, juce::Rectangle<float> (13.0f, 13.0f).withCentre (face.getCentre()),
-                    lit != nullptr ? lit->text : tbText, false);
-    }
-    else if (letter.isEmpty())
+    if (letter.isEmpty())
     {
         g.setColour (dot ? *dot : (lit != nullptr ? lit->text : tbDot));
         g.fillEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre (face.getCentre()));
@@ -127,7 +122,7 @@ StudioTrackHeaders::Part StudioTrackHeaders::partAt (juce::Point<int> p, int top
 juce::Rectangle<int> StudioTrackHeaders::nameTextBox (const Track& track, int top)
 {
     auto box = nameBox.translated (0, top).reduced (5, 1);
-    return track.partner && partnerMarkForShots == 0 ? box.withTrimmedLeft (15) : box;
+    return track.partner ? box.withTrimmedLeft (15) : box;
 }
 
 juce::String StudioTrackHeaders::shownName (const juce::String& name, int width)
@@ -297,11 +292,9 @@ void StudioTrackHeaders::paintTrack (juce::Graphics& g, const Track& track, int 
     g.setColour (chosen ? nameSelEdge : nameEdge);
     g.drawRect (name, 1);
     const auto textBox = nameTextBox (track, top);
-    if (track.partner && partnerMarkForShots == 0)   // a partner's track: the people mark left of the nickname
+    if (track.partner)   // a partner's track: the people mark left of the nickname (gom 12/16 picked 1 of 3)
         icon::draw (g, partnerIcon(), juce::Rectangle<float> ((float) name.getX() + 5.0f, (float) name.getY() + 3.0f, 14.0f, 14.0f),
                     chosen ? nameSelText : captionText, false);
-    if (track.partner && partnerMarkForShots == 1)
-        icon::draw (g, partnerIcon(), juce::Rectangle<float> (2.0f, (float) top + 4.0f, 13.0f, 13.0f), tbText, false);
     g.setColour (chosen ? nameSelText : nameText);
     g.setFont (latin (13.0f));
     g.drawText (shownName (track.name, textBox.getWidth()), textBox, juce::Justification::centred, false);
@@ -312,10 +305,7 @@ void StudioTrackHeaders::paintTrack (juce::Graphics& g, const Track& track, int 
     const bool waiting = track.partner && partner.armRequested && ! partner.armed;
     drawButton (g, buttonBox (0, top), track.recArm ? &litRecord : nullptr, {}, controller.hasRecordingInput (track) ? 1.0f : 0.35f,
                 waiting ? std::optional<juce::Colour> (litRecord.top) : std::nullopt);
-    if (track.partner && partnerMarkForShots == 2)
-        drawButton (g, buttonBox (1, top), nullptr, {}, partner.participantId != 0 ? 1.0f : 0.35f, std::nullopt, &partnerIcon());
-    else
-        drawButton (g, buttonBox (1, top), controller.isChannelOn (track.id) ? &litInput : nullptr, "I", track.hasChannel ? 1.0f : 0.35f);
+    drawButton (g, buttonBox (1, top), controller.isChannelOn (track.id) ? &litInput : nullptr, "I", track.hasChannel ? 1.0f : 0.35f);
     drawButton (g, buttonBox (2, top), track.solo ? &litSolo : nullptr, "S", 1.0f);
     drawButton (g, buttonBox (3, top), track.mute ? &litMute : nullptr, "M", 1.0f);
 

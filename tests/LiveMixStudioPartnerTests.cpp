@@ -812,20 +812,16 @@ public:
                               juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier), 1.0f, 0, 0, 0, 0,
                               headers, headers, now, dot, now, 1, false });
 
-        for (const int mark : { 0, 1, 2 })
         {
-            StudioTrackHeaders::partnerMarkForShots = mark;
-            content.repaint();
             juce::Image image (juce::Image::ARGB, content.getWidth(), content.getHeight(), true, juce::SoftwareImageType());
             {
                 juce::Graphics g (image);
                 g.drawImageAt (content.createComponentSnapshot (content.getLocalBounds(), true, 1.0f, juce::SoftwareImageType()), 0, 0);
             }
-            auto output = out.getChildFile ("partner_mark_" + juce::String (mark) + ".png").createOutputStream();
+            auto output = out.getChildFile ("partner_tracks.png").createOutputStream();
             if (output != nullptr) { output->setPosition (0); output->truncate(); }
             expect (output != nullptr && juce::PNGImageFormat().writeImageToStream (image, *output));
         }
-        StudioTrackHeaders::partnerMarkForShots = 0;
         window.closeButtonPressed();
         c.setPartnerDirectory (nullptr);
     }
