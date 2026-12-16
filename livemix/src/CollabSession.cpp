@@ -346,6 +346,8 @@ void CollabSession::leave()
     ++impl->generation;
     ++transportSerial;
     webGeneration.store (0);
+    for (const auto& r : studioRequests) if (r.handle) transport.stopPartnerRaw (r.participantId, r.handle);
+    studioRequests = {};
     if (audioAttached) audio.detach();
     audioAttached = started = mapped = heartbeatPending = renewPending = punching = false;
     hostEverConnected = false;
@@ -494,6 +496,8 @@ void CollabSession::applyRoster (const RosterSnapshot& next)
     const auto previous = snapshot.people;
     const bool sameRoom = next.session == roster.session;
     roster = next; snapshot.rosterRevision = next.revision;
+    for (auto& r : studioRequests)
+        if (! findMember (next, r.participantId) || next.mode != c::RoomMode::v2) r = {};
     snapshot.people = {}; snapshot.personCount = 0;
     std::array<c::ParticipantId, 2> seats {};
     if (sameRoom)
@@ -560,6 +564,8 @@ void CollabSession::startTransport (const PeerInfo& local, const std::vector<Col
         CollabTransport::V2Callbacks callbacks;
         callbacks.onAudio = [this, id] (const auto& h, const auto* p, auto time)
         { if (impl->generation.load() == id) audio.receiveV2 (h, p, time); };
+        // W1b will install the separate raw playout sink here. The transport
+        // validates and counts delivery even with onRawAudio empty.
         callbacks.onRoster = [this, id, serial] (const auto& r)
         { impl->complete (id, [this, serial, r] { if (serial == transportSerial) applyRoster (r); }); };
         callbacks.isRosterInstalled = [this, id] (const auto& r)
@@ -905,6 +911,73 @@ void CollabSession::setPersonMonitorVolume (c::ParticipantId pid, float volume)
                 sendChangeMessage(); return;
             }
     });
+}
+
+std::vector<CollabSession::StudioPeer> CollabSession::getStudioPeers() const
+{
+    messageThread();
+    std::vector<StudioPeer> result;
+    for (const auto& person : snapshot.people)
+    {
+        if (! person.participantId || person.isSelf) continue;
+        StudioPeer peer { person.participantId, person.streamEpoch, person.nickname, person.kind };
+        const auto link = transportV2 ? transport.getStats (snapshot.isHost ? peer.participantId : c::hostParticipant)
+                                      : transport.getStats();
+        peer.connected = person.state == c::ConnectionState::connected && link.state == CollabTransport::State::connected
+            && (! transportV2 || link.v2);
+        if (peer.connected)
+        {
+            if (! transportV2) peer.support = RawStatus::legacy;
+            else if (person.kind == c::ParticipantKind::web) peer.support = RawStatus::web;
+            else
+            {
+                const auto raw = transport.getRawPeer (peer.participantId);
+                peer.support = raw.sourceEpoch == peer.streamEpoch ? raw.support : RawStatus::checking;
+            }
+        }
+        result.push_back (std::move (peer));
+    }
+    return result;
+}
+
+uint64_t CollabSession::requestPartnerRaw (uint32_t source)
+{
+    messageThread();
+    const auto* m = findMember (roster, source);
+    if (! transportV2 || ! m || source == snapshot.selfId || m->state != c::ConnectionState::connected) return 0;
+    auto* slot = &studioRequests[0];
+    if (studioRequests[1].participantId == source || (slot->participantId && slot->participantId != source))
+        slot = &studioRequests[1];
+    const auto handle = transport.requestPartnerRaw (source);
+    *slot = { source, m->streamEpoch, RawStatus::checking, m->kind == c::ParticipantKind::web ? RawStatus::web : RawStatus::requesting,
+              c::RawReason::none, handle, handle };
+    return handle;
+}
+void CollabSession::stopPartnerRaw (uint32_t source, uint64_t handle)
+{
+    messageThread();
+    for (auto& r : studioRequests)
+        if (handle && r.participantId == source && r.handle == handle)
+        {
+            r.status = RawStatus::stopped;
+            transport.stopPartnerRaw (source, handle);
+        }
+}
+RawPeerState CollabSession::getPartnerRawState (uint32_t source, uint64_t handle) const
+{
+    messageThread();
+    const auto* m = findMember (roster, source);
+    if (! m || m->state != c::ConnectionState::connected || source == snapshot.selfId) return {};
+    if (! transportV2) return { source, m->streamEpoch, RawStatus::legacy, RawStatus::legacy };
+    const auto state = transport.getRawPeer (source);
+    for (const auto& r : studioRequests)
+        if (r.participantId == source && r.handle == handle)
+        {
+            if (r.status == RawStatus::stopped) return r;
+            if (state.handle == handle && state.sourceEpoch == m->streamEpoch) return state;
+            return r;
+        }
+    return { source, m->streamEpoch, state.support, RawStatus::stopped };
 }
 
 CollabSession::Snapshot CollabSession::getSnapshot() const

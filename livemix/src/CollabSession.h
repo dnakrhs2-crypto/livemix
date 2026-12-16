@@ -110,6 +110,18 @@ public:
     void kickWebGuest (contracts::ParticipantId);
     void setPersonMonitorVolume (contracts::ParticipantId, float volume01);
     Snapshot getSnapshot() const;
+    struct StudioPeer
+    {
+        uint32_t participantId = 0, streamEpoch = 0;
+        juce::String nickname;
+        contracts::ParticipantKind kind = contracts::ParticipantKind::none;
+        bool connected = false;
+        RawStatus support = RawStatus::left;
+    };
+    std::vector<StudioPeer> getStudioPeers() const;
+    uint64_t requestPartnerRaw (uint32_t participantId);
+    void stopPartnerRaw (uint32_t participantId, uint64_t handle);
+    RawPeerState getPartnerRawState (uint32_t participantId, uint64_t handle) const;
     static juce::StringArray lanAddresses();
 
 private:
@@ -142,6 +154,7 @@ private:
     std::array<ObsMetadata, 2> metadata;
     CollabRoom::RoomSnapshot roomSnapshot;
     RosterSnapshot roster;
+    std::array<RawPeerState, contracts::remoteSlots> studioRequests {};
     std::vector<CollabTransport::V2Peer> nativePeers;
     std::vector<CollabRoom::MemberState> leftMembers;
     contracts::WebConnection webConnection;

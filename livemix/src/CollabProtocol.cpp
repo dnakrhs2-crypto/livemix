@@ -120,12 +120,93 @@ bool readPeerInfo (const uint8_t* p, size_t bytes, PeerInfo& info)
 void writeTimestamp (uint8_t* p, uint64_t ns) noexcept { put (p, ns, 8); }
 uint64_t readTimestamp (const uint8_t* p) noexcept { return get (p, 8); }
 
+bool validRawControl (const contracts::RawControl& m) noexcept
+{
+    using C = contracts::RawCommand;
+    using R = contracts::RawReason;
+    if (m.requesterId == 0 || m.sourceId == 0 || m.requesterId == m.sourceId
+        || m.sourceEpoch == 0 || m.connectionGeneration == 0) return false;
+    if (m.command == C::rejected)
+        return m.requestId != 0 && m.features == 0 && m.reason > R::none && m.reason <= R::expired && m.renewalSeq == 0;
+    if (m.reason != R::none || (m.features & ~contracts::rawFeatures) != 0
+        || (m.command != C::supports && m.features != 0)) return false;
+    switch (m.command)
+    {
+        case C::query: case C::supports: return m.requestId == 0 && m.renewalSeq == 0;
+        case C::start: case C::started: case C::stop: case C::stopped: return m.requestId != 0 && m.renewalSeq == 0;
+        case C::renew: case C::renewed: return m.requestId != 0 && m.renewalSeq != 0;
+        default: return false;
+    }
+}
+
+size_t writeRawControl (uint8_t* p, size_t capacity, const contracts::RawControl& m) noexcept
+{
+    if (! p || capacity < contracts::rawControlBytes || ! validRawControl (m)) return 0;
+    p[0] = contracts::rawVersion; p[1] = (uint8_t) m.command; p[2] = m.features; p[3] = (uint8_t) m.reason;
+    put (p + 4, m.requesterId, 4); put (p + 8, m.sourceId, 4); put (p + 12, m.sourceEpoch, 4);
+    put (p + 16, m.requestId, 8); put (p + 24, m.renewalSeq, 4); put (p + 28, m.connectionGeneration, 4);
+    return contracts::rawControlBytes;
+}
+bool readRawControl (const uint8_t* p, size_t bytes, contracts::RawControl& result) noexcept
+{
+    if (! p || bytes != contracts::rawControlBytes || p[0] != contracts::rawVersion) return false;
+    contracts::RawControl m { (contracts::RawCommand) p[1], p[2], (contracts::RawReason) p[3],
+        (uint32_t) get (p + 4, 4), (uint32_t) get (p + 8, 4), (uint32_t) get (p + 12, 4),
+        get (p + 16, 8), (uint32_t) get (p + 24, 4), (uint32_t) get (p + 28, 4) };
+    if (! validRawControl (m)) return false;
+    result = m; return true;
+}
+
+namespace
+{
+bool validKeys (const contracts::RawKeys& keys) noexcept
+{
+    return keys[0].requesterId != 0 && keys[0].requestId != 0
+        && (keys[1] == contracts::RawKey {} || (keys[1].requesterId > keys[0].requesterId && keys[1].requestId != 0));
+}
+bool validExtension (const contracts::HeaderV2& h, const uint8_t* p) noexcept
+{
+    if (h.kind == contracts::Kind::rawAudio)
+    {
+        contracts::RawAudioView v;
+        return readRawAudio (p, h.payloadBytes, v) && v.keys[0].requesterId != h.origin && v.keys[1].requesterId != h.origin;
+    }
+    contracts::RawControl m;
+    return h.kind != contracts::Kind::rawControl || readRawControl (p, h.payloadBytes, m);
+}
+}
+size_t writeRawAudio (uint8_t* p, size_t capacity, const contracts::RawAudioView& v) noexcept
+{
+    if (! p || capacity < contracts::rawAudioBytes || ! v.pcm || ! validKeys (v.keys)) return 0;
+    for (auto k : v.keys)
+    {
+        put (p, k.requesterId, 4); put (p + 4, k.requestId, 8); p += 12;
+    }
+    std::memcpy (p, v.pcm, contracts::stereoPcm24Bytes);
+    return contracts::rawAudioBytes;
+}
+bool readRawAudio (const uint8_t* p, size_t bytes, contracts::RawAudioView& result) noexcept
+{
+    if (! p || bytes != contracts::rawAudioBytes) return false;
+    contracts::RawAudioView v;
+    for (auto& k : v.keys)
+    {
+        k = { (uint32_t) get (p, 4), get (p + 4, 8) }; p += 12;
+    }
+    if (! validKeys (v.keys)) return false;
+    v.pcm = p; result = v; return true;
+}
+
 bool validHeaderV2 (const contracts::HeaderV2& h) noexcept
 {
     using K = contracts::Kind;
     using F = contracts::Flags;
     if (h.session == 0 || h.origin == 0 || h.linkSender == 0
         || h.payloadBytes > contracts::maxPacketBytes - contracts::v2HeaderBytes) return false;
+    if (h.kind == K::rawAudio)
+        return h.frames == framesPerPacket && h.firstFrame % framesPerPacket == 0
+            && h.seq == (uint32_t) (h.firstFrame / framesPerPacket) && h.streamEpoch != 0 && h.rosterRevision != 0
+            && h.flags == F::stereoPcm24 && h.payloadBytes == contracts::rawAudioBytes;
     if (h.kind == K::audio)
         return h.frames == framesPerPacket && h.firstFrame % framesPerPacket == 0 && h.streamEpoch != 0 && h.rosterRevision != 0
             && ((h.flags == F::stereoPcm24 && h.payloadBytes == contracts::stereoPcm24Bytes)
@@ -139,6 +220,7 @@ bool validHeaderV2 (const contracts::HeaderV2& h) noexcept
         // A peer may cancel or ping before its first roster is installed (revision 0).
         case K::bye: case K::punch: return h.payloadBytes == 0;
         case K::rosterAck: return h.payloadBytes == 0 && h.rosterRevision != 0;
+        case K::rawControl: return h.payloadBytes == contracts::rawControlBytes && h.rosterRevision != 0;
         case K::offer: case K::offerAck: return h.payloadBytes == 16 && h.rosterRevision != 0;
         case K::roster: return h.payloadBytes >= 39 && h.payloadBytes <= 674 && h.rosterRevision != 0;
         default: return false;
@@ -148,7 +230,8 @@ bool validHeaderV2 (const contracts::HeaderV2& h) noexcept
 size_t writePacketV2 (uint8_t* p, size_t capacity, const contracts::HeaderV2& h, const void* payload) noexcept
 {
     const size_t bytes = contracts::v2HeaderBytes + h.payloadBytes;
-    if (p == nullptr || capacity < bytes || ! validHeaderV2 (h) || (h.payloadBytes != 0 && payload == nullptr)) return 0;
+    if (p == nullptr || capacity < bytes || ! validHeaderV2 (h) || (h.payloadBytes != 0 && payload == nullptr)
+        || ! validExtension (h, static_cast<const uint8_t*> (payload))) return 0;
     put (p, magic, 4); p[4] = 2; p[5] = (uint8_t) h.kind;
     put (p + 6, (uint16_t) h.flags, 2); put (p + 8, h.session, 8); put (p + 16, h.origin, 4);
     put (p + 20, h.seq, 4); put (p + 24, h.firstFrame, 8); put (p + 32, h.frames, 2); put (p + 34, h.payloadBytes, 2);
@@ -169,7 +252,8 @@ bool readPacketV2 (const void* data, size_t bytes, contracts::HeaderV2& result, 
     h.frames = (uint16_t) get (p + 32, 2); h.payloadBytes = (uint16_t) get (p + 34, 2);
     h.linkSender = (uint32_t) get (p + 36, 4); h.streamEpoch = (uint32_t) get (p + 40, 4);
     h.rosterRevision = (uint32_t) get (p + 44, 4);
-    if (! validHeaderV2 (h) || bytes != contracts::v2HeaderBytes + h.payloadBytes) return false;
+    if (! validHeaderV2 (h) || bytes != contracts::v2HeaderBytes + h.payloadBytes
+        || ! validExtension (h, p + contracts::v2HeaderBytes)) return false;
     result = h; payload = p + contracts::v2HeaderBytes;
     return true;
 }

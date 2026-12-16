@@ -126,6 +126,9 @@ target_sources(EnqueueTests PRIVATE
     MixSessionTests.cpp
     LiveMixAsrcTests.cpp
     LiveMixCollabProtocolTests.cpp
+    LiveMixCollabRawProtocolTests.cpp
+    LiveMixCollabRawSubscriptionTests.cpp
+    LiveMixCollabRawSenderTests.cpp
     LiveMixCollabPlayoutTests.cpp
     LiveMixCollabPlcTests.cpp
     LiveMixCollabPlcRecoveryTests.cpp
@@ -310,6 +313,7 @@ void lm_test_free(void*);
 #define lm_asrc_size lm_test_asrc_size
 #define lm_asrc_init lm_test_asrc_init
 #define lm_asrc_reset lm_test_asrc_reset
+#define lm_asrc_align_clock_and_clear_history lm_test_asrc_align_clock_and_clear_history
 #define lm_asrc_set_correction_ppm lm_test_asrc_set_correction_ppm
 #define lm_asrc_process lm_test_asrc_process
 #define lm_asrc_latency_input_frames lm_test_asrc_latency_input_frames

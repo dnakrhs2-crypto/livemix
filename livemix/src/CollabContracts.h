@@ -47,7 +47,8 @@ inline constexpr std::size_t linkSender = 36, streamEpoch = 40, rosterRevision =
 enum class Kind : std::uint8_t
 {
     audio = 1, ping = 4, pong = 5, bye = 6, punch = 8,
-    offer = 9, offerAck = 10, roster = 11, rosterAck = 12, streamRestart = 13
+    offer = 9, offerAck = 10, roster = 11, rosterAck = 12, streamRestart = 13,
+    rawControl = 14, rawAudio = 15
 };
 // Exactly one audio format, or none for control packets; not combinable formats.
 enum class Flags : std::uint16_t { none = 0, stereoPcm24 = 1, monoPcm16 = 2 };
@@ -81,6 +82,40 @@ struct HeaderV2
     ParticipantId linkSender = noParticipant;
     StreamEpoch streamEpoch = 0;
     Revision rosterRevision = 0;
+};
+
+// Native-only extension negotiated after rosterAck. Independent of Capability / HTTP.
+inline constexpr std::uint8_t rawVersion = 1, rawSend = 1, rawReceive = 2, rawRelay = 4;
+inline constexpr std::uint8_t rawFeatures = rawSend | rawReceive | rawRelay;
+inline constexpr std::size_t rawControlBytes = 32, rawKeysBytes = 24, rawAudioBytes = rawKeysBytes + stereoPcm24Bytes;
+static_assert (v2HeaderBytes + rawAudioBytes == 792);
+enum class RawCommand : std::uint8_t
+{
+    query = 1, supports, start, started, renew, renewed, stop, stopped, rejected
+};
+enum class RawReason : std::uint8_t { none, unsupported, relayUnavailable, ended, expired };
+struct RawControl
+{
+    RawCommand command = RawCommand::query;
+    std::uint8_t features = 0;
+    RawReason reason = RawReason::none;
+    ParticipantId requesterId = 0, sourceId = 0;
+    StreamEpoch sourceEpoch = 0;
+    std::uint64_t requestId = 0;
+    std::uint32_t renewalSeq = 0;
+    ConnectionGeneration connectionGeneration = 0;
+};
+struct RawKey
+{
+    ParticipantId requesterId = 0;
+    std::uint64_t requestId = 0;
+    bool operator== (const RawKey& k) const noexcept { return requesterId == k.requesterId && requestId == k.requestId; }
+};
+using RawKeys = std::array<RawKey, remoteSlots>;
+struct RawAudioView
+{
+    RawKeys keys {};
+    const std::uint8_t* pcm = nullptr; // borrowed stereo PCM24, valid only during delivery
 };
 
 // A callback-local planar view, valid until the next renderSources/prepare call.

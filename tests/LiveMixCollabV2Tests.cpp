@@ -48,6 +48,9 @@ struct Trace
     std::array<std::atomic<int>, 16> states {};
     std::atomic<unsigned> errors { 0 }, rosterCalls { 0 }, revision { 0 }, members { 0 };
     std::array<Record, 512> records;
+    std::array<Record, 512> rawRecords {};
+    bool comparePairedPcm = false;
+    std::atomic<size_t> rawSize { 0 };
     std::atomic<size_t> size { 0 };
     void audio (const c::HeaderV2& h, const uint8_t* p)
     {
@@ -57,7 +60,7 @@ struct Trace
         std::array<uint8_t, 720> expected {};
         if (h.flags == c::Flags::monoPcm16) packPcm16 (expected.data(), left.data(), 120);
         else packPcm24 (expected.data(), left.data(), right.data(), 120);
-        if (! std::equal (expected.begin(), expected.begin() + h.payloadBytes, p)) ++errors;
+        if (! comparePairedPcm && ! std::equal (expected.begin(), expected.begin() + h.payloadBytes, p)) ++errors;
         const auto n = size.load (std::memory_order_relaxed);
         if (n < records.size())
         {
@@ -71,8 +74,31 @@ struct Trace
         return {
             [this] (const c::HeaderV2& h, const uint8_t* p, uint64_t) { audio (h, p); },
             [this] (const RosterSnapshot& r) { revision = r.revision; members = (unsigned) r.memberCount; ++rosterCalls; },
-            [this] (uint32_t id, CollabTransport::State s) { if (id < states.size()) states[id] = (int) s; }
+            [this] (uint32_t id, CollabTransport::State s) { if (id < states.size()) states[id] = (int) s; },
+            {},
+            [this] (const auto& h, const c::RawAudioView& v, uint64_t)
+            {
+                if (h.kind != c::Kind::rawAudio || v.keys[0].requesterId != self || v.keys[1].requestId || ! v.pcm)
+                    ++errors;
+                const auto n = rawSize.load();
+                if (n < rawRecords.size() && v.pcm)
+                {
+                    rawRecords[n].h = h; std::copy_n (v.pcm, 720, rawRecords[n].payload.data());
+                    rawSize.store (n + 1);
+                }
+            }
         };
+    }
+    // The paired tests feed the raw input with L/R exchanged. This compares
+    // every PCM24 byte, including ASRC startup after a device-rate change.
+    bool paired (size_t n) const
+    {
+        const auto& rec = rawRecords[n];
+        const auto* normal = find (rec.h.origin, rec.h.seq, rec.h.streamEpoch);
+        if (! normal || normal->h.firstFrame != rec.h.firstFrame || normal->h.session != rec.h.session) return false;
+        for (size_t i = 0; i < 720; ++i)
+            if (rec.payload[i] != normal->payload[i % 6 < 3 ? i + 3 : i - 3]) return false;
+        return true;
     }
     const Record* find (uint32_t origin, uint32_t seq, uint32_t epoch = 1) const
     {
@@ -102,7 +128,7 @@ struct Node
         if (id == 1) transport.startHost (r.session, { "host", "0.17.0" });
         else transport.startGuest (r.session, peers[0].candidates, { "guest", "0.17.0" });
     }
-    void push() { audio.pushLocal (left.data(), right.data(), 120); }
+    void push() { audio.pushLocal (left.data(), right.data(), 120, { audio.rawTicket(), right.data(), left.data() }); }
 };
 void pump (std::initializer_list<Node*> nodes, int blocks = 40)
 {
@@ -140,7 +166,17 @@ struct Raw
     {
         std::array<uint8_t, 1200> d; send (toPort, d.data(), writePacketV2 (d.data(), d.size(), h, p));
     }
-    int receive() { return recv (socket, (char*) data.data(), (int) data.size(), 0); }
+    unsigned queries = 0, rawAudio = 0;
+    int receive()
+    {
+        const int bytes = recv (socket, (char*) data.data(), (int) data.size(), 0);
+        if (bytes >= 48 && data[4] == 2)
+        {
+            if (data[5] == 14 && bytes == 80 && data[49] == (uint8_t) c::RawCommand::query) ++queries;
+            if (data[5] == 15) ++rawAudio;
+        }
+        return bytes;
+    }
     bool v2 (c::Kind kind, c::HeaderV2& h, int timeout = 2000, uint32_t revision = 0)
     {
         return until ([&]
@@ -235,10 +271,14 @@ struct FakeWeb
             {
                 if (congested.load()) return false;
                 c::HeaderV2 h; const uint8_t* payload = nullptr;
-                if (readPacketV2 (p, n, h, payload)) trace->audio (h, payload); else ++trace->errors;
+                if (readPacketV2 (p, n, h, payload) && h.kind == c::Kind::audio) trace->audio (h, payload); else ++trace->errors;
                 return true;
             },
-            [this] (const uint8_t* p, size_t n) { return controls.push (p, n); }
+            [this] (const uint8_t* p, size_t n)
+            {
+                if (n >= 6 && (p[5] == 14 || p[5] == 15)) { ++trace->errors; return false; }
+                return controls.push (p, n);
+            }
         };
     }
     void inject (const c::HeaderV2& h, const uint8_t* payload = nullptr)
@@ -255,6 +295,111 @@ public:
     LiveMixCollabV2Tests() : UnitTest ("LiveMix Collab v2", "LiveMix") {}
     void runTest() override
     {
+        beginTest ("raw loopback B records C through A, A joins, one upload, independent cancellation and epoch restart");
+        {
+            Node host (1), b (2), source (3);
+            host.trace->comparePairedPcm = b.trace->comparePairedPcm = true;
+            for (auto* node : { &host, &b, &source }) expect (node->transport.open (0, true).isEmpty());
+            auto r = room ({ 1, 2, 3 });
+            host.start (r, { { 2, 22, { b.address() } }, { 3, 33, { source.address() } } });
+            b.start (r, { { 1, 22, { host.address() } } }); source.start (r, { { 1, 33, { host.address() } } });
+            expect (until ([&] { return b.transport.getRawPeer (3).support == RawStatus::available; }));
+            pump ({ &source }, 4);
+            expect (source.transport.getRawStats().sent == 0 && source.audio.rawTicket() == 0);
+            const auto bh = b.transport.requestPartnerRaw (3);
+            expect (until ([&] { return bh && b.transport.getRawPeer (3).status == RawStatus::approved && source.audio.rawTicket(); }));
+            pump ({ &source }, 8);
+            expect (until ([&] { return b.trace->rawSize == 8; }));
+            expect (host.trace->rawSize == 0 && host.transport.getRawStats().delivered == 0 && host.transport.getRawStats().relayed == 8);
+            const auto oldTicket = source.audio.rawTicket();
+            const auto ah = host.transport.requestPartnerRaw (3);
+            expect (until ([&] { return host.transport.getRawPeer (3).status == RawStatus::approved && source.audio.rawTicket() != oldTicket; }));
+            pump ({ &source }, 8);
+            expect (until ([&] { return b.trace->rawSize == 16 && host.trace->rawSize == 8; }));
+            expectEquals (source.transport.getRawStats().sent, uint64_t (16));
+            const auto joint = source.audio.rawTicket();
+            host.transport.stopPartnerRaw (3, ah);
+            expect (until ([&] { return source.audio.rawTicket() && source.audio.rawTicket() != joint; }));
+            pump ({ &source }, 8);
+            expect (until ([&] { return b.trace->rawSize == 24; }));
+            expectEquals (host.trace->rawSize.load(), size_t (8));
+            source.audio.prepare (44100, 257);
+            expect (until ([&]
+            {
+                const auto state = b.transport.getRawPeer (3);
+                return state.handle == bh && state.requestId > bh && state.sourceEpoch == 2
+                    && state.status == RawStatus::approved && source.audio.rawTicket();
+            }));
+            pump ({ &source }, 12);
+            expect (until ([&] { return b.trace->rawSize > 30; }));
+            bool paired = true;
+            for (auto* n : { &host, &b })
+            {
+                const auto count = n->trace->rawSize.load();
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const auto& h = n->trace->rawRecords[i].h;
+                    paired &= h.origin == 3 && h.linkSender == (n == &host ? 3u : 1u) && n->trace->paired (i);
+                }
+            }
+            expect (paired, "paired header and stereo PCM");
+            expect (! b.trace->errors && ! host.trace->errors, "origin and subscription");
+            b.transport.stopPartnerRaw (3, bh);
+            expect (until ([&] { return ! source.audio.rawTicket(); }));
+            const auto sent = source.transport.getRawStats().sent;
+            pump ({ &source }, 8);
+            expect (sent == source.transport.getRawStats().sent && ! source.transport.getRawStats().droppedOutput);
+        }
+
+        beginTest ("raw and ordinary v2 headers share the final transport clock for every device and wire rate");
+        for (uint32_t wire : { 44100u, 48000u })
+            for (uint32_t rate : { 44100u, 48000u, 96000u })
+            {
+                Node host (1), source (2);
+                host.trace->comparePairedPcm = true;
+                auto r = room ({ 1, 2 }); r.wireRate = wire; r.members[1].deviceRate = rate;
+                expect (source.audio.setWireRate (wire)); source.audio.prepare (rate, 2048);
+                expect (host.transport.open (0, true).isEmpty() && source.transport.open (0, true).isEmpty());
+                host.start (r, { { 2, 22, { source.address() } } });
+                source.transport.configureV2 (2, r, { { 1, 22, { host.address() } } }, source.trace->callbacks());
+                source.transport.startGuest (r.session, { host.address() }, { "guest", "0.17.0", 0, 0, rate, wire });
+                expect (until ([&] { return host.transport.getRawPeer (2).support == RawStatus::available; }));
+                host.transport.requestPartnerRaw (2);
+                expect (until ([&] { return host.transport.getRawPeer (2).status == RawStatus::approved && source.audio.rawTicket(); }));
+                std::array<float, 2048> l {}, rr {};
+                l.fill (0.125f); rr.fill (-0.0625f);
+                for (int n : { 32, 64, 120, 128, 256, 512, 1024, 2048, 17, 119, 121, 257 })
+                    source.audio.pushLocal (l.data(), rr.data(), n, { source.audio.rawTicket(), rr.data(), l.data() });
+                const auto count = (size_t) (std::ceil (4698.0 * wire / rate) / 120);
+                expect (until ([&] { return host.trace->rawSize >= count && host.trace->size >= count; }));
+                bool paired = host.trace->rawSize == count && host.trace->size == count;
+                for (size_t i = 0; paired && i < count; ++i)
+                {
+                    const auto& h = host.trace->rawRecords[i].h;
+                    const auto& regular = host.trace->records[i].h;
+                    paired = h.seq == i && regular.seq == h.seq && regular.streamEpoch == h.streamEpoch
+                        && regular.firstFrame == h.firstFrame && h.firstFrame == i * 120 && host.trace->paired (i);
+                }
+                expect (paired, "device " + juce::String (rate) + " room " + juce::String (wire));
+            }
+
+        beginTest ("a single oversized native burst drops oldest raw separately and leaves the ordinary queue at 64");
+        {
+            Node host (1), b (2);
+            expect (host.transport.open (0, true).isEmpty() && b.transport.open (0, true).isEmpty());
+            const auto r = room ({ 1, 2 });
+            host.start (r, { { 2, 22, { b.address() } } }); b.start (r, { { 1, 22, { host.address() } } });
+            expect (until ([&] { return b.transport.getRawPeer (1).support == RawStatus::available; }));
+            b.transport.requestPartnerRaw (1);
+            expect (until ([&] { return b.transport.getRawPeer (1).status == RawStatus::approved && host.audio.rawTicket(); }));
+            std::vector<float> left (66 * 120, 1.0f / 16), right (left.size(), -1.0f / 32);
+            host.audio.pushLocal (left.data(), right.data(), (int) left.size(), { host.audio.rawTicket(), right.data(), left.data() });
+            expect (until ([&] { return host.transport.getRawStats().sent == 64 && b.trace->rawSize && b.trace->size; }));
+            expect (host.transport.getStats (2).droppedAudio == 2 && host.transport.getRawStats().droppedOutput == 2);
+            if (b.trace->size && b.trace->rawSize)
+                expect (b.trace->records[0].h.seq == 2 && b.trace->rawRecords[0].h.seq == 2);
+        }
+
         beginTest ("three loopback natives receive each origin, never self; bye and seat reuse keep the other link alive");
         {
             Node host (1), b (2), d (3);
@@ -311,7 +456,12 @@ public:
             expectEquals (web->trace->origins[1].load() + web->trace->origins[2].load(), 0u);
             web->holdAck = false;
             expect (until ([&] { return host.transport.getStats (3).v2; }));
+            const auto recording = b.transport.requestPartnerRaw (1);
+            expect (until ([&] { return b.transport.getRawPeer (1).status == RawStatus::approved; }));
             pump ({ &host, &b });
+            expect (until ([&] { return b.trace->rawSize > 0; }));
+            b.transport.stopPartnerRaw (1, recording);
+            expect (host.transport.getRawPeer (3).support == RawStatus::web && ! web->trace->errors);
             expect (until ([&] { return web->trace->origins[1] >= 30 && web->trace->origins[2] >= 30; }));
             const auto* source = host.trace->find (2, 50); const auto* down = web->trace->find (2, 50);
             expect (source != nullptr && down != nullptr);
@@ -396,6 +546,64 @@ public:
             host.transport.stop(); web.reset();
         }
 
+        beginTest ("bound native link rejects stale raw control and stale audio before the local sink");
+        {
+            Node host (1); expect (host.transport.open (0, true).isEmpty());
+            Raw guest, stranger;
+            const auto r = room ({ 1, 2 }); const auto port = host.transport.getLocalPort();
+            host.start (r, { { 2, 22, { { "127.0.0.1", guest.port } } } });
+            std::array<uint8_t, 128> info {};
+            Header hello; hello.kind = Kind::hello; hello.session = r.session; hello.sender = 2;
+            hello.payloadBytes = (uint16_t) writePeerInfo (info.data(), { "sender", "0.17.0" });
+            guest.send (port, hello, info.data());
+            c::HeaderV2 h;
+            expect (guest.v2 (c::Kind::offer, h));
+            auto offerAck = control (c::Kind::offerAck, r, 2); offerAck.seq = h.seq; offerAck.payloadBytes = 16;
+            writeOfferV2 (info.data(), info.size(), { 31, 48000, 1, 22 }); guest.send (port, offerAck, info.data());
+            expect (guest.v2 (c::Kind::roster, h));
+            auto ack = control (c::Kind::rosterAck, r, 2); ack.seq = h.seq;
+            guest.send (port, ack);
+            expect (guest.v2 (c::Kind::rawControl, h));
+            auto ctrl = control (c::Kind::rawControl, r, 2); ctrl.payloadBytes = 32;
+            c::RawControl m { c::RawCommand::supports, c::rawFeatures, {}, 1, 2, 1, 0, 0, 22 };
+            writeRawControl (info.data(), info.size(), m); guest.send (port, ctrl, info.data());
+            expect (until ([&] { return host.transport.getRawPeer (2).support == RawStatus::available; }));
+            const auto id = host.transport.requestPartnerRaw (2);
+            expect (guest.v2 (c::Kind::rawControl, h));
+            m = { c::RawCommand::started, 0, {}, 1, 2, 1, id, 0, 21 };
+            writeRawControl (info.data(), info.size(), m); guest.send (port, ctrl, info.data());
+            ++m.connectionGeneration; writeRawControl (info.data(), info.size(), m);
+            auto old = ctrl; --old.session; guest.send (port, old, info.data());
+            stranger.send (port, ctrl, info.data());
+            // A retransmitted start proves that no preceding ACK was accepted.
+            expect (guest.v2 (c::Kind::rawControl, h) && guest.data[49] == (uint8_t) c::RawCommand::start);
+            guest.send (port, ctrl, info.data());
+            expect (until ([&] { return host.transport.getRawPeer (2).status == RawStatus::approved; }));
+            const auto pcm = samples (2);
+            std::array<uint8_t, c::rawAudioBytes> bytes;
+            auto audio = audioHeader (r, 2, 1); audio.kind = c::Kind::rawAudio; audio.payloadBytes = c::rawAudioBytes;
+            const auto put = [&] (uint64_t number)
+            {
+                c::RawAudioView v; v.keys[0] = { 1, number }; v.pcm = pcm.data();
+                return writeRawAudio (bytes.data(), bytes.size(), v);
+            };
+            expect (put (id + 1) == 744); guest.send (port, audio, bytes.data());
+            expect (put (id) == 744);
+            old = audio; --old.session; guest.send (port, old, bytes.data());
+            old = audio; ++old.streamEpoch; guest.send (port, old, bytes.data());
+            old = audio; ++old.rosterRevision; guest.send (port, old, bytes.data());
+            stranger.send (port, audio, bytes.data());
+            audio.seq = 2; audio.firstFrame = 240;
+            guest.send (port, audio, bytes.data()); guest.send (port, audio, bytes.data());
+            expect (until ([&] { return host.trace->rawSize > 0; }));
+            host.transport.stopPartnerRaw (2, id);
+            expect (until ([&] { return host.transport.getRawPeer (2).status == RawStatus::stopped; }));
+            audio.seq = 3; audio.firstFrame = 360; guest.send (port, audio, bytes.data());
+            guest.send (port, audioHeader (r, 2, 4), pcm.data());
+            expect (until ([&] { return host.trace->size == 1; }));
+            expect (host.trace->rawSize == 1 && host.trace->rawRecords[0].h.seq == 2 && ! host.trace->errors);
+        }
+
         beginTest ("native handshake retries, address/origin/revision validation, restart ACK and independent disconnect");
         {
             Node host (1), b (2);
@@ -434,9 +642,22 @@ public:
             c::HeaderV2 rosterHeader; expect (raw.v2 (c::Kind::roster, rosterHeader));
             expect (raw.v2 (c::Kind::roster, repeated));
             expect (repeated.seq == rosterHeader.seq && repeated.rosterRevision == rosterHeader.rosterRevision);
+            expect (raw.queries == 0 && raw.rawAudio == 0);
             auto rosterAck = control (c::Kind::rosterAck, r, 3); rosterAck.seq = rosterHeader.seq;
             raw.send (host.transport.getLocalPort(), rosterAck);
             expect (until ([&] { return host.transport.getStats (3).v2 && host.transport.getStats (2).v2; }));
+            // Participant 3 only implements the old v2 kinds. It ignores raw queries.
+            expect (until ([&]
+            {
+                while (raw.receive() > 0) {}
+                return host.transport.getRawPeer (3).support == RawStatus::noResponse
+                    && b.transport.getRawPeer (3).support == RawStatus::noResponse;
+            }));
+            expect (host.transport.getRawPeer (2).support == RawStatus::available && host.transport.getStats (3).v2);
+            const auto probes = raw.queries;
+            expect (probes >= 5 && probes <= 10 && raw.rawAudio == 0);
+            host.push();
+            expect (raw.v2 (c::Kind::audio, repeated) && raw.queries == probes);
             auto pcm = samples (3); auto sound = audioHeader (r, 3, 60);
             // A participant cannot claim another origin or use a new source port.
             auto forged = sound; forged.origin = 2; raw.send (host.transport.getLocalPort(), forged, pcm.data());

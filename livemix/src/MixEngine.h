@@ -361,7 +361,7 @@ private:
     LoudnessMeter loudness;   // the master output, K-weighted: what the LUFS window shows
 
     juce::AudioBuffer<float> chBuf, preBuf, masterBus, monitorStage;
-    juce::AudioBuffer<float> studioPlayback, studioSend;
+    juce::AudioBuffer<float> studioPlayback, studioSend, partnerRawSend;
     std::array<juce::AudioBuffer<float>, (size_t) maxFx> fxBus;
 
     std::atomic<double> sampleRate { 48000.0 };

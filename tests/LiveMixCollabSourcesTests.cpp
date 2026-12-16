@@ -486,10 +486,13 @@ public:
     LiveMixCollabSourcesRealtimeTests() : UnitTest ("LiveMix Collab sources realtime callbacks", "LiveMix") {}
     void runTest() override
     {
-        beginTest ("receiveV2/renderSources/renderMonitor run while the lifecycle lock is held elsewhere");
+        beginTest ("receiveV2/renderSources/renderMonitor and paired pushLocal run while the lifecycle lock is held elsewhere");
         const auto mappingBase = "Local\\LiveMix.R4.rt." + juce::Uuid().toString();
         CollabAudio audio (mappingBase + ".Peer", mappingBase + ".Peer2");
         audio.prepare (48000, 120); audio.applyRoster (room(), 1); audio.setObsEnabled (true);
+        CollabTransport transport;
+        audio.attach (transport);
+        audio.setRawRequests (c::RawKeys {{ { 2, 57 }, {} }});
         std::array<float, 120> left {}, right {};
         float* outputs[] { left.data(), right.data() };
         bool played = false;
@@ -511,6 +514,7 @@ public:
                     receive (audio, sourcePacket (2, false, n)); receive (audio, sourcePacket (3, true, n, 0.5f));
                     const auto sources = audio.renderSources (120);
                     left.fill (0); right.fill (0); audio.renderMonitor (sources, outputs, 2, 0);
+                    audio.pushLocal (left.data(), right.data(), 64, { audio.rawTicket(), right.data(), left.data() });
                 }
 #if defined (_DEBUG)
                 countAllocations = false; allocations = allocationCalls;
@@ -526,6 +530,9 @@ public:
 #endif
         expect (played); expectEquals (audio.getStats (0).received, uint64_t (1600));
         expectEquals (audio.getStats (1).received, uint64_t (1600));
+        int pairs = 0;
+        audio.drainPaired ([&] (const auto&, auto, const auto& v) { if (v.pcm) ++pairs; });
+        expectEquals (pairs, 1600 * 64 / 120);
     }
 };
 

@@ -71,10 +71,13 @@ public:
         std::deque<Packet> ab, ba;
         uint64_t block = 0, sentA = 0, sentB = 0;
         bool minus = true, clockA = true, clockB = true;
+        int silentRawPackets = 0;
         auto queue = [&] (CollabAudio& audio, std::deque<Packet>& packets, uint32_t sender, uint64_t& next, bool& clock, bool checkMinus, bool silent)
         {
-            audio.drain ([&] (const Header& header, const uint8_t* payload)
+            audio.drainPaired ([&] (const Header& header, const uint8_t* payload, const collab::contracts::RawAudioView& raw)
             {
+                if (silent && raw.pcm && std::all_of (raw.pcm, raw.pcm + audioBytes, [] (auto v) { return v == 0; }))
+                    ++silentRawPackets;
                 clock = clock && header.firstFrame == next; next += 120;
                 Packet p; p.header = header; p.header.sender = sender;
                 std::copy_n (payload, audioBytes, p.payload.data()); p.arrival = (block + 2) * 2500000ULL;
@@ -149,10 +152,13 @@ public:
         expectEquals (outB.getMagnitude (0, 0, 120), 0.0f);
 
         beginTest ("busy graph still plays remote and sends local silence with uninterrupted packet clock");
+        b.getCollab().setRawRequests (collab::contracts::RawKeys {{ { 1, 57 }, {} }});
         {
             const juce::ScopedLock held (CollabEngineTestAccess::graphLock (b));
             std::thread audio ([&] { for (int n = 0; n < 10; ++n) render (true); }); audio.join();
         }
+        expectEquals (silentRawPackets, 10);
+        b.getCollab().setRawRequests ({});
         expect (minus && clockA && clockB);
         expectWithinAbsoluteError (outB.getSample (2, 119), 0.25f, 1.0e-5f);
         expectEquals (local.last (0), 0.0f);

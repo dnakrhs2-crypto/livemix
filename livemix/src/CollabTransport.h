@@ -1,6 +1,7 @@
 #pragma once
 #include "CollabProtocol.h"
 #include "CollabRoster.h"
+#include "CollabRawControl.h"
 #include <functional>
 #include <memory>
 #include <vector>
@@ -77,6 +78,8 @@ public:
         // An asynchronous onRoster consumer supplies this nonblocking publication check.
         // Without it, onRoster completes installation before returning.
         std::function<bool(const RosterSnapshot&)> isRosterInstalled;
+        // Only the locally authorized key reaches this sink. The PCM is borrowed.
+        std::function<void(const contracts::HeaderV2&, const contracts::RawAudioView&, uint64_t)> onRawAudio;
     };
     void configureV2 (contracts::ParticipantId self, const RosterSnapshot&,
                       const std::vector<V2Peer>&, V2Callbacks); // before startHost/startGuest
@@ -92,6 +95,14 @@ public:
     };
     void setWebLink (contracts::ParticipantId webId, contracts::ConnectionGeneration, WebLinkSend);
     Stats getStats (contracts::ParticipantId linkedPeer) const;
+    struct RawStats
+    {
+        uint64_t sent = 0, received = 0, delivered = 0, relayed = 0, droppedInput = 0, droppedOutput = 0;
+    };
+    RawStats getRawStats() const noexcept;
+    RawPeerState getRawPeer (uint32_t source) const;
+    uint64_t requestPartnerRaw (uint32_t source);
+    void stopPartnerRaw (uint32_t source, uint64_t handle);
 
 private:
     struct Impl;

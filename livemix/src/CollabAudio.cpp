@@ -113,6 +113,7 @@ void CollabAudio::detach()
 void CollabAudio::transportStopped() noexcept
 {
     transport = nullptr; attached.store (false); connected.store (false);
+    setRawRequests ({});
 }
 void CollabAudio::startSession()
 {
@@ -226,8 +227,12 @@ void CollabAudio::applyRoster (const RosterSnapshot& roster, c::ParticipantId se
 }
 void CollabAudio::pushLocal (const float* l, const float* r, int n) noexcept
 {
+    pushLocal (l, r, n, { rawTicket(), nullptr, nullptr });
+}
+void CollabAudio::pushLocal (const float* l, const float* r, int n, CollabSender::RawInput raw) noexcept
+{
     const Access access (*this);
-    if (access.active && attached.load()) sender.push (l, r, n);
+    if (access.active && attached.load()) sender.push (l, r, n, raw);
 }
 bool CollabAudio::hasInstalledRoster (uint64_t session, c::Revision revision) const noexcept
 {
@@ -265,6 +270,16 @@ void CollabAudio::drain (const CollabSender::Sink& sink)
 {
     const Access access (*this);
     if (access.active) sender.drain (sink);
+}
+void CollabAudio::drainPaired (const CollabSender::PairedSink& sink)
+{
+    const Access access (*this);
+    if (access.active) sender.drainPaired (sink);
+}
+void CollabAudio::setRawRequests (const contracts::RawKeys& keys) noexcept
+{
+    const Access access (*this);
+    if (access.active) sender.setRawRequests (keys);
 }
 
 contracts::RenderedSources CollabAudio::renderSources (int frames) noexcept

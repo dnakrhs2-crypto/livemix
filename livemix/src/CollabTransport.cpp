@@ -160,6 +160,10 @@ struct CollabTransport::Impl
         c::ConnectionGeneration generation = 0;
     };
     InputQueue<Datagram, 128> udpInput, webInput;
+    InputQueue<Datagram, 64> rawInput;
+    std::atomic<uint64_t> rawSent { 0 }, rawReceived { 0 }, rawDelivered { 0 }, rawRelayed { 0 };
+    std::atomic<uint64_t> rawInputDrops { 0 }, rawOutputDrops { 0 };
+    CollabRawControl::Peers publishedRaw {}; // under control
     std::atomic<bool> useV2 { false };
     std::atomic<c::ConnectionGeneration> webGeneration { 0 };
     std::atomic<unsigned> webReaders { 0 };
@@ -167,6 +171,13 @@ struct CollabTransport::Impl
     std::atomic<bool> commandsPending { false };
     // All fields below, including output rings, are owned by the single sender.
     // Lifecycle changes are commands, not locks around packet validation/relay.
+    struct QueuedRaw
+    {
+        c::HeaderV2 header;
+        c::RawKeys keys {};
+        std::array<uint8_t, c::stereoPcm24Bytes> pcm {};
+        c::ConnectionGeneration generation = 0;
+    };
     struct Link
     {
         c::ParticipantId id = 0;
@@ -186,6 +197,8 @@ struct CollabTransport::Impl
         RosterSnapshot acknowledged, pendingRoster;
         std::array<Datagram, 64> output {};
         size_t outputRead = 0, outputCount = 0;
+        std::array<QueuedRaw, 64> rawOutput {};
+        size_t rawRead = 0, rawCount = 0;
         WebLinkSend webSend;
     };
     std::array<Link, 3> links; // two native sockets and one optional web link
@@ -207,7 +220,9 @@ struct CollabTransport::Impl
     uint32_t restartSeq = 0;
     uint64_t lastRestart = 0;
     bool sourceRestart = false;
-    CollabSender::Sink localSink;
+    CollabSender::PairedSink localSink;
+    CollabRawControl raw { [this] (uint32_t id, const c::RawControl& m) { sendRawControl (id, m); } };
+    CollabRawControl::Peers previousRaw {};
 
     void post (std::function<void()> command)
     {
@@ -264,6 +279,7 @@ struct CollabTransport::Impl
             if (l.enabled && std::none_of (peers.begin(), peers.end(), [&] (const auto& p)
                 { return p.participantId == l.id && p.generation == l.generation; }))
             {
+                disconnectRaw (l);
                 l.enabled = false; l.outputCount = 0; linkState (l, State::peerLeft);
             }
         }
@@ -310,7 +326,8 @@ struct CollabTransport::Impl
         else if (l.bound)
             ok = sendto (socket, (const char*) d.data.data(), (int) d.bytes, 0,
                          (const sockaddr*) &l.address, sizeof (l.address)) == (int) d.bytes;
-        if (ok) { ++sent; ++linkSent[indexOf (l)]; }
+        if (ok && d.data[5] != (uint8_t) c::Kind::rawControl && d.data[5] != (uint8_t) c::Kind::rawAudio)
+        { ++sent; ++linkSent[indexOf (l)]; }
         return ok;
     }
     void sendV2Control (Link& l, const c::HeaderV2& h, const uint8_t* payload = nullptr)
@@ -352,6 +369,7 @@ struct CollabTransport::Impl
         sendV2Control (l, ack);
         l.acknowledged = l.pendingRoster; l.rosterAckPending = false;
         l.txV2 = l.rxV2 = true; publishLink (l); linkState (l, State::connected);
+        if (rawReady (l)) raw.acknowledge (l.id, l.generation);
     }
     void sendRoster (Link& l, uint64_t now)
     {
@@ -424,6 +442,123 @@ struct CollabTransport::Impl
             }
         }
     }
+    bool rawReady (const Link& l) const noexcept
+    {
+        return l.enabled && ! l.web && l.bound && l.offerAccepted && l.txV2 && l.rxV2 && rosterInstalled
+            && ! l.rosterAckPending && l.acknowledged.revision == roster.revision && l.state == State::connected;
+    }
+    void clearRawQueue (Link& l)
+    {
+        if (l.rawCount) rawOutputDrops += l.rawCount;
+        l.rawRead = l.rawCount = 0;
+    }
+    void disconnectRaw (Link& l)
+    {
+        clearRawQueue (l);
+        raw.disconnect (l.id);
+    }
+    void publishRaw()
+    {
+        const auto peers = raw.peers();
+        if (peers == previousRaw) return;
+        previousRaw = peers;
+        const juce::ScopedLock lock (control);
+        publishedRaw = peers;
+    }
+    void sendRawControl (uint32_t id, const c::RawControl& m)
+    {
+        auto* l = linkFor (id);
+        if (! l || ! rawReady (*l) || m.connectionGeneration != l->generation) return;
+        std::array<uint8_t, c::rawControlBytes> bytes;
+        auto h = controlHeader (c::Kind::rawControl);
+        h.payloadBytes = (uint16_t) writeRawControl (bytes.data(), bytes.size(), m);
+        if (h.payloadBytes) sendV2Control (*l, h, bytes.data());
+    }
+    // Guests upload a single copy to the host. Downlinks always name just their recipient.
+    c::RawKeys rawDestinations (const Link& l, const c::HeaderV2& h, const c::RawKeys& keys) const noexcept
+    {
+        if (! rawReady (l) || ! canSend (l, h) || h.rosterRevision != roster.revision) return {};
+        if (! starHost && (l.id != c::hostParticipant || h.origin != selfId || restartEpoch)) return {};
+        const auto now = nowNs() / 1000000;
+        c::RawKeys result {};
+        size_t count = 0;
+        for (auto key : keys)
+            if (key.requesterId && (! starHost || key.requesterId == l.id)
+                && raw.authorized (h.origin, h.streamEpoch, key, now)) result[count++] = key;
+        return result;
+    }
+    void queueRaw (uint32_t destination, c::HeaderV2 h, const c::RawAudioView& view)
+    {
+        auto* l = linkFor (destination);
+        if (! l) return;
+        const auto keys = rawDestinations (*l, h, view.keys);
+        if (! keys[0].requestId) return;
+        if (l->rawCount == l->rawOutput.size())
+        {
+            l->rawRead = (l->rawRead + 1) % l->rawOutput.size();
+            --l->rawCount; ++rawOutputDrops;
+        }
+        auto& d = l->rawOutput[(l->rawRead + l->rawCount) % l->rawOutput.size()];
+        h.linkSender = selfId;
+        d.header = h; d.keys = keys; d.generation = l->generation;
+        std::copy_n (view.pcm, d.pcm.size(), d.pcm.data());
+        ++l->rawCount;
+    }
+    void flushRaw()
+    {
+        for (auto& l : links)
+        {
+            while (l.rawCount && ! l.outputCount)
+            {
+                const auto& item = l.rawOutput[l.rawRead];
+                // A cancelled co-subscriber must neither receive nor cost the other a packet.
+                const auto keys = rawDestinations (l, item.header, item.keys);
+                if (item.generation == l.generation && keys[0].requestId)
+                {
+                    Datagram d;
+                    std::array<uint8_t, c::rawAudioBytes> bytes;
+                    if (writeRawAudio (bytes.data(), bytes.size(), { keys, item.pcm.data() }))
+                        d.bytes = writePacketV2 (d.data.data(), d.data.size(), item.header, bytes.data());
+                    if (! d.bytes) ++rawOutputDrops;
+                    else
+                    {
+                        if (! sendBytes (l, d, true)) break;
+                        ++rawSent;
+                        if (item.header.origin != selfId) ++rawRelayed;
+                    }
+                }
+                else ++rawOutputDrops;
+                l.rawRead = (l.rawRead + 1) % l.rawOutput.size(); --l.rawCount;
+            }
+        }
+    }
+    void receiveRaw (Link& l, const c::HeaderV2& h, const uint8_t* payload, uint64_t arrival)
+    {
+        const auto now = nowNs() / 1000000;
+        if (h.kind == c::Kind::rawControl)
+        {
+            c::RawControl m;
+            if (readRawControl (payload, h.payloadBytes, m)) raw.receive (l.id, m, now);
+            return;
+        }
+        c::RawAudioView v;
+        if (! currentAudio (h) || ! readRawAudio (payload, h.payloadBytes, v)) return;
+        if (! starHost && (v.keys[0].requesterId != selfId || v.keys[1].requesterId)) return;
+        bool accepted = false;
+        for (auto key : v.keys)
+        {
+            if (! key.requesterId || ! raw.acceptFrame (h.origin, h.streamEpoch, key, h.firstFrame, now)) continue;
+            if (key.requesterId == selfId)
+            {
+                ++rawDelivered;
+                if (callbacks.onRawAudio) callbacks.onRawAudio (h, { { key }, v.pcm }, arrival);
+            }
+            else if (starHost) queueRaw (key.requesterId, h, { { key }, v.pcm });
+            accepted = true;
+        }
+        if (accepted) ++rawReceived;
+    }
+
     void deliver (const c::HeaderV2& h, const uint8_t* payload, uint64_t arrival, const Header* v1 = nullptr)
     {
         if (callbacks.onAudio) callbacks.onAudio (h, payload, arrival);
@@ -435,6 +570,8 @@ struct CollabTransport::Impl
     }
     void notifyRoster()
     {
+        raw.install (roster, selfId);
+        for (auto& l : links) clearRawQueue (l);
         if (const auto* mine = findMember (roster, selfId)) v2OutputLatencyMs.store (mine->outputLatencyUs / 1000.0);
         if (callbacks.onRoster) callbacks.onRoster (roster);
     }
@@ -446,6 +583,7 @@ struct CollabTransport::Impl
         {
             if (l.enabled && findMember (roster, l.id) == nullptr)
             {
+                disconnectRaw (l);
                 l.enabled = false; l.outputCount = 0;
                 if (l.web) webGeneration.store (0);
                 linkState (l, State::peerLeft);
@@ -461,6 +599,7 @@ struct CollabTransport::Impl
     }
     void leaveLink (Link& l, State why)
     {
+        disconnectRaw (l);
         l.enabled = false; l.outputCount = 0;
         if (l.web) webGeneration.store (0);
         linkState (l, why);
@@ -547,6 +686,12 @@ struct CollabTransport::Impl
         if ((fromWeb && (! starHost || d.generation != l.generation || d.generation == 0))
             || (! fromWeb && (! l.bound || ! sameAddress (l.address, d.address)))
             || h.linkSender != l.id || (starHost && h.origin != l.id)) return;
+        if (h.kind == c::Kind::rawControl || h.kind == c::Kind::rawAudio)
+        {
+            if (! fromWeb && rawReady (l) && h.rosterRevision == roster.revision)
+                receiveRaw (l, h, payload, d.arrival);
+            return;
+        }
         if (h.kind == c::Kind::audio)
         {
             if (! l.rxV2 || ! currentAudio (h) || (fromWeb && h.flags != c::Flags::monoPcm16)) return;
@@ -611,6 +756,7 @@ struct CollabTransport::Impl
         {
             if (! starHost || ! l.offerAccepted || h.rosterRevision != l.pendingRoster.revision || h.seq != l.rosterSeq) return;
             l.acknowledged = l.pendingRoster; l.txV2 = l.rxV2 = true; publishLink (l); linkState (l, State::connected);
+            if (rawReady (l)) raw.acknowledge (l.id, l.generation);
         }
         else if (h.kind == c::Kind::streamRestart)
         {
@@ -670,7 +816,7 @@ struct CollabTransport::Impl
         }
         sourceRestart = false;
     }
-    void sendLocal (const Header& source, const uint8_t* payload)
+    void sendLocal (const Header& source, const uint8_t* payload, const c::RawAudioView& recording)
     {
         if (localFrameSeen && source.firstFrame < lastLocalFrame) { sourceRestart = true; localBasePending = true; }
         lastLocalFrame = source.firstFrame; localFrameSeen = true;
@@ -690,6 +836,16 @@ struct CollabTransport::Impl
                 auto old = source; old.session = roster.session; old.sender = selfId; old.seq = h.seq;
                 send (old, payload, l.address); ++linkSent[indexOf (l)];
             }
+        }
+        if (recording.pcm)
+        {
+            h.kind = c::Kind::rawAudio; h.payloadBytes = c::rawAudioBytes;
+            if (starHost)
+            {
+                for (auto key : recording.keys)
+                    if (key.requesterId) queueRaw (key.requesterId, h, { { key }, recording.pcm });
+            }
+            else queueRaw (c::hostParticipant, h, recording);
         }
     }
     void starTick()
@@ -748,11 +904,25 @@ struct CollabTransport::Impl
             if (d.bytes >= 5 && d.data[4] == 1) receiveV1 (d); else receiveV2 (d, false);
         }
         for (size_t n = 0; n < 128 && webInput.pop (d); ++n) receiveV2 (d, true);
-        if (access.audio != nullptr) access.audio->drain (localSink); // one drain, then fan out
+        const auto ms = nowNs() / 1000000;
+        raw.tick (ms);
+        publishRaw();
+        if (access.audio != nullptr)
+        {
+            access.audio->setRawRequests (restartEpoch ? c::RawKeys {} : raw.outgoing (ms));
+            access.audio->drainPaired (localSink);
+        }
         flushAudio (nowNs());
+        // A pending Studio stop or link change takes priority over buffered raw audio.
+        for (size_t n = 0; n < 64 && ! commandsPending.load() && rawInput.pop (d); ++n) receiveV2 (d, false);
+        flushRaw();
     }
     void stopStar()
     {
+        raw.close();
+        const AudioAccess access (*this);
+        if (access.audio) access.audio->setRawRequests ({});
+        for (auto& l : links) clearRawQueue (l);
         for (auto& l : links)
             if (l.enabled && (l.bound || l.web))
                 for (int n = 0; n < 3; ++n)
@@ -856,7 +1026,12 @@ struct CollabTransport::Impl
                 {
                     Datagram d; d.bytes = (size_t) bytes; d.address = from; d.arrival = nowNs();
                     std::copy_n (data.data(), d.bytes, d.data.data());
-                    udpInput.push (d); SetEvent (wake);
+                    if (bytes >= 6 && data[4] == c::packetVersion && data[5] == (uint8_t) c::Kind::rawAudio)
+                    {
+                        if (! rawInput.push (d)) ++rawInputDrops;
+                    }
+                    else udpInput.push (d);
+                    SetEvent (wake);
                 }
                 continue;
             }
@@ -1216,6 +1391,30 @@ double CollabTransport::estimatedOneWayMs() const
     return impl->peer.inputLatencyMs + packetDurationMs (wireRate) * 0.5 + impl->rttMs * 0.5
         + target + senderAsrc + 16000.0 / wireRate + impl->me.outputLatencyMs;
 }
+CollabTransport::RawStats CollabTransport::getRawStats() const noexcept
+{
+    const auto& i = *impl;
+    return { i.rawSent.load(), i.rawReceived.load(), i.rawDelivered.load(), i.rawRelayed.load(),
+             i.rawInputDrops.load(), i.rawOutputDrops.load() };
+}
+RawPeerState CollabTransport::getRawPeer (uint32_t source) const
+{
+    const juce::ScopedLock lock (impl->control);
+    for (const auto& peer : impl->publishedRaw) if (peer.participantId == source) return peer;
+    return {};
+}
+uint64_t CollabTransport::requestPartnerRaw (uint32_t source)
+{
+    if (! source || ! impl->useV2.load()) return 0;
+    const auto handle = impl->raw.issueId();
+    impl->post ([i = impl.get(), source, handle] { i->raw.request (source, handle, nowNs() / 1000000); });
+    return handle;
+}
+void CollabTransport::stopPartnerRaw (uint32_t source, uint64_t handle)
+{
+    if (handle && impl->useV2.load())
+        impl->post ([i = impl.get(), source, handle] { i->raw.stop (source, handle, nowNs() / 1000000); });
+}
 void CollabTransport::stop()
 {
     auto& i = *impl;
@@ -1236,7 +1435,12 @@ void CollabTransport::stop()
     i.peer = {}; i.peerSender = 0; i.candidates.clear();
     i.punchTargets.clear(); i.punchUntil = i.lastPunch = 0; i.stunQueries.clear();
     i.useV2.store (false); i.webGeneration.store (0); i.commands.clear(); i.commandsPending.store (false);
-    i.udpInput.reset(); i.webInput.reset(); i.links = {}; i.publishedLinks = {}; i.publishedIds = {};
+    i.udpInput.reset(); i.webInput.reset(); i.rawInput.reset();
+    for (auto& link : i.links) link = Impl::Link {};
+    i.publishedLinks = {}; i.publishedIds = {};
+    i.previousRaw = {}; i.publishedRaw = {};
+    i.rawSent = 0; i.rawReceived = 0; i.rawDelivered = 0; i.rawRelayed = 0;
+    i.rawInputDrops = 0; i.rawOutputDrops = 0;
     i.callbacks = {}; i.localSink = {}; i.roster = {}; i.selfId = 0;
     i.starStarted = i.starHost = i.rosterInstalled = false; i.controlSeq = 0;
     i.localBase = i.lastLocalFrame = 0; i.localBasePending = true; i.localFrameSeen = i.sourceRestart = false;
@@ -1263,8 +1467,9 @@ void CollabTransport::configureV2 (c::ParticipantId self, const RosterSnapshot& 
     impl->post ([i = impl.get(), self, roster, peers, callbacks = std::move (callbacks)] () mutable
     {
         i->selfId = self; i->roster = roster; i->starHost = self == c::hostParticipant;
+        i->raw.install (roster, self);
         i->localEpoch = findMember (roster, self)->streamEpoch; i->callbacks = std::move (callbacks);
-        i->localSink = [i] (const Header& h, const uint8_t* p) { i->sendLocal (h, p); };
+        i->localSink = [i] (const Header& h, const uint8_t* p, const c::RawAudioView& v) { i->sendLocal (h, p, v); };
         i->setPeers (peers);
     });
     impl->useV2.store (true); SetEvent (impl->wake);
@@ -1285,7 +1490,7 @@ void CollabTransport::receiveWebPacket (const c::HeaderV2& h, const uint8_t* pay
         ~Access() { readers.fetch_sub (1); }
         std::atomic<unsigned>& readers;
     } access (impl->webReaders);
-    if (! impl->useV2.load()) return;
+    if (! impl->useV2.load() || h.kind == c::Kind::rawControl || h.kind == c::Kind::rawAudio) return;
     Impl::Datagram d; d.generation = impl->webGeneration.load(); d.arrival = arrivalNs;
     if (d.generation == 0) return;
     d.bytes = writePacketV2 (d.data.data(), d.data.size(), h, payload);

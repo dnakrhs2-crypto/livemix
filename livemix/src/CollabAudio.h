@@ -19,6 +19,8 @@ public:
     void attach (CollabTransport&); // lifecycle thread; transport and audio detach each other on destruction
     void detach();
     void pushLocal (const float* left, const float* right, int frames) noexcept;
+    void pushLocal (const float*, const float*, int frames, CollabSender::RawInput) noexcept;
+    uint64_t rawTicket() const noexcept { return sender.rawTicket(); }
     void pushLocalSilence (int frames) noexcept { pushLocal (nullptr, nullptr, frames); }
     // Legacy wrapper: outputs/first are already routed by the caller, as in MixEngine::finishOutput.
     void renderRemote (float* const* outputs, int numOutputs, int masterFirst, int frames) noexcept;
@@ -74,6 +76,8 @@ public:
     void applyRoster (const RosterSnapshot&, contracts::ParticipantId selfId); // control thread; already validated by R3
     bool hasInstalledRoster (uint64_t session, contracts::Revision) const noexcept;
     void drain (const CollabSender::Sink&);
+    void drainPaired (const CollabSender::PairedSink&);
+    void setRawRequests (const contracts::RawKeys&) noexcept; // sender worker, between drains
     void setConnected (bool value) noexcept;
     void* getSendEvent() const noexcept { return sender.getEvent(); }
 

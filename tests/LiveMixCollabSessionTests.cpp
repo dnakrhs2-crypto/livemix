@@ -1507,6 +1507,8 @@ public:
             expectEquals ((int) snapshot.personCount, 2);
             expectEquals (snapshot.people[1].slot, 1); expectEquals (snapshot.people[1].nickname, juce::String ("Guest"));
             expectEquals (snapshot.people[1].monitorVolume, 0.3f);
+            const auto legacy = host.session->getStudioPeers();
+            expect (legacy.size() == 1 && legacy.front().support == RawStatus::legacy && ! host.session->requestPartnerRaw (2));
             host.session->setPersonMonitorVolume (2, 0.6f);
             expect (until ([&] { return host.session->getSnapshot().people[1].monitorVolume == 0.6f; }));
             expectEquals (host.settings.getCollabPersonVolume ("Guest"), 0.6f);
@@ -1552,6 +1554,21 @@ public:
                 host.engine.renderBlock (nullptr, 0, monitor.getArrayOfWritePointers(), 2, 120);
             }
             expectWithinAbsoluteError (monitor.getSample (0, 119), 0.1375f, 0.00001f);
+            const auto partners = host.session->getStudioPeers();
+            expect (partners.size() == 2 && partners[0].participantId == 2 && partners[1].participantId == 3
+                    && partners[1].nickname == "Second" && partners[1].kind == c::ParticipantKind::native && partners[1].connected);
+            expect (host.engine.readCollabMeter (0).left > 0 && host.engine.readCollabMeter (1).right > 0);
+            expect (until ([&]
+            {
+                const auto peers = first.session->getStudioPeers();
+                return peers.size() == 2 && peers[1].support == RawStatus::available;
+            }));
+            const auto handle = first.session->requestPartnerRaw (3);
+            expect (handle && until ([&] { return first.session->getPartnerRawState (3, handle).status == RawStatus::approved; }));
+            first.session->stopPartnerRaw (3, handle);
+            expect (first.session->getPartnerRawState (3, handle).status == RawStatus::stopped);
+            const auto nextHandle = first.session->requestPartnerRaw (3);
+            expect (nextHandle > handle && until ([&] { return first.session->getPartnerRawState (3, nextHandle).status == RawStatus::approved; }));
             host.engine.getRecorder().finish();
             auto files = takes.findChildFiles (juce::File::findFiles, true, "*.wav");
             expect (std::any_of (files.begin(), files.end(), [] (const auto& f) { return f.getFileName() == "B_First.wav"; }));
@@ -1560,6 +1577,7 @@ public:
             if (host.person (hs, 2)) expectEquals (host.person (hs, 2)->monitorVolume, 0.2f);
             expect (! hs.monitorOn); expect (! hs.canCreateWebInvite);
             first.session->leave(); expect (host.people (2));
+            expect (first.session->getStudioPeers().empty() && first.session->getPartnerRawState (3, nextHandle).status == RawStatus::left);
             hs = host.session->getSnapshot();
             if (host.person (hs, 3)) { expectEquals (host.person (hs, 3)->slot, 2); expectEquals (host.person (hs, 3)->monitorVolume, 0.7f); }
             expect (hs.state == State::connected);
@@ -1641,6 +1659,12 @@ public:
             hs = host.session->getSnapshot(); expectEquals ((int) hs.kickableWebId, 3); expect (! hs.canCreateWebInvite);
             expectEquals ((int) hs.webRequestCount, 0); expectEquals (host.web->starts.load(), 1);
             const auto* browser = host.person (hs, 3); expect (browser && browser->kind == c::ParticipantKind::web && browser->slot == 2);
+            const auto studioPeers = host.session->getStudioPeers();
+            expect (studioPeers.size() == 2 && studioPeers[1].kind == c::ParticipantKind::web
+                    && studioPeers[1].connected && studioPeers[1].support == RawStatus::web);
+            const auto webHandle = host.session->requestPartnerRaw (3);
+            expect (webHandle && host.session->getPartnerRawState (3, webHandle).status == RawStatus::web);
+            host.session->stopPartnerRaw (3, webHandle);
             juce::AudioBuffer<float> output (2, 120);
             for (int n = 0; n < 4; ++n) host.engine.renderBlock (nullptr, 0, output.getArrayOfWritePointers(), 2, 120);
             expect (until ([&] { return host.web->audioPackets > 0; }));

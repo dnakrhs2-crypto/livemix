@@ -53,6 +53,15 @@ void lm_asrc_reset(lm_asrc* s)
     memset(s + 1, 0, (size_t) s->channels * LM_TAPS * sizeof(float));
 }
 
+int lm_asrc_align_clock_and_clear_history(lm_asrc* s, const lm_asrc* clock)
+{
+    lm_asrc_reset(s);
+    s->phase = clock->phase;
+    s->pending = clock->pending;
+    s->ratio = clock->ratio;
+    return LM_TAPS;
+}
+
 void lm_asrc_init(lm_asrc* s, int channels, double fs_in, double fs_out)
 {
     const double cutoff = 0.45 * fmin(1.0, fs_out / fs_in);

@@ -670,6 +670,7 @@ void MixEngine::prepare (double newSampleRate, int newBlockSize, const juce::Big
     monitorStage.setSize (2, newBlockSize, false, true, true);
     studioPlayback.setSize (2, newBlockSize, false, true, true);
     studioSend.setSize (2, newBlockSize, false, true, true);
+    partnerRawSend.setSize (2, newBlockSize, false, true, true);
     monitorPairs.initial = true;
 
     for (auto& b : fxBus)
@@ -760,6 +761,7 @@ void MixEngine::addToOutputs (float* const* outputs, int numOutputs, int first, 
 
 void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* const* outputs, int numOutputs, int numSamples)
 {
+    const auto rawTicket = collab.rawTicket(); // one capture boundary for all chunks of this callback
     const juce::ScopedNoDenormals noDenormals;   // a decaying tail must not slide into subnormal arithmetic on the callback
     for (int ch = 0; ch < numOutputs; ++ch)
         if (outputs[ch] != nullptr)
@@ -777,7 +779,7 @@ void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* c
     if (! sl.isLocked())
     {
         obsSender.writeSilence (numSamples);
-        collab.pushLocalSilence (numSamples);
+        collab.pushLocal (nullptr, nullptr, numSamples, { rawTicket, nullptr, nullptr });
         const int chunk = juce::jlimit (1, 512, blockSize.load());
         for (int offset = 0; offset < numSamples; offset += chunk)
         {
@@ -835,6 +837,7 @@ void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* c
         const auto studioSource = studioEngine.collabSource();
         const bool sendRaw = studioSource == studio::StudioEngine::CollabSource::raw;
         if (sendRaw) studioSend.clear (0, n);
+        if (rawTicket) partnerRawSend.clear (0, n);
         studioEngine.beginChunk (inputs, numInputs, offset, n);
         const int numFx = juce::jmin (maxFx, (int) fxNodes.size());
 
@@ -863,6 +866,9 @@ void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* c
             if (sendRaw && (start > 0 || end > 0))
                 for (int side = 0; side < 2; ++side)
                     studioSend.addFromWithRamp (side, 0, chBuf.getReadPointer (side), n, start, end);
+            if (rawTicket && (start > 0 || end > 0))
+                for (int side = 0; side < 2; ++side)
+                    partnerRawSend.addFromWithRamp (side, 0, chBuf.getReadPointer (side), n, start, end);
             node->onGain = end;
             const bool fullyOff = start <= 0.0f && end <= 0.0f;
 
@@ -1112,7 +1118,8 @@ void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* c
             }
             send = &studioSend;
         }
-        collab.pushLocal (send->getReadPointer (0), send->getReadPointer (1), n);
+        collab.pushLocal (send->getReadPointer (0), send->getReadPointer (1), n,
+                          { rawTicket, partnerRawSend.getReadPointer (0), partnerRawSend.getReadPointer (1) });
         const int mainFirst = outputFirst (master.outputFirst.load (std::memory_order_relaxed));
         toDevice (monitorPairs, masterBus, mainFirst, ! isMonitorMuted(), 2);
         if (hasPlayback)
