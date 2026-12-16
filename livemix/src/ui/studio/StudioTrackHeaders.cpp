@@ -32,8 +32,34 @@ juce::Rectangle<int> buttonBox (int index, int top)
     return { buttonX[index], top + buttonY, buttonWidth, buttonHeight };
 }
 
-/** The mock's .tb: a dark edge rounded 2 px, a 1 px light ring inside it, a top-to-bottom gradient; ● is an 8 px dot. */
-void drawButton (juce::Graphics& g, juce::Rectangle<int> r, const look::ButtonLit* lit, const juce::String& letter, float alpha)
+const juce::Path& partnerIcon()
+{
+    static const auto path = look::icon::path (look::icon::users);
+    return path;
+}
+
+/** Why a partner's ● cannot be asked for (the status line's warning). */
+juce::String partnerUnavailableText (PartnerStatus status, const juce::String& nickname)
+{
+    switch (status)
+    {
+        case PartnerStatus::checkingSupport:
+            return trf ("{0} 님의 원음 지원 여부를 확인하는 중입니다.", nickname);
+        case PartnerStatus::unsupportedLegacy:
+        case PartnerStatus::updateRequired:
+        case PartnerStatus::webUnsupported:
+            return trf ("{0} 님이 LiveMix를 업데이트해야 원음을 녹음할 수 있습니다.", nickname);
+        case PartnerStatus::hostUpdateRequired:
+            return tr ("방장이 LiveMix를 업데이트해야 원음을 녹음할 수 있습니다.");
+        default:
+            return trf ("{0} 님이 지금 합방에 없습니다.", nickname);
+    }
+}
+
+/** The mock's .tb: a dark edge rounded 2 px, a 1 px light ring inside it, a top-to-bottom gradient; ● is an 8 px dot,
+    in 'dot' when given (a partner's ● asked for, its raw sound not come yet). 'icon24' stands in for the letter. */
+void drawButton (juce::Graphics& g, juce::Rectangle<int> r, const look::ButtonLit* lit, const juce::String& letter, float alpha,
+                 std::optional<juce::Colour> dot = std::nullopt, const juce::Path* icon24 = nullptr)
 {
     using namespace look;
     if (alpha < 1.0f)
@@ -49,9 +75,14 @@ void drawButton (juce::Graphics& g, juce::Rectangle<int> r, const look::ButtonLi
     g.setColour (lit != nullptr ? lit->ring : tbRing);
     g.drawRoundedRectangle (face.reduced (0.5f), 1.0f, 1.0f);
 
-    if (letter.isEmpty())
+    if (icon24 != nullptr)
     {
-        g.setColour (lit != nullptr ? lit->text : tbDot);
+        icon::draw (g, *icon24, juce::Rectangle<float> (13.0f, 13.0f).withCentre (face.getCentre()),
+                    lit != nullptr ? lit->text : tbText, false);
+    }
+    else if (letter.isEmpty())
+    {
+        g.setColour (dot ? *dot : (lit != nullptr ? lit->text : tbDot));
         g.fillEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre (face.getCentre()));
     }
     else
@@ -93,10 +124,16 @@ StudioTrackHeaders::Part StudioTrackHeaders::partAt (juce::Point<int> p, int top
     return Part::none;
 }
 
-juce::String StudioTrackHeaders::shownName (const juce::String& name)
+juce::Rectangle<int> StudioTrackHeaders::nameTextBox (const Track& track, int top)
+{
+    auto box = nameBox.translated (0, top).reduced (5, 1);
+    return track.partner && partnerMarkForShots == 0 ? box.withTrimmedLeft (15) : box;
+}
+
+juce::String StudioTrackHeaders::shownName (const juce::String& name, int width)
 {
     // '메인 마이크 콘덴서 왼쪽' and '…오른쪽' must not both read '메인 마이크 콘덴서…'
-    return text::middleText (look::latin (13.0f), name, nameBox.reduced (5, 1).getWidth());
+    return text::middleText (look::latin (13.0f), name, width);
 }
 
 juce::String StudioTrackHeaders::getTooltip()
@@ -105,8 +142,8 @@ juce::String StudioTrackHeaders::getTooltip()
     const int row = timeline.rowAt (p.y);
     if (row < 0 || partAt (p, timeline.laneTop (row)) != Part::name)
         return {};
-    const auto& name = controller.getSession().tracks[(size_t) row].name;
-    return shownName (name) != name.trim() ? name : juce::String();
+    const auto& track = controller.getSession().tracks[(size_t) row];
+    return shownName (track.name, nameTextBox (track, 0).getWidth()) != track.name.trim() ? track.name : juce::String();
 }
 
 const StudioTrackHeaders::Meter* StudioTrackHeaders::meterFor (const juce::Uuid& id) const noexcept
@@ -146,6 +183,11 @@ void StudioTrackHeaders::tick()
                 peaks[side] = *peak;
             }
         }
+        else if (available && track.partner)   // the partner's raw sound only, while it comes in
+        {
+            for (int side = 0; side < (track.stereo ? 2 : 1); ++side)
+                peaks[side] = controller.readInputLevel (track.id, side);
+        }
         else if (track.hasChannel && inputChannel != track.channelId)
         {
             inputChannel = track.channelId;
@@ -176,6 +218,17 @@ void StudioTrackHeaders::tick()
         const bool on = track.hasChannel && controller.isChannelOn (track.id);
         changed = changed || on != m.on;
         m.on = on;
+
+        if (track.partner)
+        {
+            // a request that got no answer or was refused: said once; the ● keeps its red dot until turned off
+            const auto state = controller.getPartnerState (track.id);
+            const bool failed = state.armRequested && state.status == PartnerStatus::requestFailed;
+            auto& said = partnerFailed[track.id];
+            if (failed && ! said && onWarning)
+                onWarning (trf ("{0} 님의 원음을 받지 못했습니다.", track.partner->nickname));
+            said = failed;
+        }
 
         if (changed)
             repaint (0, timeline.laneTop (row), getWidth(), track.height);
@@ -243,13 +296,26 @@ void StudioTrackHeaders::paintTrack (juce::Graphics& g, const Track& track, int 
     g.fillRect (name);
     g.setColour (chosen ? nameSelEdge : nameEdge);
     g.drawRect (name, 1);
+    const auto textBox = nameTextBox (track, top);
+    if (track.partner && partnerMarkForShots == 0)   // a partner's track: the people mark left of the nickname
+        icon::draw (g, partnerIcon(), juce::Rectangle<float> ((float) name.getX() + 5.0f, (float) name.getY() + 3.0f, 14.0f, 14.0f),
+                    chosen ? nameSelText : captionText, false);
+    if (track.partner && partnerMarkForShots == 1)
+        icon::draw (g, partnerIcon(), juce::Rectangle<float> (2.0f, (float) top + 4.0f, 13.0f, 13.0f), tbText, false);
     g.setColour (chosen ? nameSelText : nameText);
     g.setFont (latin (13.0f));
-    g.drawText (shownName (track.name), name.reduced (5, 1), juce::Justification::centred, false);
+    g.drawText (shownName (track.name, textBox.getWidth()), textBox, juce::Justification::centred, false);
 
-    // A physical input can record when available. Only a connected mixer channel has an I switch.
-    drawButton (g, buttonBox (0, top), track.recArm ? &litRecord : nullptr, {}, controller.hasRecordingInput (track) ? 1.0f : 0.35f);
-    drawButton (g, buttonBox (1, top), controller.isChannelOn (track.id) ? &litInput : nullptr, "I", track.hasChannel ? 1.0f : 0.35f);
+    // A physical input can record when available. Only a connected mixer channel has an I switch. A partner's ● lights
+    // once its raw sound comes in; asked for and not come yet, its dot is the lit ●'s red.
+    const auto partner = track.partner ? controller.getPartnerState (track.id) : PartnerTrackState {};
+    const bool waiting = track.partner && partner.armRequested && ! partner.armed;
+    drawButton (g, buttonBox (0, top), track.recArm ? &litRecord : nullptr, {}, controller.hasRecordingInput (track) ? 1.0f : 0.35f,
+                waiting ? std::optional<juce::Colour> (litRecord.top) : std::nullopt);
+    if (track.partner && partnerMarkForShots == 2)
+        drawButton (g, buttonBox (1, top), nullptr, {}, partner.participantId != 0 ? 1.0f : 0.35f, std::nullopt, &partnerIcon());
+    else
+        drawButton (g, buttonBox (1, top), controller.isChannelOn (track.id) ? &litInput : nullptr, "I", track.hasChannel ? 1.0f : 0.35f);
     drawButton (g, buttonBox (2, top), track.solo ? &litSolo : nullptr, "S", 1.0f);
     drawButton (g, buttonBox (3, top), track.mute ? &litMute : nullptr, "M", 1.0f);
 
@@ -380,7 +446,9 @@ void StudioTrackHeaders::mouseDown (const juce::MouseEvent& e)
             selectTrack (row, e.mods);
             break;
         case Part::record:
-            if (controller.hasRecordingInput (track) && ! controller.isRecording())
+            if (track.partner)
+                partnerRecordClicked (track);
+            else if (controller.hasRecordingInput (track) && ! controller.isRecording())
                 controller.setRecArm (id, ! track.recArm);
             break;
         case Part::input:
@@ -396,6 +464,19 @@ void StudioTrackHeaders::mouseDown (const juce::MouseEvent& e)
         case Part::none:
             break;
     }
+}
+
+void StudioTrackHeaders::partnerRecordClicked (const Track& track)
+{
+    if (controller.isRecording())
+        return;   // as a mic's ●: held while a take runs
+    const auto state = controller.getPartnerState (track.id);
+    if (state.armRequested)
+        controller.setRecArm (track.id, false);   // asked for, coming in or failed: off
+    else if (state.canArm)
+        controller.setRecArm (track.id, true);
+    else if (onWarning)
+        onWarning (partnerUnavailableText (state.status, track.partner->nickname));
 }
 
 void StudioTrackHeaders::showTrackMenu (int row, juce::Point<int> screenPosition)

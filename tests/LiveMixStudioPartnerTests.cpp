@@ -3,6 +3,12 @@
 #include "LiveMixSettings.h"
 #include "MixDocument.h"
 #include "livemix017/r5/RecorderChecks.h"
+#include "../livemix/src/ui/LiveMixLookAndFeel.h"
+#include "../livemix/src/ui/MainComponent.h"
+#include "../livemix/src/ui/studio/StudioTimeline.h"
+#include "../livemix/src/ui/studio/StudioTrackHeaders.h"
+#include "../livemix/src/ui/studio/StudioWindow.h"
+#include <cmath>
 #include <map>
 #include <type_traits>
 #include <windows.h>
@@ -718,4 +724,112 @@ void PartnerTests::failures()
 }
 
 static PartnerTests partnerTests;
+
+// The 레코딩 window's partner tracks for a design review: PNGs only when LIVEMIX_PARTNER_SHOTS_DIR names a folder.
+class PartnerShots final : public juce::UnitTest
+{
+public:
+    PartnerShots() : UnitTest ("LiveMix Studio partner screenshots", "LiveMix") {}
+    void runTest() override
+    {
+        beginTest ("the partner tracks as the window draws them, written only on request");
+        const auto destination = juce::SystemStats::getEnvironmentVariable ("LIVEMIX_PARTNER_SHOTS_DIR", {});
+        if (destination.isEmpty())
+        {
+            expect (true);
+            return;
+        }
+        const juce::File out (destination);
+        expect (out.createDirectory().wasOk());
+
+        recording::checks::Temp temp;
+        LiveMixSettings settings (temp.path.getChildFile ("settings"));
+        settings.setRecordingOptions ({ recording::Format::wav, 320, temp.path.getFullPathName().toStdString() });
+        MixEngine mix ("Local\\LiveMix.PartnerShots." + juce::Uuid().toString());
+        MixDocument doc (mix);
+        mix.prepare (48000, n, juce::BigInteger (3));
+        doc.applyToEngine();
+        while (doc.getSession().channels.size() < 2)
+            doc.addChannel();
+        doc.renameChannel (doc.getSession().channels[0].id, juce::String::fromUTF8 ("메인 마이크"));
+        doc.renameChannel (doc.getSession().channels[1].id, juce::String::fromUTF8 ("서브 마이크"));
+        LiveMixLookAndFeel theme;
+        Directory directory;   // outlives the window: closing it cancels the requests
+        livemix::MainComponent main (doc, settings);
+        main.setLookAndFeel (&theme);
+        auto& window = main.getStudioWindow();
+        auto& c = window.getController();
+        c.setPartnerDirectory (&directory);
+        const auto folder = temp.path.getChildFile ("Session");
+        expect (folder.createDirectory().wasOk() && c.useFolder (folder).wasOk());
+        window.open (&main);
+        window.setSize (1000, 700);   // all five rows
+
+        // 하루 in the 합방 and coming in, 새벽 gone (its track stays), 봄비 on the web page, asked for and not come yet
+        const auto haru = juce::String::fromUTF8 ("하루"), dawn = juce::String::fromUTF8 ("새벽"), rain = juce::String::fromUTF8 ("봄비");
+        directory.show ({ peer (2, haru), peer (4, dawn) });
+        directory.show ({ peer (2, haru), peer (3, rain, true) });
+        const auto idOf = [&c] (const juce::String& nick)
+        {
+            for (const auto& t : c.getSession().tracks)
+                if (t.partner && t.partner->nickname == nick) return t.id;
+            return juce::Uuid::null();
+        };
+        c.setRecArm (c.getSession().tracks.front().id, true);
+        c.setRecArm (idOf (haru), true);
+        directory.set (2, PartnerStatus::receiving);
+        c.setRecArm (idOf (rain), true);
+
+        auto& content = *window.getContentComponent();
+        auto* headers = dynamic_cast<StudioTrackHeaders*> (content.findChildWithID ("studio-headers"));
+        auto* timeline = dynamic_cast<StudioTimeline*> (content.findChildWithID ("studio-timeline"));
+        expect (headers != nullptr && timeline != nullptr && ! idOf (dawn).isNull());
+        if (headers == nullptr || timeline == nullptr) return;
+
+        juce::AudioBuffer<float> mic (2, n), playback (2, n);
+        std::array<float, n> left {}, right {};
+        for (int i = 0; i < n; ++i)
+        {
+            left[(size_t) i] = 0.42f * std::sin ((float) i * 0.3f);
+            right[(size_t) i] = 0.36f * std::sin ((float) i * 0.3f + 0.5f);
+            mic.setSample (0, i, 0.0f);
+            mic.setSample (1, i, 0.0f);
+        }
+        const PartnerRawBlock haruRaw { 2, directory.active.at (2), 1, 2, n, left.data(), right.data(), true };
+        for (int k = 0; k < 3; ++k)
+        {
+            StudioEngineTestAccess::chunk (mix.getStudio(), doc.getSession(), mic, { haruRaw, {} }, playback);
+            headers->tick();
+        }
+
+        // a click on 새벽's dim ●: the status line says why
+        int dawnRow = -1;
+        for (int row = 0; row < (int) c.getSession().tracks.size(); ++row)
+            if (c.getSession().tracks[(size_t) row].id == idOf (dawn)) dawnRow = row;
+        const juce::Point<float> dot (38.0f, (float) timeline->laneTop (dawnRow) + 37.0f);
+        const auto now = juce::Time::getCurrentTime();
+        headers->mouseDown ({ juce::Desktop::getInstance().getMainMouseSource(), dot,
+                              juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier), 1.0f, 0, 0, 0, 0,
+                              headers, headers, now, dot, now, 1, false });
+
+        for (const int mark : { 0, 1, 2 })
+        {
+            StudioTrackHeaders::partnerMarkForShots = mark;
+            content.repaint();
+            juce::Image image (juce::Image::ARGB, content.getWidth(), content.getHeight(), true, juce::SoftwareImageType());
+            {
+                juce::Graphics g (image);
+                g.drawImageAt (content.createComponentSnapshot (content.getLocalBounds(), true, 1.0f, juce::SoftwareImageType()), 0, 0);
+            }
+            auto output = out.getChildFile ("partner_mark_" + juce::String (mark) + ".png").createOutputStream();
+            if (output != nullptr) { output->setPosition (0); output->truncate(); }
+            expect (output != nullptr && juce::PNGImageFormat().writeImageToStream (image, *output));
+        }
+        StudioTrackHeaders::partnerMarkForShots = 0;
+        window.closeButtonPressed();
+        c.setPartnerDirectory (nullptr);
+    }
+};
+
+static PartnerShots partnerShots;
 }

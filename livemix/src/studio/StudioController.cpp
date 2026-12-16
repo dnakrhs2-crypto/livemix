@@ -612,7 +612,7 @@ juce::String StudioController::record (RecordingBlock* blocked)
         if (recordingBlock() == RecordingBlock::partnerNotReady)
         {
             if (blocked) *blocked = RecordingBlock::partnerNotReady;
-            const auto reason = tr ("녹음 실패");
+            const auto reason = tr ("합방 상대의 원음이 아직 연결되지 않았습니다.");
             if (onMessage) onMessage (reason);
             return reason;
         }

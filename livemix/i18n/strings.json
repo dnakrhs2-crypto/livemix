@@ -4966,5 +4966,41 @@
     "en": "This recording session has not been saved to a file.\nSave it?",
     "ja": "このレコーディングセッションはまだファイルに保存されていません。\n保存しますか?",
     "where": "livemix/src/ui/MainComponent.cpp"
+  },
+  {
+    "ko": "{0} 님의 원음 지원 여부를 확인하는 중입니다.",
+    "en": "Checking whether {0} can send raw sound.",
+    "ja": "{0} さんが原音に対応しているか確認しています。",
+    "where": "livemix/src/ui/studio/StudioTrackHeaders.cpp"
+  },
+  {
+    "ko": "{0} 님이 LiveMix를 업데이트해야 원음을 녹음할 수 있습니다.",
+    "en": "{0} needs to update LiveMix before their raw sound can be recorded.",
+    "ja": "{0} さんがLiveMixを更新すると原音を録音できます。",
+    "where": "livemix/src/ui/studio/StudioTrackHeaders.cpp"
+  },
+  {
+    "ko": "방장이 LiveMix를 업데이트해야 원음을 녹음할 수 있습니다.",
+    "en": "The host needs to update LiveMix before raw sound can be recorded.",
+    "ja": "ホストがLiveMixを更新すると原音を録音できます。",
+    "where": "livemix/src/ui/studio/StudioTrackHeaders.cpp"
+  },
+  {
+    "ko": "{0} 님이 지금 합방에 없습니다.",
+    "en": "{0} is not in the Collab now.",
+    "ja": "{0} さんは今コラボに参加していません。",
+    "where": "livemix/src/ui/studio/StudioTrackHeaders.cpp"
+  },
+  {
+    "ko": "{0} 님의 원음을 받지 못했습니다.",
+    "en": "Could not receive {0}'s raw sound.",
+    "ja": "{0} さんの原音を受信できませんでした。",
+    "where": "livemix/src/ui/studio/StudioTrackHeaders.cpp"
+  },
+  {
+    "ko": "합방 상대의 원음이 아직 연결되지 않았습니다.",
+    "en": "A Collab partner's raw sound is not connected yet.",
+    "ja": "コラボ相手の原音がまだ接続されていません。",
+    "where": "livemix/src/studio/StudioController.cpp"
   }
 ]

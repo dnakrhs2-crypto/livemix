@@ -583,6 +583,7 @@ juce::String StudioEngine::record (Frames from, const juce::File& folder, std::s
     if (refusal == RecordingBlock::rateMismatch)
         return trf ("장치 레이트({0} Hz)가 세션 레이트({1} Hz)와 다릅니다.", juce::String (rate), juce::String (s.sampleRate));
     if (refusal == RecordingBlock::noInput) return tr ("녹음 대기 중인 마이크 트랙이 없습니다.");
+    if (refusal == RecordingBlock::partnerNotReady) return tr ("합방 상대의 원음이 아직 연결되지 않았습니다.");
     if (refusal != RecordingBlock::none) return tr ("녹음 실패");
     const auto serial = impl->generation + 1;
     auto next = std::make_unique<Capture> (impl->peaks, rate, block,

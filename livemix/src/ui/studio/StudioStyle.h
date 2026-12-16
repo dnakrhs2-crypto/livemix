@@ -207,6 +207,9 @@ namespace icon
     // 녹음 모니터's device not playing (Tabler's outline alert-triangle, 3.48.0)
     constexpr const char* alertTriangle = "M12 9v4M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214"
                                           "a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0M12 16h.01";
+    // a 합방 partner's raw sound track (Tabler's outline users, 3.48.0)
+    constexpr const char* users = "M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"
+                                  "M16 3.13a4 4 0 0 1 0 7.75M21 21v-2a4 4 0 0 0 -3 -3.85";
 
     inline juce::Path path (const char* svg) { return juce::Drawable::parseSVGPath (svg); }
 

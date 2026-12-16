@@ -79,6 +79,7 @@ public:
                 togglePlay();
         };
         toolbar.onRecord = [this] { record(); };
+        headers.onWarning = [this] (const juce::String& text) { showWarning (text); };
         toolbar.onExport = [this] { owner.exportWindow->open (&owner); };
         toolbar.onCollabSource = [this] (StudioEngine::CollabSource source)
         {
