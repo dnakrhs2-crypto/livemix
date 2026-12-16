@@ -7,6 +7,14 @@
 #include <cmath>
 #include <vector>
 
+namespace gocue::livemix::collab
+{
+struct CollabSourcesTestAccess
+{
+    static juce::CriticalSection& lifecycle (CollabAudio& audio) { return audio.lifecycle; }
+};
+}
+
 namespace gocue::tests::collabtest
 {
 using namespace livemix::collab;

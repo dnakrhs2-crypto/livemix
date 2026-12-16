@@ -301,6 +301,7 @@ target_sources(LiveMixCore INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabHostCheck.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabRoom.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabSession.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/CollabPartnerDirectory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/ObsPluginInstaller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/MixDocument.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/MuteGroups.cpp

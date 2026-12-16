@@ -29,7 +29,7 @@
 
 namespace gocue::livemix
 {
-namespace collab { class CollabSession; }
+namespace collab { class CollabSession; class CollabPartnerDirectory; }
 namespace studio { class StudioWindow; }
 
 /** Injectable boundaries keep UI installer tests on temporary roots and avoid an actual UAC prompt. */
@@ -231,6 +231,7 @@ private:
     std::unique_ptr<LoudnessWindow> loudnessWindow;             // the same
     std::unique_ptr<CollabWindow> collabWindow;
     std::unique_ptr<RecordingWindow> recordingWindow;
+    std::unique_ptr<collab::CollabPartnerDirectory> partnerDirectory;
     std::unique_ptr<studio::StudioWindow> studioWindow;          // made on first use, hidden on close
     std::unique_ptr<PluginGroupsWindow> pluginGroupsWindow;     // the same, showing one channel at a time
     bool safeMode = false;

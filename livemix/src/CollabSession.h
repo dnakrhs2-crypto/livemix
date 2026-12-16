@@ -29,6 +29,7 @@ public:
         juce::String nickname, appVersion;
         double rttMs = 0, estimatedOneWayMs = 0, bufferMs = 0, lossPercent = 0;
         float peakLeft = 0, peakRight = 0, monitorVolume = 1.0f;
+        uint64_t studioConnection = 0; // local roster membership, independent of stream restarts
     };
     struct WebRequestSnapshot
     {
@@ -117,6 +118,7 @@ public:
         contracts::ParticipantKind kind = contracts::ParticipantKind::none;
         bool connected = false;
         RawStatus support = RawStatus::left;
+        uint64_t connection = 0, requestHandle = 0;
     };
     std::vector<StudioPeer> getStudioPeers() const;
     uint64_t requestPartnerRaw (uint32_t participantId);
@@ -159,6 +161,7 @@ private:
     CollabRoom::RoomSnapshot roomSnapshot;
     RosterSnapshot roster;
     std::array<RawPeerState, contracts::remoteSlots> studioRequests {};
+    uint64_t lastStudioConnection = 0;
     std::vector<CollabTransport::V2Peer> nativePeers;
     std::vector<CollabRoom::MemberState> leftMembers;
     contracts::WebConnection webConnection;

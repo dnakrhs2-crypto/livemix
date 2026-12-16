@@ -9,14 +9,6 @@
 #include <crtdbg.h>
 #endif
 
-namespace gocue::livemix::collab
-{
-struct CollabSourcesTestAccess
-{
-    static juce::CriticalSection& lifecycle (CollabAudio& audio) { return audio.lifecycle; }
-};
-}
-
 namespace gocue::tests
 {
 using namespace collabtest;

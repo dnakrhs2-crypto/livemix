@@ -1,5 +1,6 @@
 #include "Localisation.h"
 #include "MainComponent.h"
+#include "CollabPartnerDirectory.h"
 
 #include "BackupDialog.h"
 #include "SettingsDialog.h"
@@ -240,6 +241,7 @@ MainComponent::~MainComponent()
     collabWindow.reset();
     recordingWindow.reset();
     studioWindow.reset();   // stops a take and waits for an export
+    partnerDirectory.reset();
     pluginGroupsWindow.reset();
     juce::ModalComponentManager::getInstance()->cancelAllModalComponents();   // open alerts refer to this window and its document
     windows.closeAll();
@@ -942,8 +944,13 @@ void MainComponent::showPluginGroups (const juce::Uuid& channelId)
 
 void MainComponent::setCollabSession (collab::CollabSession* session)
 {
-    if (collabSession != session) collabWindow.reset();
+    if (collabSession == session) return;
+    collabWindow.reset();
+    if (studioWindow) studioWindow->getController().setPartnerDirectory (nullptr);
+    partnerDirectory.reset();
     collabSession = session;
+    if (session) partnerDirectory = std::make_unique<collab::CollabPartnerDirectory> (*session);
+    if (studioWindow) studioWindow->getController().setPartnerDirectory (partnerDirectory.get());
 }
 
 void MainComponent::showCollabWindow()
@@ -1586,7 +1593,10 @@ void MainComponent::saveRecordingIfDirty()
 studio::StudioWindow& MainComponent::getStudioWindow()
 {
     if (studioWindow == nullptr)
+    {
         studioWindow = std::make_unique<studio::StudioWindow> (document, settings);
+        studioWindow->getController().setPartnerDirectory (partnerDirectory.get());
+    }
     return *studioWindow;
 }
 

@@ -230,6 +230,8 @@ public:
             {
                 const float* data[] { raw.left, raw.right };
                 receive (*t, data, 0);
+                t->concealed += raw.concealedFrames;
+                t->playoutSilent += raw.silentFrames;
                 return;
             }
     }
@@ -264,7 +266,8 @@ public:
     {
         for (const auto& t : tracks)
             if (t->input == CaptureInput::partnerRaw && t->trackId == id)
-                return { static_cast<std::uint64_t> (captured.load()), t->silent.load(), t->longest.load() };
+                return { static_cast<std::uint64_t> (captured.load()), t->silent.load(), t->longest.load(),
+                         t->concealed.load(), t->playoutSilent.load() };
         return {};
     }
     Takes clips (bool final) const
@@ -293,6 +296,7 @@ private:
         std::uint32_t participantId = 0;
         std::uint64_t requestId = 0, gap = 0;
         std::atomic<std::uint64_t> silent { 0 }, longest { 0 };
+        std::atomic<std::uint64_t> concealed { 0 }, playoutSilent { 0 };
         Clip clip;
         int lane = 0;
         bool received = false;

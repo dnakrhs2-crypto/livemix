@@ -712,13 +712,11 @@ void MixEngine::setObsEnabled (bool enabled)
     collab.setObsEnabled (enabled);
 }
 
-void MixEngine::finishOutput (float* const* outputs, int numOutputs, int offset, int frames,
+void MixEngine::finishOutput (float* const* outputs, int numOutputs, int offset, const collab::contracts::RenderedSources& sources,
                              float* const* splitBuffer, MonitorOutput* monitorOutput,
                              collab::contracts::AudioSourceView masterSource) noexcept
 {
-    // sources.raw is the recording input for this same device block. The
-    // monitor and recorder below consume only sources.remote.
-    const auto sources = collab.renderSources (frames);
+    const int frames = sources.frames;
     recorder.push (masterSource, sources.remote[0], sources.remote[1], frames);
     for (size_t slot = 0; slot < sources.remote.size(); ++slot)
     {
@@ -789,7 +787,7 @@ void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* c
             float* silence[2] { collabMonitorSilence[0].data(), collabMonitorSilence[1].data() };
             const bool split = isSplitMonitor();
             if (split) { std::fill_n (silence[0], n, 0.0f); std::fill_n (silence[1], n, 0.0f); }
-            finishOutput (outputs, numOutputs, offset, n, split ? silence : nullptr, monitorOutput, {});
+            finishOutput (outputs, numOutputs, offset, collab.renderSources (n), split ? silence : nullptr, monitorOutput, {});
         }
         return; // the graph did not run: the sample clock does not advance
     }
@@ -1109,7 +1107,7 @@ void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* c
         master.meter.push (masterBus.getMagnitude (0, 0, n), masterBus.getMagnitude (1, 0, n));
         loudness.process (masterBus.getReadPointer (0), masterBus.getReadPointer (1), n);
         obsSender.write (masterBus.getReadPointer (0), masterBus.getReadPointer (1), n);
-        const bool hasPlayback = studioEngine.finishChunk (studioPlayback, n);
+        const bool hasPlayback = studioEngine.renderPlaybackChunk (studioPlayback, n);
         const auto* send = &masterBus;
         if (sendRaw || (studioSource && hasPlayback))
         {
@@ -1133,7 +1131,19 @@ void MixEngine::renderBlock (const float* const* inputs, int numInputs, float* c
             const bool hasPair = first + 1 < routedCount && routedOutputs[first] != nullptr && routedOutputs[first + 1] != nullptr;
             addToOutputs (routedOutputs, routedCount, hasPair ? first : mainFirst, studioPlayback, routedOffset, n);
         }
-        finishOutput (outputs, numOutputs, offset, n, split ? monitorStage.getArrayOfWritePointers() : nullptr, monitorOutput,
+        const auto sources = collab.renderSources (n);
+        studio::PartnerRawBlocks partners {};
+        static_assert (studio::maxConnectedPartners == collab::contracts::remoteSlots);
+        for (size_t i = 0; i < partners.size(); ++i)
+        {
+            const collab::contracts::PartnerRawBlock& raw = sources.raw[i];
+            // The Studio handle stays fixed when a source epoch gets a fresh wire request.
+            partners[i] = { raw.participantId, raw.handle, raw.streamEpoch, raw.channels, raw.frames,
+                            raw.left, raw.right, raw.available, raw.concealedFrames, raw.silentFrames };
+        }
+        studioEngine.capturePartnerRaw (partners);
+        studioEngine.commitChunk (n);
+        finishOutput (outputs, numOutputs, offset, sources, split ? monitorStage.getArrayOfWritePointers() : nullptr, monitorOutput,
                       { masterBus.getReadPointer (0), masterBus.getReadPointer (1) });
     }
     transport.advance (numSamples); // once for the full device callback, never per chain or chunk

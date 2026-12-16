@@ -64,10 +64,12 @@ enum class RecordingBlock
     partnerNotReady, tooManyTracks, openFailed, deviceChanged
 };
 
-// Studio counts whole device frames padded by Capture. Valid silent PCM is received audio.
+// silentFrames and longestGapFrames describe missing blocks at Capture.
+// Received blocks can separately contain PLC and playout zero padding.
 struct PartnerTakeQuality
 {
     std::uint64_t frames = 0, silentFrames = 0, longestGapFrames = 0;
+    std::uint64_t concealedFrames = 0, playoutSilentFrames = 0;
 };
 
 // Message-thread publication to StudioEngine. A pending request occupies an input
@@ -98,6 +100,7 @@ struct PartnerRawBlock
     const float* left = nullptr;
     const float* right = nullptr;
     bool available = false;
+    int concealedFrames = 0, silentFrames = 0;
 };
 using PartnerRawBlocks = std::array<PartnerRawBlock, maxConnectedPartners>;
 }

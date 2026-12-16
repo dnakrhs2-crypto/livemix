@@ -141,6 +141,7 @@ target_sources(EnqueueTests PRIVATE
     LiveMixCollabTransportTests.cpp
     LiveMixCollabEngineTests.cpp
     LiveMixCollabSessionTests.cpp
+    LiveMixCollabStudioTests.cpp
     LiveMixCollabWindowTests.cpp
     LiveMixMonitorTests.cpp
     MixEngineTests.cpp

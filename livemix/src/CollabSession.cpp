@@ -528,6 +528,10 @@ void CollabSession::applyRoster (const RosterSnapshot& next)
         if (p.slot > 0)
         {
             const auto old = std::find_if (previous.begin(), previous.end(), [&] (const auto& value) { return value.participantId == p.participantId; });
+            const bool retained = sameRoom && old != previous.end() && old->kind == p.kind
+                && old->state == c::ConnectionState::connected && p.state == c::ConnectionState::connected;
+            if (p.state == c::ConnectionState::connected)
+                p.studioConnection = retained ? old->studioConnection : ++lastStudioConnection;
             p.monitorVolume = sameRoom && old != previous.end() ? old->monitorVolume : settings.getCollabPersonVolume (p.nickname);
             if (! sameRoom || old == previous.end()) settings.setCollabPersonVolume (p.nickname, p.monitorVolume);
             audio.setSlotMonitorVolume ((unsigned) p.slot - 1, p.monitorVolume);
@@ -929,6 +933,10 @@ std::vector<CollabSession::StudioPeer> CollabSession::getStudioPeers() const
     {
         if (! person.participantId || person.isSelf) continue;
         StudioPeer peer { person.participantId, person.streamEpoch, person.nickname, person.kind };
+        peer.connection = person.studioConnection;
+        for (const auto& request : studioRequests)
+            if (request.participantId == peer.participantId && request.status != RawStatus::stopped)
+                peer.requestHandle = request.handle;
         const auto link = transportV2 ? transport.getStats (snapshot.isHost ? peer.participantId : c::hostParticipant)
                                       : transport.getStats();
         peer.connected = person.state == c::ConnectionState::connected && link.state == CollabTransport::State::connected

@@ -320,7 +320,7 @@ private:
     FxNode* findFx (const juce::Uuid& id) const noexcept;
     void resumeMutedChains() noexcept;
     static void addToOutputs (float* const* outputs, int numOutputs, int first, const juce::AudioBuffer<float>& source, int offset, int numSamples) noexcept;
-    void finishOutput (float* const* outputs, int numOutputs, int offset, int frames,
+    void finishOutput (float* const* outputs, int numOutputs, int offset, const collab::contracts::RenderedSources&,
                        float* const* splitBuffer, MonitorOutput*, collab::contracts::AudioSourceView masterSource) noexcept;
     juce::AudioDeviceManager deviceManager;
     PluginHost pluginHost;
