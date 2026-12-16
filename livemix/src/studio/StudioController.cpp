@@ -650,6 +650,23 @@ void StudioController::stop()
     impl->selection.start = impl->selection.end = s.playhead;
     impl->followDeviceRate();
     impl->publish();
+
+    // A partner's raw line that left a hole in this take: the raw PLC bridges short losses, the rest went in as
+    // silence. Only those zeros are reported - a muted or quiet partner sends valid silence, not a hole. One sentence
+    // and then the names: two partners still fit the status line's two lines at the window's first size.
+    juce::StringArray holes;
+    for (const auto& take : takes)
+        if (const auto* track = s.findTrack (take.first); track != nullptr && track->partner && s.sampleRate > 0)
+        {
+            const auto q = impl->engine.getTakeQuality (take.first);
+            if (const auto zeros = q.silentFrames + q.playoutSilentFrames; zeros > 0)
+            {
+                const auto seconds = static_cast<double> (zeros) / s.sampleRate;
+                holes.add (trf ("{0}({1}초)", track->name,
+                                seconds < 0.1 ? juce::String (std::max (0.01, seconds), 2) : juce::String (seconds, 1)));
+            }
+        }
+    if (! holes.isEmpty() && onMessage) onMessage (trf ("녹음 중 상대 원음이 끊겼습니다. {0}", holes.joinIntoString (", ")));
 }
 bool StudioController::isPlaying() const noexcept { return impl->engine.isPlaying(); }
 bool StudioController::isRecording() const noexcept { return impl->engine.isRecording(); }
