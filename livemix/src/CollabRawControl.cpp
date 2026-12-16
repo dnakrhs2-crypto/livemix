@@ -28,6 +28,7 @@ void CollabRawControl::Path::begin (uint64_t number, uint64_t now) noexcept
 {
     finish (RawStatus::requesting);
     id = number; deadline = now + startMs;
+    requestRevision = 0;
     next = retry = newest = seen = 0;
     renewal = confirmed = 0;
 }
@@ -48,15 +49,22 @@ CollabRawControl::Path* CollabRawControl::path (uint32_t r, uint32_t s) noexcept
 
 void CollabRawControl::install (const RosterSnapshot& roster, uint32_t local)
 {
-    if (session != roster.session || self != local) { paths = {}; session = roster.session; self = local; }
-    // Each new roster needs its own link ACKs. Keep live leases only for unchanged identities.
-    members = {};
+    if (session != roster.session || self != local) { members = {}; paths = {}; session = roster.session; self = local; }
+    revision = roster.revision;
+    // A link's ACK belongs to the participant and connection, not to a seat.
+    // A device restart changes only paths that use that participant as the source.
+    decltype (members) nextMembers {};
     Paths updated {};
     size_t n = 0;
     for (size_t i = 0; i < roster.memberCount; ++i)
     {
         const auto& r = roster.members[i];
-        members[i] = { r.participantId, 0, r.state == c::ConnectionState::connected, r.kind == c::ParticipantKind::web };
+        auto& m = nextMembers[i];
+        m.id = r.participantId;
+        m.connected = r.state == c::ConnectionState::connected;
+        m.web = r.kind == c::ParticipantKind::web;
+        if (const auto* old = member (m.id); old && old->connected && m.connected && ! old->web && ! m.web)
+            m = *old;
         for (size_t j = 0; j < roster.memberCount; ++j)
         {
             const auto& s = roster.members[j];
@@ -65,13 +73,13 @@ void CollabRawControl::install (const RosterSnapshot& roster, uint32_t local)
             p.requester = r.participantId; p.source = s.participantId; p.epoch = s.streamEpoch;
             if (const auto* old = path (p.requester, p.source))
             {
-                if (p.epoch == old->epoch && members[i].connected && s.state == c::ConnectionState::connected)
+                if (! m.connected || s.state != c::ConnectionState::connected) continue;
+                if (p.epoch == old->epoch)
                 {
                     p = *old;
                     if (p.requester == self && ! p.probe.known) p.probe = {};
                 }
-                else if (p.requester == self && members[i].connected && s.state == c::ConnectionState::connected
-                         && old->live())
+                else if (p.requester == self && old->live())
                 {
                     p.handle = old->handle;
                     p.status = RawStatus::requesting; // issue a fresh wire id after the epoch change
@@ -79,6 +87,7 @@ void CollabRawControl::install (const RosterSnapshot& roster, uint32_t local)
             }
         }
     }
+    members = nextMembers;
     paths = updated;
 }
 
@@ -86,43 +95,57 @@ void CollabRawControl::acknowledge (uint32_t id, uint32_t generation)
 {
     for (auto& m : members)
         if (m.id == id && ! m.web && id != self && (self == c::hostParticipant || id == c::hostParticipant))
+        {
+            if (m.generation && m.generation != generation) disconnect (id);
             m.generation = generation;
+            m.acknowledged = revision;
+        }
 }
 void CollabRawControl::disconnect (uint32_t id)
 {
-    for (auto& m : members) if (m.id == id) m.generation = 0;
+    for (auto& m : members) if (m.id == id) m.generation = m.acknowledged = 0;
     for (auto& p : paths)
         if (id == c::hostParticipant || p.requester == id || p.source == id)
         {
             p.finish (RawStatus::left);
+            p.requestRevision = 0;
             p.probe = {};
         }
 }
 void CollabRawControl::close()
 {
     for (auto& p : paths)
-        if (p.requester == self && p.id && (p.live() || p.stopUntil) && ready (p)) emit (p, Command::stop, p.id);
-    members = {}; paths = {}; session = self = 0;
+        if (p.requester == self && p.id && (p.live() || p.stopUntil) && ready (p, p.id)) emit (p, Command::stop, p.id);
+    members = {}; paths = {}; session = self = revision = 0;
 }
 
-bool CollabRawControl::ready (const Path& p) const noexcept
+bool CollabRawControl::ready (const Path& p, uint64_t id, c::Revision packetRevision) const noexcept
 {
-    const auto native = [this] (uint32_t id)
+    // Only the same request can use a prior ACK. A new probe, id or source
+    // epoch needs the current roster on every link of the path.
+    const auto required = id && id == p.id && p.requestRevision ? p.requestRevision : revision;
+    if (packetRevision && (packetRevision < required || packetRevision > revision)) return false;
+    const auto linked = [required] (const Member& m)
     {
-        const auto* m = member (id);
-        return m && m->connected && ! m->web && (id == self || self != c::hostParticipant || m->generation);
+        return m.generation && m.acknowledged >= required;
+    };
+    const auto native = [this, linked] (uint32_t participant)
+    {
+        const auto* m = member (participant);
+        return m && m->connected && ! m->web && (participant == self || self != c::hostParticipant || linked (*m));
     };
     if (! native (p.requester) || ! native (p.source)) return false;
     if (self == c::hostParticipant) return true;
     const auto* host = member (c::hostParticipant);
-    return host && host->generation && host->connected;
+    return host && host->connected && linked (*host);
 }
 RawStatus CollabRawControl::support (const Path& p) const noexcept
 {
     const auto* source = member (p.source);
     if (! source || ! source->connected) return RawStatus::left;
     if (source->web) return RawStatus::web;
-    if (! ready (p)) return RawStatus::checking;
+    if (! ready (p, p.id)) return RawStatus::checking;
+    if (p.status == RawStatus::approved) return RawStatus::available;
     if (self != c::hostParticipant && p.source != c::hostParticipant)
     {
         // Another guest's raw line can only come through the host. A host that never answers the query is an old
@@ -199,8 +222,9 @@ void CollabRawControl::expire (Path& p, uint64_t now)
 void CollabRawControl::drive (Path& p, uint64_t now)
 {
     if (p.status == RawStatus::requesting && ! p.id) p.begin (issueId(), now);
-    if (! ready (p)) return;
-    if (self != c::hostParticipant && p.source != c::hostParticipant)
+    if (! ready (p, p.id)) return;
+    // The relay's own microphone can restart while it carries a guest's lease.
+    if (p.status != RawStatus::approved && ! p.stopUntil && self != c::hostParticipant && p.source != c::hostParticipant)
     {
         const auto* host = path (self, c::hostParticipant);
         if (! host || ! host->probe.known || ! (host->probe.features & c::rawRelay))
@@ -234,6 +258,7 @@ void CollabRawControl::drive (Path& p, uint64_t now)
         if (state != RawStatus::available) { p.finish (state); return; }
         if (now >= p.retry)
         {
+            if (! p.requestRevision) p.requestRevision = revision;
             p.retry = now + c::controlRetryMs;
             emit (p, Command::start, p.id);
         }
@@ -261,12 +286,13 @@ void CollabRawControl::tick (uint64_t now)
     }
 }
 
-void CollabRawControl::receive (uint32_t from, const Message& m, uint64_t now)
+void CollabRawControl::receive (uint32_t from, const Message& m, uint64_t now, c::Revision packetRevision)
 {
     if (! validRawControl (m)) return;
     const auto* link = member (from);
     auto* p = path (m.requesterId, m.sourceId);
-    if (! p || ! link || link->generation != m.connectionGeneration || p->epoch != m.sourceEpoch || ! ready (*p)) return;
+    if (! p || ! link || link->generation != m.connectionGeneration || p->epoch != m.sourceEpoch
+        || ! ready (*p, m.requestId, packetRevision)) return;
     const bool requestSide = towardsSource (m.command);
     const auto origin = requestSide ? p->requester : p->source;
     if (origin == self || from != (self == c::hostParticipant ? origin : c::hostParticipant)) return;
@@ -295,6 +321,7 @@ void CollabRawControl::forward (Path& p, const Message& m, uint64_t now)
         // A stop can win the race against the very first start.
         if (id >= p.id)
         {
+            if (id > p.id) p.requestRevision = 0;
             p.finish (RawStatus::stopped);
             p.id = p.ended = id;
         }
@@ -326,6 +353,7 @@ void CollabRawControl::forward (Path& p, const Message& m, uint64_t now)
         if (id > p.id)
         {
             p.begin (id, now);
+            p.requestRevision = revision;
             p.deadline = now + leaseMs;
             if (! relay) p.status = RawStatus::approved;
         }
@@ -388,11 +416,12 @@ void CollabRawControl::reply (Path& p, const Message& m, uint64_t now)
     if (relay) sendTo (p.requester, m);
 }
 
-bool CollabRawControl::authorized (uint32_t source, uint32_t epoch, c::RawKey key, uint64_t now) const noexcept
+bool CollabRawControl::authorized (uint32_t source, uint32_t epoch, c::RawKey key, uint64_t now,
+                                   c::Revision packetRevision) const noexcept
 {
     const auto* p = path (key.requesterId, source);
     return p && p->epoch == epoch && p->status == RawStatus::approved && p->id == key.requestId
-        && now < p->deadline && ready (*p);
+        && now < p->deadline && ready (*p, key.requestId, packetRevision);
 }
 c::RawKeys CollabRawControl::outgoing (uint64_t now) const noexcept
 {
@@ -403,9 +432,10 @@ c::RawKeys CollabRawControl::outgoing (uint64_t now) const noexcept
             out[n++] = { p.requester, p.id }; // roster is sorted by participant id
     return out;
 }
-bool CollabRawControl::acceptFrame (uint32_t source, uint32_t epoch, c::RawKey key, uint64_t frame, uint64_t now) noexcept
+bool CollabRawControl::acceptFrame (uint32_t source, uint32_t epoch, c::RawKey key, uint64_t frame, uint64_t now,
+                                    c::Revision packetRevision) noexcept
 {
-    if (! authorized (source, epoch, key, now)) return false;
+    if (! authorized (source, epoch, key, now, packetRevision)) return false;
     auto& p = *path (key.requesterId, source);
     const auto packet = frame / framesPerPacket;
     if (packet > p.newest)

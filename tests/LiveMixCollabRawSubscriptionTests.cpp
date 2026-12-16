@@ -11,8 +11,9 @@ namespace
 using C = c::RawCommand;
 struct Star
 {
-    struct Wire { uint32_t from, to; c::RawControl m; };
+    struct Wire { uint32_t from, to; c::RawControl m; c::Revision revision = 0; };
     std::array<std::unique_ptr<CollabRawControl>, 4> nodes;
+    std::array<c::Revision, 4> confirmed {};
     std::deque<Wire> wire;
     uint64_t ms = 0;
     RosterSnapshot roster = collabtest::rosterFor ({ 1, 2, 3 });
@@ -20,7 +21,7 @@ struct Star
     {
         for (uint32_t n = 1; n <= 3; ++n)
             nodes[n] = std::make_unique<CollabRawControl> ([this, n] (uint32_t to, const auto& m)
-                { wire.push_back ({ n, to, m }); }, n == 1 ? hostFeatures : c::rawFeatures);
+                { wire.push_back ({ n, to, m, confirmed[n == 1 ? to : n] }); }, n == 1 ? hostFeatures : c::rawFeatures);
         install();
     }
     void install()
@@ -28,20 +29,20 @@ struct Star
         for (uint32_t n = 1; n <= 3; ++n)
             if (findMember (roster, n)) nodes[n]->install (roster, n);
     }
-    void ack()
+    void ack (uint32_t n)
     {
-        for (uint32_t n : { 2u, 3u })
-        {
-            nodes[1]->acknowledge (n, 10 * n);
-            nodes[n]->acknowledge (1, 10 * n);
-        }
+        if (! findMember (roster, n)) return;
+        confirmed[n] = roster.revision;
+        nodes[1]->acknowledge (n, 10 * n);
+        nodes[n]->acknowledge (1, 10 * n);
     }
+    void ack() { ack (2); ack (3); }
     void tick (uint64_t t)
     {
         ms = t;
         for (uint32_t n = 1; n <= 3; ++n) nodes[n]->tick (ms);
     }
-    void deliver (const Wire& w) { nodes[w.to]->receive (w.from, w.m, ms); }
+    void deliver (const Wire& w) { nodes[w.to]->receive (w.from, w.m, ms, w.revision); }
     void drain()
     {
         while (! wire.empty()) { const auto w = wire.front(); wire.pop_front(); deliver (w); }
@@ -75,7 +76,7 @@ public:
         {
             Star s; s.tick (0);
             expect (s.wire.empty());
-            s.nodes[1]->acknowledge (2, 20); s.nodes[2]->acknowledge (1, 20);
+            s.ack (2);
             s.tick (0); s.drain(); s.tick (0); s.drain();
             expect (s.peer (2, 1).support == RawStatus::available && s.peer (1, 2).support == RawStatus::available);
             expect (s.peer (2, 3).support == RawStatus::checking);
@@ -163,7 +164,7 @@ public:
             expect (s.wire.empty());
             s.nodes[2]->stop (3, id, 5); s.drain(); s.deliver (start);
             expect (s.take().m.command == C::rejected && s.nodes[3]->outgoing (5) == c::RawKeys {});
-            s.nodes[3]->receive (1, { C::start, 0, {}, 2, 3, 1, id, 0, 30 }, 10);
+            s.nodes[3]->receive (1, { C::start, 0, {}, 2, 3, 1, id, 0, 30 }, 10, 1);
             expect (s.take().m.command == C::rejected && s.nodes[3]->outgoing (10) == c::RawKeys {});
         }
 
@@ -172,11 +173,11 @@ public:
             Star s; s.connect(); const auto id = s.start (2, 3);
             auto rejection = s.take().m;
             rejection.command = C::rejected; rejection.reason = c::RawReason::relayUnavailable;
-            s.nodes[2]->receive (1, rejection, 0);
+            s.nodes[2]->receive (1, rejection, 0, 1);
             expect (s.peer (2, 3).status == RawStatus::rejected && s.peer (2, 3).reason == c::RawReason::relayUnavailable);
             const auto next = s.start (2, 3); s.drain();
             expect (next > id && s.peer (2, 3).status == RawStatus::approved);
-            s.nodes[2]->receive (1, rejection, 1);
+            s.nodes[2]->receive (1, rejection, 1, 1);
             expect (s.peer (2, 3).status == RawStatus::approved);
             s.nodes[2]->stop (3, next, 10);
             for (uint64_t t = 210; t <= 4010; t += 200) s.nodes[2]->tick (t);
@@ -196,12 +197,74 @@ public:
                 const auto keys = s.nodes[n]->outgoing (3500);
                 expect (keys[0].requestId && keys[1].requestId && keys[0].requesterId < keys[1].requesterId);
             }
+            const auto hostKey = s.nodes[1]->outgoing (3500)[1];
+            const auto guestKey = s.nodes[3]->outgoing (3500)[0];
+            const auto departed = s.nodes[3]->outgoing (3500)[1];
             s.nodes[1]->disconnect (2); s.nodes[2]->close(); s.wire.clear();
             s.roster = collabtest::rosterFor ({ 1, 3 }, 2); s.install();
-            expect (s.nodes[1]->outgoing (3500) == c::RawKeys {} && s.nodes[3]->outgoing (3500) == c::RawKeys {});
+            expect (s.nodes[1]->outgoing (3500) == c::RawKeys { hostKey });
+            expect (s.nodes[3]->outgoing (3500) == c::RawKeys { guestKey });
+            expect (! s.nodes[1]->authorized (3, 1, departed, 3500) && s.nodes[2]->outgoing (3500) == c::RawKeys {});
+            expect (s.nodes[3]->acceptFrame (1, 1, hostKey, 120, 3500, 1));
+            expect (s.nodes[1]->acceptFrame (3, 1, guestKey, 120, 3500, 1));
             s.ack(); s.tick (4000); s.drain();
             expect (s.nodes[3]->outgoing (4000)[0].requesterId == 1 && s.nodes[1]->outgoing (4000)[0].requesterId == 3);
             expect (s.peer (3, 2).status == RawStatus::left && s.peer (1, 2).status == RawStatus::left);
+        }
+
+        beginTest ("a third participant joins and restarts: only the original pair can exchange raw before ACK");
+        {
+            Star s; s.roster = collabtest::rosterFor ({ 1, 2 }); s.install(); s.connect();
+            const c::RawKey host { 2, s.start (2, 1) }, guest { 1, s.start (1, 2) };
+            s.drain();
+            s.roster = collabtest::rosterFor ({ 1, 2, 3 }, 2); s.install();
+            const c::RawKey third { 1, s.start (1, 3) };
+            const c::RawKey newcomer { 3, s.start (3, 1) };
+            s.tick (500); s.drain();
+            expect (s.nodes[1]->outgoing (500) == c::RawKeys { host } && s.nodes[2]->outgoing (500) == c::RawKeys { guest });
+            expect (s.nodes[3]->outgoing (500) == c::RawKeys {} && ! s.nodes[3]->authorized (1, 1, newcomer, 500));
+            s.ack (2); s.tick (1000); s.drain();
+            expect (s.nodes[3]->outgoing (1000) == c::RawKeys {} && s.nodes[1]->outgoing (1000) == c::RawKeys { host });
+            s.ack (3); s.tick (1500); s.drain(); s.tick (1500); s.drain();
+            expect (s.nodes[3]->outgoing (1500) == c::RawKeys { third } && s.nodes[1]->outgoing (1500)[1] == newcomer);
+            expect (! s.nodes[1]->acceptFrame (3, 1, third, 120, 1500, 1));
+            expect (s.nodes[1]->acceptFrame (3, 1, third, 120, 1500, 2));
+
+            ++s.roster.revision; ++s.roster.members[2].streamEpoch; s.install();
+            s.tick (2000); s.drain();
+            expect (s.nodes[3]->outgoing (2000) == c::RawKeys {} && ! s.nodes[1]->authorized (3, 1, third, 2000));
+            expect (s.nodes[1]->acceptFrame (2, 1, guest, 120, 2000, 2) && s.nodes[2]->acceptFrame (1, 1, host, 120, 2000, 2));
+            s.nodes[2]->stop (1, host.requestId, 2000); s.drain();
+            expect (s.nodes[1]->outgoing (2000) == c::RawKeys { newcomer });
+            const auto next = s.start (2, 1); s.drain();
+            expect (s.nodes[1]->outgoing (2000) == c::RawKeys { newcomer });
+            s.ack(); s.tick (2500); s.drain(); s.tick (2500); s.drain();
+            expect (s.nodes[1]->outgoing (2500)[0] == c::RawKey { 2, next });
+            expect (! s.nodes[2]->acceptFrame (1, 1, { 2, next }, 240, 2500, 2));
+            expect (s.nodes[2]->acceptFrame (1, 1, { 2, next }, 240, 2500, 3));
+            expect (s.nodes[3]->outgoing (2500)[0].requestId > third.requestId);
+        }
+
+        beginTest ("a host device restart keeps the guest relay renewing across different link revisions");
+        {
+            Star s; s.connect();
+            const c::RawKey key { 2, s.start (2, 3) };
+            s.drain();
+            ++s.roster.revision; ++s.roster.members[0].streamEpoch; s.install();
+            s.ack (3);
+            for (uint64_t t = 500; t <= 3000; t += 500)
+            {
+                s.tick (t); s.drain();
+                expect (s.nodes[3]->outgoing (t) == c::RawKeys { key });
+                expect (s.nodes[1]->acceptFrame (3, 1, key, t * 48, t, 2));
+                expect (s.nodes[2]->acceptFrame (3, 1, key, t * 48, t, 1));
+            }
+            s.ack (2);
+            expect (! s.nodes[2]->acceptFrame (3, 1, key, 3000 * 48, 3000, 2));
+            expect (s.nodes[2]->acceptFrame (3, 1, key, 3000 * 48 + 120, 3000, 1));
+            s.nodes[1]->acknowledge (2, 21);
+            expect (! s.nodes[1]->authorized (3, 1, key, 3000));
+            expect (s.nodes[3]->outgoing (5000) == c::RawKeys {});
         }
 
         beginTest ("relay requires real started, duplicates and audio cannot keep a dead request alive");
@@ -213,10 +276,10 @@ public:
             s.drain(); expect (s.nodes[1]->authorized (3, 1, key, 0));
             s.tick (500); const auto renew = s.take(); s.deliver (renew); s.drain();
             s.ms = 2400; s.deliver (start); s.deliver (renew); s.drain();
-            expect (s.nodes[1]->acceptFrame (3, 1, key, 120, 2499));
-            expect (! s.nodes[1]->acceptFrame (3, 1, key, 120, 2499));
-            expect (s.nodes[1]->acceptFrame (3, 1, key, 0, 2499));
-            expect (! s.nodes[1]->acceptFrame (3, 1, { 2, id + 1 }, 240, 2499));
+            expect (s.nodes[1]->acceptFrame (3, 1, key, 120, 2499, 1));
+            expect (! s.nodes[1]->acceptFrame (3, 1, key, 120, 2499, 1));
+            expect (s.nodes[1]->acceptFrame (3, 1, key, 0, 2499, 1));
+            expect (! s.nodes[1]->acceptFrame (3, 1, { 2, id + 1 }, 240, 2499, 1));
             expect (s.nodes[3]->outgoing (2499)[0] == key);
             for (unsigned n : { 1u, 3u })
             {

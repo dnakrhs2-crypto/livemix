@@ -195,6 +195,7 @@ struct CollabTransport::Impl
         c::Revision offerRevision = 0;
         OfferV2 offer;
         RosterSnapshot acknowledged, pendingRoster;
+        c::Revision previousRawRevision = 0;
         std::array<Datagram, 64> output {};
         size_t outputRead = 0, outputCount = 0;
         std::array<QueuedRaw, 64> rawOutput {};
@@ -361,15 +362,22 @@ struct CollabTransport::Impl
     {
         return ! callbacks.isRosterInstalled || callbacks.isRosterInstalled (value);
     }
+    void confirmRoster (Link& l)
+    {
+        // An ACK and the last datagrams sent under the preceding ACK can cross.
+        if (l.acknowledged.revision != l.pendingRoster.revision)
+            l.previousRawRevision = l.acknowledged.revision;
+        l.acknowledged = l.pendingRoster; l.rosterAckPending = false;
+        l.txV2 = l.rxV2 = true; publishLink (l); linkState (l, State::connected);
+        if (rawReady (l) && l.acknowledged.revision == roster.revision) raw.acknowledge (l.id, l.generation);
+    }
     void acknowledgeInstalledRoster (Link& l)
     {
         if (! l.rosterAckPending || ! rosterReady (l.pendingRoster)) return;
         auto ack = controlHeader (c::Kind::rosterAck);
         ack.seq = l.rosterSeq; ack.rosterRevision = l.pendingRoster.revision;
         sendV2Control (l, ack);
-        l.acknowledged = l.pendingRoster; l.rosterAckPending = false;
-        l.txV2 = l.rxV2 = true; publishLink (l); linkState (l, State::connected);
-        if (rawReady (l)) raw.acknowledge (l.id, l.generation);
+        confirmRoster (l);
     }
     void sendRoster (Link& l, uint64_t now)
     {
@@ -445,7 +453,7 @@ struct CollabTransport::Impl
     bool rawReady (const Link& l) const noexcept
     {
         return l.enabled && ! l.web && l.bound && l.offerAccepted && l.txV2 && l.rxV2 && rosterInstalled
-            && ! l.rosterAckPending && l.acknowledged.revision == roster.revision && l.state == State::connected;
+            && l.acknowledged.revision != 0 && l.state == State::connected;
     }
     void clearRawQueue (Link& l)
     {
@@ -471,26 +479,28 @@ struct CollabTransport::Impl
         if (! l || ! rawReady (*l) || m.connectionGeneration != l->generation) return;
         std::array<uint8_t, c::rawControlBytes> bytes;
         auto h = controlHeader (c::Kind::rawControl);
+        h.rosterRevision = l->acknowledged.revision;
         h.payloadBytes = (uint16_t) writeRawControl (bytes.data(), bytes.size(), m);
         if (h.payloadBytes) sendV2Control (*l, h, bytes.data());
     }
     // Guests upload a single copy to the host. Downlinks always name just their recipient.
     c::RawKeys rawDestinations (const Link& l, const c::HeaderV2& h, const c::RawKeys& keys) const noexcept
     {
-        if (! rawReady (l) || ! canSend (l, h) || h.rosterRevision != roster.revision) return {};
+        if (! rawReady (l) || ! canSend (l, h)) return {};
         if (! starHost && (l.id != c::hostParticipant || h.origin != selfId || restartEpoch)) return {};
         const auto now = nowNs() / 1000000;
         c::RawKeys result {};
         size_t count = 0;
         for (auto key : keys)
             if (key.requesterId && (! starHost || key.requesterId == l.id)
-                && raw.authorized (h.origin, h.streamEpoch, key, now)) result[count++] = key;
+                && raw.authorized (h.origin, h.streamEpoch, key, now, h.rosterRevision)) result[count++] = key;
         return result;
     }
     void queueRaw (uint32_t destination, c::HeaderV2 h, const c::RawAudioView& view)
     {
         auto* l = linkFor (destination);
         if (! l) return;
+        h.rosterRevision = l->acknowledged.revision;
         const auto keys = rawDestinations (*l, h, view.keys);
         if (! keys[0].requestId) return;
         if (l->rawCount == l->rawOutput.size())
@@ -516,9 +526,11 @@ struct CollabTransport::Impl
                 if (item.generation == l.generation && keys[0].requestId)
                 {
                     Datagram d;
+                    auto h = item.header;
+                    h.rosterRevision = l.acknowledged.revision;
                     std::array<uint8_t, c::rawAudioBytes> bytes;
                     if (writeRawAudio (bytes.data(), bytes.size(), { keys, item.pcm.data() }))
-                        d.bytes = writePacketV2 (d.data.data(), d.data.size(), item.header, bytes.data());
+                        d.bytes = writePacketV2 (d.data.data(), d.data.size(), h, bytes.data());
                     if (! d.bytes) ++rawOutputDrops;
                     else
                     {
@@ -538,7 +550,7 @@ struct CollabTransport::Impl
         if (h.kind == c::Kind::rawControl)
         {
             c::RawControl m;
-            if (readRawControl (payload, h.payloadBytes, m)) raw.receive (l.id, m, now);
+            if (readRawControl (payload, h.payloadBytes, m)) raw.receive (l.id, m, now, h.rosterRevision);
             return;
         }
         c::RawAudioView v;
@@ -547,7 +559,7 @@ struct CollabTransport::Impl
         bool accepted = false;
         for (auto key : v.keys)
         {
-            if (! key.requesterId || ! raw.acceptFrame (h.origin, h.streamEpoch, key, h.firstFrame, now)) continue;
+            if (! key.requesterId || ! raw.acceptFrame (h.origin, h.streamEpoch, key, h.firstFrame, now, h.rosterRevision)) continue;
             if (key.requesterId == selfId)
             {
                 ++rawDelivered;
@@ -570,8 +582,8 @@ struct CollabTransport::Impl
     }
     void notifyRoster()
     {
+        // flushRaw rechecks each queued key against the installed paths and link generation.
         raw.install (roster, selfId);
-        for (auto& l : links) clearRawQueue (l);
         if (const auto* mine = findMember (roster, selfId)) v2OutputLatencyMs.store (mine->outputLatencyUs / 1000.0);
         if (callbacks.onRoster) callbacks.onRoster (roster);
     }
@@ -688,7 +700,11 @@ struct CollabTransport::Impl
             || h.linkSender != l.id || (starHost && h.origin != l.id)) return;
         if (h.kind == c::Kind::rawControl || h.kind == c::Kind::rawAudio)
         {
-            if (! fromWeb && rawReady (l) && h.rosterRevision == roster.revision)
+            // The guest may have sent its ACK before the host sees it. Only a
+            // request already confirmed on this link can span that transition.
+            if (! fromWeb && rawReady (l)
+                && (h.rosterRevision == l.acknowledged.revision || h.rosterRevision == l.previousRawRevision
+                    || (starHost && h.rosterRevision == l.pendingRoster.revision)))
                 receiveRaw (l, h, payload, d.arrival);
             return;
         }
@@ -755,8 +771,7 @@ struct CollabTransport::Impl
         else if (h.kind == c::Kind::rosterAck)
         {
             if (! starHost || ! l.offerAccepted || h.rosterRevision != l.pendingRoster.revision || h.seq != l.rosterSeq) return;
-            l.acknowledged = l.pendingRoster; l.txV2 = l.rxV2 = true; publishLink (l); linkState (l, State::connected);
-            if (rawReady (l)) raw.acknowledge (l.id, l.generation);
+            confirmRoster (l);
         }
         else if (h.kind == c::Kind::streamRestart)
         {

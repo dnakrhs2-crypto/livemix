@@ -35,12 +35,14 @@ public:
     void request (uint32_t source, uint64_t handle, uint64_t now);
     void stop (uint32_t source, uint64_t handle, uint64_t now);
     void tick (uint64_t now);
-    void receive (uint32_t from, const contracts::RawControl&, uint64_t now);
+    void receive (uint32_t from, const contracts::RawControl&, uint64_t now, contracts::Revision packetRevision);
     using Peers = std::array<RawPeerState, contracts::remoteSlots>;
     Peers peers() const noexcept;
     contracts::RawKeys outgoing (uint64_t now) const noexcept;
-    bool authorized (uint32_t source, uint32_t epoch, contracts::RawKey, uint64_t now) const noexcept;
-    bool acceptFrame (uint32_t source, uint32_t epoch, contracts::RawKey, uint64_t firstFrame, uint64_t now) noexcept;
+    bool authorized (uint32_t source, uint32_t epoch, contracts::RawKey, uint64_t now,
+                     contracts::Revision packetRevision = 0) const noexcept;
+    bool acceptFrame (uint32_t source, uint32_t epoch, contracts::RawKey, uint64_t firstFrame, uint64_t now,
+                      contracts::Revision packetRevision) noexcept;
 
 private:
     using Message = contracts::RawControl;
@@ -59,6 +61,7 @@ private:
         uint32_t requester = 0, source = 0, epoch = 0;
         Probe probe;
         uint64_t ended = 0, id = 0, handle = 0;
+        contracts::Revision requestRevision = 0; // first start on confirmed links, also covers its stop
         RawStatus status = RawStatus::stopped;
         Reason reason = Reason::none;
         uint32_t renewal = 0, confirmed = 0;
@@ -71,13 +74,14 @@ private:
     struct Member
     {
         uint32_t id = 0, generation = 0;
+        contracts::Revision acknowledged = 0;
         bool connected = false, web = false;
     };
     using Paths = std::array<Path, contracts::maxParticipants * contracts::remoteSlots>;
     Path* path (uint32_t requester, uint32_t source) noexcept;
     const Path* path (uint32_t requester, uint32_t source) const noexcept;
     const Member* member (uint32_t) const noexcept;
-    bool ready (const Path&) const noexcept;
+    bool ready (const Path&, uint64_t requestId, contracts::Revision packetRevision = 0) const noexcept;
     RawStatus support (const Path&) const noexcept;
     void emit (const Path&, Command, uint64_t id = 0, uint32_t renewal = 0, Reason = Reason::none);
     void sendTo (uint32_t destination, Message);
@@ -89,6 +93,7 @@ private:
     std::array<Member, contracts::maxParticipants> members {};
     Paths paths {};
     uint64_t session = 0;
+    contracts::Revision revision = 0;
     uint32_t self = 0;
     Send send;
     uint8_t features;

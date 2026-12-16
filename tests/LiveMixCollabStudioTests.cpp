@@ -111,12 +111,25 @@ struct RecordingRoom
     }
 };
 
+// Leave the message-thread roster installation pending while UDP and audio run.
+bool waitForTransport (const std::function<bool()>& done)
+{
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + 2500;
+    while (! done())
+    {
+        if (juce::Time::getMillisecondCounterHiRes() >= deadline) return false;
+        juce::Thread::sleep (2);
+    }
+    return true;
+}
+
 // No audio driver runs in the fixtures. Send a few blocks, let the real UDP
 // worker publish them, then run the same number of device callbacks.
 struct NativeStream
 {
     RecordingRoom& room;
     V2Fixture& guest;
+    uint32_t source;
     CollabPlayoutW1a reference;
     std::array<std::vector<float>, 2> expected;
     juce::AudioBuffer<float> output { 2, frames };
@@ -126,7 +139,7 @@ struct NativeStream
     unsigned measuredCalls = 0;
 #endif
 
-    NativeStream (RecordingRoom& r, V2Fixture& g) : room (r), guest (g)
+    NativeStream (RecordingRoom& r, V2Fixture& g, uint32_t sender = 2) : room (r), guest (g), source (sender)
     {
         MixSession session;
         session.addChannel();
@@ -163,14 +176,14 @@ struct NativeStream
                 guest.engine.renderBlock (input, 2, output.getArrayOfWritePointers(), 2, frames);
                 ++rawSent;
                 Header h;
-                h.sender = 2; h.firstFrame = next * frames; h.frames = frames; h.payloadBytes = audioBytes;
+                h.sender = source; h.firstFrame = next * frames; h.frames = frames; h.payloadBytes = audioBytes;
                 std::array<uint8_t, audioBytes> pcm;
                 packPcm24 (pcm.data(), l.data(), r.data(), frames);
                 reference.push (h, pcm.data(), next * 2500000);
             }
-            if (! until ([&]
+            if (! waitForTransport ([&]
             {
-                return room.host.engine.getCollab().getStats (0).received >= next
+                return room.host.engine.getCollab().getStats (source == 3 ? 1 : 0).received >= next
                     && Access::transport (*room.host.session).getRawStats().delivered >= rawSent;
             })) return false;
             for (int i = 0; i < 4; ++i)
@@ -251,6 +264,9 @@ public:
     void runTest() override
     {
         nativeTake();
+        rosterChanges (1);
+        rosterChanges (2);
+        rosterChanges (3);
         restartAndStop();
         webTake();
         application();
@@ -258,6 +274,7 @@ public:
 private:
     bool require (bool condition) { expect (condition); return condition; }
     void nativeTake();
+    void rosterChanges (uint32_t source);
     void restartAndStop();
     void webTake();
     void application();
@@ -369,6 +386,85 @@ void CollabStudioTests::nativeTake()
     expect (data.getMagnitude (0, total - 10 * frames, 10 * frames) == 0
             && data.getMagnitude (1, total - 10 * frames, 10 * frames) == 0);
     expect (data.getMagnitude (0, total - 20 * frames, 10 * frames) > 0.18f);
+}
+
+void CollabStudioTests::rosterChanges (uint32_t source)
+{
+    beginTest (source == 1 ? "guest records host through another guest joining, restarting and leaving"
+             : source == 2 ? "host records guest through another guest joining, restarting and leaving"
+                           : "guest records guest as the relay restarts its own stream and links ACK separately");
+    V2Service service;
+    RecordingRoom room (service);
+    V2Fixture singer (service), relay (service);
+    NativeStream stream (room, singer, source);
+    auto& recorder = room.host;
+    auto& host = source == 1 ? singer : source == 2 ? recorder : relay;
+    auto& guest = source == 2 ? singer : recorder;
+    if (! require (createRoom (host))) return;
+    guest.session->joinRoom ("0842", "First");
+    if (! require (guest.people (2))) return;
+    if (source == 3) singer.session->joinRoom ("0842", "Second");
+    auto& controller = room.controller;
+    if (! require (until ([&] { return readyToArm (controller, source); }))) return;
+    // A guest attaches with the host slot already present. Consume attach's
+    // rebuffer before the first reference packet, as a running device would.
+    room.render();
+    const auto id = trackFor (controller, source);
+    controller.setRecArm (id, true);
+    auto& receiver = Access::transport (*recorder.session);
+    auto& upstream = Access::transport (*host.session);
+    auto& downstream = Access::transport (*guest.session);
+    if (! require (until ([&] { return receiver.getRawPeer (source).status == RawStatus::approved
+                                     && singer.engine.getCollab().rawTicket(); }))) return;
+    const auto request = receiver.getRawPeer (source);
+    if (! require (stream.pump (8) && until ([&] { return controller.getPartnerState (id).readyToRecord; })
+                  && controller.record().isEmpty())) return;
+
+    // Publish the host table first, as in CollabSession. The guest worker sees
+    // the roster on UDP, but cannot ACK it until its audio table is installed.
+    auto roster = Access::roster (*host.session);
+    const auto change = [&] (uint32_t changed, uint32_t epoch)
+    {
+        const auto prior = roster.revision++;
+        host.engine.getCollab().applyRoster (roster, 1);
+        upstream.updateRoster (roster);
+        if (! waitForTransport ([&] { return downstream.getRawPeer (changed).sourceEpoch == epoch; })) return false;
+        if (source == 3)
+        {
+            singer.engine.getCollab().applyRoster (roster, 3);
+            if (! waitForTransport ([&] { return upstream.getStats (3).rosterRevision == roster.revision; })) return false;
+        }
+        if (! stream.pump (12, true)) return false; // 120 ms, twice the PLC limit
+        expect (upstream.getStats (2).rosterRevision == prior && downstream.getStats (1).rosterRevision == prior);
+        expect (receiver.getRawPeer (source) == request && controller.isRecording());
+        guest.engine.getCollab().applyRoster (roster, 2);
+        return waitForTransport ([&] { return upstream.getStats (2).rosterRevision == roster.revision; })
+            && stream.pump (6, true);
+    };
+    if (source == 3)
+    {
+        ++roster.members[0].streamEpoch;
+        if (! require (change (1, roster.members[0].streamEpoch))) return;
+        expectEquals (upstream.getRawStats().relayed, stream.rawSent);
+        expectEquals (upstream.getRawStats().delivered, uint64_t (0));
+    }
+    else
+    {
+        roster.members[2] = collabtest::rosterFor ({ 1, 2, 3 }).members[2];
+        roster.memberCount = 3;
+        if (! require (change (3, 1))) return;
+        ++roster.members[2].streamEpoch;
+        if (! require (change (3, 2))) return;
+        roster.memberCount = 2;
+        if (! require (change (3, 0))) return;
+    }
+    controller.stop();
+    const auto count = (source == 3 ? 1 : 3) * 18 * 4 * frames;
+    const auto q = controller.getTakeQuality (id);
+    expect (q.frames == count && ! q.silentFrames && ! q.playoutSilentFrames && ! q.concealedFrames);
+    expect (matchesTake (controller, id, 0, 0, 2, count, [&] (int ch, int n) { return stream.expected[ch][n]; }));
+    expectEquals (receiver.getRawStats().delivered, stream.rawSent);
+    expectEquals (Access::transport (*singer.session).getRawStats().droppedOutput, uint64_t (0));
 }
 
 void CollabStudioTests::restartAndStop()

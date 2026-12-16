@@ -596,12 +596,26 @@ public:
             audio.seq = 2; audio.firstFrame = 240;
             guest.send (port, audio, bytes.data()); guest.send (port, audio, bytes.data());
             expect (until ([&] { return host.trace->rawSize > 0; }));
+            // A packet already sent on the confirmed link can arrive after the
+            // third participant's roster ACK. Its replay under the new ACK is still a duplicate.
+            auto joined = room ({ 1, 2, 3 }); joined.revision = 2;
+            host.transport.updateRoster (joined);
+            expect (guest.v2 (c::Kind::roster, h, 2000, joined.revision));
+            ack.seq = h.seq; ack.rosterRevision = joined.revision; guest.send (port, ack);
+            expect (until ([&] { return host.transport.getStats (2).rosterRevision == joined.revision; }));
+            audio.seq = 3; audio.firstFrame = 360; guest.send (port, audio, bytes.data());
+            expect (until ([&] { return host.trace->rawSize == 2; }));
+            audio.rosterRevision = joined.revision; guest.send (port, audio, bytes.data());
+            audio.seq = 4; audio.firstFrame = 480; guest.send (port, audio, bytes.data());
+            expect (until ([&] { return host.trace->rawSize >= 3; }));
             host.transport.stopPartnerRaw (2, id);
             expect (until ([&] { return host.transport.getRawPeer (2).status == RawStatus::stopped; }));
-            audio.seq = 3; audio.firstFrame = 360; guest.send (port, audio, bytes.data());
-            guest.send (port, audioHeader (r, 2, 4), pcm.data());
+            audio.seq = 5; audio.firstFrame = 600; guest.send (port, audio, bytes.data());
+            guest.send (port, audioHeader (joined, 2, 5), pcm.data());
             expect (until ([&] { return host.trace->size == 1; }));
-            expect (host.trace->rawSize == 1 && host.trace->rawRecords[0].h.seq == 2 && ! host.trace->errors);
+            expect (host.trace->rawSize == 3 && host.trace->rawRecords[0].h.seq == 2
+                    && host.trace->rawRecords[1].h.rosterRevision == r.revision
+                    && host.trace->rawRecords[2].h.seq == 4 && ! host.trace->errors);
         }
 
         beginTest ("native handshake retries, address/origin/revision validation, restart ACK and independent disconnect");

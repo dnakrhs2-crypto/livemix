@@ -16,9 +16,10 @@ from telemetry import lower_priority, priority_job, redact_text
 
 PROBE = ROOT/'build/vs2022/LiveMixCollabProbe_artefacts/Release/LiveMixCollabProbe.exe'
 OLD = Path('C:/Users/claude/tools/claude_harness/lm_partner/old_probe/LiveMixCollabProbe.exe')
-CASES = ('P2', 'BOTH', 'P3', 'WEB', 'OLD', 'LEAVE', 'RESTART')
+CASES = ('P2', 'BOTH', 'P3', 'P3CHURN', 'P3RELAY', 'WEB', 'OLD', 'LEAVE', 'RESTART')
 NICK = {name.removeprefix('R9-'): name for name in VOICE_NAMES}
 RECORD = {'P2': {'H': ['N1']}, 'BOTH': {'H': ['N1'], 'N1': ['H']},
+          'P3CHURN': {'H': ['N1'], 'N1': ['H']}, 'P3RELAY': {'N1': ['N2']},
           'P3': {'H': ['N1', 'N2'], 'N1': ['N2']}, 'WEB': {'H': ['Web'], 'N1': ['Web']},
           'RESTART': {'H': ['N1']}, 'LEAVE': {'H': ['N1']}}
 
@@ -158,9 +159,59 @@ def packet_checks(name, states, result):
             and h['relayed'] == sum(p['decoded'] for p in a['paths'])
             and sum(p['decoded'] for p in h['paths']) == a['sent'] + b['sent']
             and h['delivered'] > 0)
+    elif name == 'P3CHURN':
+        # Codec paths span both connections even though transport totals reset on leave.
+        checks['third stays idle'] = not raw['N2']['paths']
+    elif name == 'P3RELAY':
+        h = raw['H']
+        checks['relay only'] = (h['delivered'] == 0 and h['sent'] == h['relayed'] > 0
+                                and all(p['origin'] == ids['N2'] and p['requesters'] == [ids['N1']]
+                                        for p in h['paths']))
     elif name == 'P2':
         checks['lossless UDP'] = (raw['N1']['sent'] == sum(p['decoded'] for p in raw['H']['paths'])
                                   and raw['H']['received'] == raw['H']['delivered'] > 0)
+
+
+def roster_changes(nodes, code, result):
+    name, checks, start = result['name'], result['checks'], result['start']
+
+    def checkpoint(stage, before):
+        marks = result[stage] = {r: nodes[r].mark() for r in start}
+        for role, (source,) in RECORD[name].items():
+            initial = track(start[role], NICK[source])
+            current = track(marks[role], NICK[source])
+            advanced = marks[role]['session']['rosterRevision'] > before[role]['session']['rosterRevision']
+            checks[f'{role} {stage}'] = (advanced and marks[role]['studio']['recording'] and current['armed']
+                                         and all(current[k] == initial[k] for k in
+                                                 ('id', 'connection', 'streamEpoch', 'handle', 'wireRequest')))
+        return marks
+
+    before = start
+    third = nodes['N2'] if name == 'P3CHURN' else nodes['H']
+    if name == 'P3CHURN':
+        original = third.status()['session']['selfId']
+        time.sleep(2)
+        command(third, 'leave')
+        for role in start:
+            nodes[role].ready(2)
+        away = checkpoint('away', start)
+        time.sleep(2)
+        command(third, 'join', code=code)
+        for p in nodes.values():
+            p.ready(3)
+        before = checkpoint('back', away)
+        checks['new participant'] = original != third.status()['session']['selfId']
+
+    # In a three-person relay the host is the only other microphone.
+    participant = third.status()['session']['selfId']
+    def epoch(state):
+        return next(p['streamEpoch'] for p in state['session']['people'] if p['id'] == participant)
+
+    time.sleep(2.5)
+    command(third, 'reopen', rate=44100)
+    wait_for(lambda: all(epoch(nodes[r].status()) > epoch(before[r]) for r in start), 12, 'third device restart')
+    checkpoint('reopened', before)
+    time.sleep(2.5)
 
 
 def measure(args, pool, folder, api, name, result):
@@ -170,7 +221,7 @@ def measure(args, pool, folder, api, name, result):
     tones = {source for sources in plan.values() for source in sources if source != 'Web'}
     checks = result['checks']
     try:
-        code = room(args, folder, api, nodes, 3 if name == 'P3' else 2, web=name == 'WEB')
+        code = room(args, folder, api, nodes, 3 if name in ('P3', 'P3CHURN', 'P3RELAY') else 2, web=name == 'WEB')
         if name == 'WEB':
             invite_path = nodes['H'].output/'invite.txt'
             invite = wait_for(lambda: invite_path.read_text(encoding='utf-8-sig') if invite_path.is_file() else '',
@@ -191,7 +242,9 @@ def measure(args, pool, folder, api, name, result):
             arm(nodes[role], [NICK[s] for s in sources], microphones)
         start = result['start'] = {r: command(nodes[r], 'studioRecord') for r in plan}
         seconds = 20 if name == 'P2' else 5
-        if name in ('LEAVE', 'RESTART'):
+        if name in ('P3CHURN', 'P3RELAY'):
+            roster_changes(nodes, code, result)
+        elif name in ('LEAVE', 'RESTART'):
             time.sleep(2.5)
             guest, host, nick = nodes['N1'], nodes['H'], NICK['N1']
             initial = track(start['H'], nick)
@@ -262,6 +315,9 @@ def measure(args, pool, folder, api, name, result):
                 f['playoutDelta'] = loss_delta(start[role], end[role], f['nick'])
                 if name == 'P2':
                     checks['zero loss'] = not any(f['playoutDelta'].values())
+                if name in ('P3CHURN', 'P3RELAY'):
+                    # The two sine channels can cross zero together for one sample.
+                    checks[role + ' continuous WAV'] = f['longestZeros'] <= 1 and not any(f['playoutDelta'].values())
 
 
 def loss_delta(start, end, nick):
