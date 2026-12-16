@@ -524,7 +524,8 @@ void StudioTests::duplicateFiles()
     for (int i = 2; i < Session::maxAddedTracks; ++i)
         expect (! Edit::duplicateTrack (s, mic.id).isNull());
     expect (Edit::duplicateTrack (s, two).isNull());
-    expect (syncTracks (s, live) && s.tracks.size() == Session::maxRecordingTracks && s.tracks[24].duplicateNumber == 25);
+    expect (syncTracks (s, live) && s.tracks.size() == MixSession::maxChannels + Session::maxAddedTracks
+            && s.tracks[24].duplicateNumber == 25);
     expect (SessionFile::save (s, file).wasOk() && SessionFile::load (file, loaded).wasOk() && loaded.tracks.size() == 32);
     live.front().id = juce::Uuid();
     expect (syncTracks (s, live) && ! s.findTrack (two)->hasChannel && Edit::duplicateTrack (s, live.front().id).isNull());

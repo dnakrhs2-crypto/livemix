@@ -20,7 +20,8 @@ auto fields (const Clip& c)
 }
 auto fields (const Track& t)
 {
-    return std::tie (t.id, t.channelId, t.deviceInputFirst, t.duplicateNumber, t.name, t.stereo, t.hasChannel, t.solo, t.mute, t.height);
+    return std::tie (t.id, t.channelId, t.deviceInputFirst, t.duplicateNumber, t.partner, t.name, t.stereo, t.hasChannel,
+                     t.solo, t.mute, t.height);
 }
 bool sameContents (const Session& a, const Session& b)
 {
@@ -93,7 +94,11 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
 {
     Impl (StudioController& c, StudioEngine& e, MixDocument& d, LiveMixSettings& prefs)
         : owner (c), engine (e), doc (d), settings (prefs) { engine.deviceChanges.addChangeListener (this); }
-    ~Impl() override { engine.deviceChanges.removeChangeListener (this); }
+    ~Impl() override
+    {
+        if (directory) directory->partnerChanges.removeChangeListener (this);
+        engine.deviceChanges.removeChangeListener (this);
+    }
     void changed() { if (owner.onChanged) owner.onChanged(); }
     void timerCallback() override { owner.backupIfChanged (juce::Time::getCurrentTime()); }
     void publish()
@@ -127,8 +132,13 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
         session.sampleRate = rate;
         return true;
     }
-    void changeListenerCallback (juce::ChangeBroadcaster*) override
+    void changeListenerCallback (juce::ChangeBroadcaster* source) override
     {
+        if (directory && source == &directory->partnerChanges)
+        {
+            if (open) owner.syncPartners();
+            return;
+        }
         if (transportStarted && ! takeStarted && ! engine.isPlaying()) owner.stop();
         else
         {
@@ -146,6 +156,124 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
     {
         const bool rateChanged = followDeviceRate();
         return syncTracks (session, channels()) || rateChanged;
+    }
+    struct PartnerRuntime
+    {
+        PartnerTrackState state;
+        std::uint64_t connection = 0, requestId = 0;
+    };
+    void attach (PartnerDirectory* next)
+    {
+        cancelAll();
+        if (directory) directory->partnerChanges.removeChangeListener (this);
+        directory = next;
+        links.clear();
+        partners.clear();
+        if (directory) directory->partnerChanges.addChangeListener (this);
+    }
+    void cancel (PartnerRuntime& p)
+    {
+        const auto number = std::exchange (p.requestId, 0);
+        p.state.armRequested = p.state.armed = p.state.readyToRecord = false;
+        if (directory && number) directory->stop (p.state.participantId, number);
+    }
+    void cancelAll()
+    {
+        engine.setPartnerInputs (nullptr, {});
+        for (auto& [id, p] : partners)
+        {
+            cancel (p);
+            if (auto* t = session.findTrack (id)) t->recArm = false;
+            if (gesture)
+                if (auto* t = gesture->findTrack (id)) t->recArm = false;
+        }
+    }
+    // New rows are not undo steps. Keep their original UUIDs across edits predating
+    // the connection, including while a drag preview is based on an older snapshot.
+    void rememberPartner (const Track& t)
+    {
+        const auto append = [&] (Session& snapshot)
+        {
+            int count = 0;
+            for (const auto& other : snapshot.tracks)
+                if (other.partner)
+                {
+                    if (other.partner->nickname == t.partner->nickname && other.partner->ordinal == t.partner->ordinal) return;
+                    ++count;
+                }
+            if (count < Session::maxPartnerTracks) snapshot.tracks.push_back (t);
+        };
+        if (gesture) append (*gesture);
+        for (auto* stack : { &history.undoStack, &history.redoStack })
+            for (auto& snapshot : *stack) append (snapshot);
+    }
+    bool refreshPartners()
+    {
+        const auto before = session.tracks.size();
+        const bool edited = syncPartnerTracks (session, directory ? directory->peers() : std::vector<PartnerPeer>(), links);
+        for (auto i = before; i < session.tracks.size(); ++i) rememberPartner (session.tracks[i]);
+
+        // Cancel departed, replaced and deleted sources before matching the new occupants.
+        for (auto& [id, p] : partners)
+        {
+            if (! p.state.participantId) continue;
+            if (session.findTrack (id) && std::any_of (links.begin(), links.end(), [&] (const auto& l) {
+                return l.trackId == id && l.peer.participantId == p.state.participantId && l.peer.connection == p.connection;
+            })) continue;
+            cancel (p);
+            p.state.participantId = 0;
+            p.state.status = PartnerStatus::disconnected;
+            if (auto* t = session.findTrack (id)) t->recArm = false;
+            if (gesture)
+                if (auto* t = gesture->findTrack (id)) t->recArm = false;
+        }
+
+        PartnerInputs inputs {};
+        size_t slot = 0;
+        for (const auto& link : links)
+        {
+            auto* t = session.findTrack (link.trackId);
+            if (! t) continue; // deleted or at the limit
+            const auto& peer = link.peer;
+            auto& p = partners[t->id];
+            auto& state = p.state;
+            p.connection = peer.connection;
+            if (! state.armRequested) state = {};
+            state.participantId = peer.participantId;
+            state.isWeb = peer.web;
+            state.streamEpoch = peer.streamEpoch;
+            state.status = peer.support;
+            if (state.armRequested)
+            {
+                if (p.requestId)
+                    static_cast<PartnerRequestState&> (state) = directory->state (peer.participantId, p.requestId);
+                else
+                {
+                    state.status = PartnerStatus::requestFailed;
+                    state.failure = PartnerFailure::unavailable;
+                }
+                if (peer.support != PartnerStatus::readyToArm) state.status = peer.support;
+                if (state.status == PartnerStatus::receiving && (! state.streamEpoch || state.streamEpoch != peer.streamEpoch))
+                    state.status = PartnerStatus::recovering;
+                if (state.status == PartnerStatus::disconnected)
+                    cancel (p);
+                else
+                {
+                    state.armed = state.readyToRecord = state.status == PartnerStatus::receiving;
+                    inputs[slot++] = { t->id, peer.participantId, p.requestId, state.armed ? state.streamEpoch : 0u, t->stereo ? 2 : 1 };
+                }
+            }
+            t->recArm = state.armed;
+            if (gesture)
+                if (auto* prior = gesture->findTrack (t->id))
+                {
+                    prior->recArm = t->recArm;
+                    prior->partner = t->partner;
+                    prior->stereo = t->stereo;
+                }
+        }
+        engine.setPartnerInputs (directory, inputs);
+        return edited;
     }
     template <typename F> void visitHistoryAndClipboard (F visit)
     {
@@ -175,9 +303,13 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
         opened = session;
         if (open) startTimer (backupIntervalMs);
     }
-    void reset (Session next, const juce::File& path, const juce::File& backup = {})
+    void reset (Session next, const juce::File& path, const juce::File& backup = {}, std::vector<PartnerLink> initial = {})
     {
         owner.cancelImport();
+        cancelAll();
+        partners.clear();
+        links = std::move (initial);
+        engine.clearTakeQuality();
         session = std::move (next);
         backupFile = backup;
         working = {};
@@ -192,6 +324,7 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
         if (! session.tracks.empty()) selection.tracks.push_back (session.tracks.front().id);
         saved = session;
         rememberFile (path);
+        if (open) refreshPartners();
         publish();
     }
     template <typename F> bool edit (F&& operation)
@@ -228,6 +361,7 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
         syncTracks (stack.back(), channels());
         if (undo) history.undo (session);
         else history.redo (session);
+        if (open) refreshPartners();
         selection.start = selection.end = session.playhead;
         followDeviceRate();
         publish();
@@ -250,6 +384,9 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
     StudioEngine& engine;
     MixDocument& doc;
     LiveMixSettings& settings;
+    PartnerDirectory* directory = nullptr;
+    std::vector<PartnerLink> links;
+    std::map<juce::Uuid, PartnerRuntime> partners;
     Session session, saved, opened;
     std::map<juce::File, Session> lastBackups;
     Selection selection;
@@ -347,8 +484,10 @@ juce::Result StudioController::useFolder (const juce::File& folder, bool openExi
     Session next;
     if (const auto rate = impl->engine.deviceRate(); rate > 0) next.sampleRate = rate;
     syncTracks (next, impl->channels());
+    std::vector<PartnerLink> initial;
+    if (impl->open && impl->directory) syncPartnerTracks (next, impl->directory->peers(), initial);
     auto result = SessionFile::save (next, file);
-    if (result.wasOk()) { stop(); impl->reset (std::move (next), file); }
+    if (result.wasOk()) { stop(); impl->reset (std::move (next), file, {}, std::move (initial)); }
     else if (dest != folder) removeEmptyDirectory (dest);
     return result;
 }
@@ -446,11 +585,20 @@ void StudioController::togglePlay()
     impl->transportStarted = impl->engine.play (impl->origin);
     impl->changed();
 }
-juce::String StudioController::record()
+RecordingBlock StudioController::recordingBlock() const
 {
-    if (isRecording()) return {};
+    return isImporting() ? RecordingBlock::importing : impl->engine.recordingBlock();
+}
+juce::String StudioController::record (RecordingBlock* blocked)
+{
+    if (isRecording())
+    {
+        if (blocked) *blocked = RecordingBlock::recording;
+        return {};
+    }
     if (isImporting())
     {
+        if (blocked) *blocked = RecordingBlock::importing;
         const auto reason = tr ("오디오를 불러오는 중입니다.");
         if (onMessage) onMessage (reason);
         return reason;
@@ -458,9 +606,20 @@ juce::String StudioController::record()
     if (impl->transportStarted && ! isPlaying()) stop();
     endGesture();
     syncChannels();
+    if (impl->open && impl->directory)
+    {
+        syncPartners();
+        if (recordingBlock() == RecordingBlock::partnerNotReady)
+        {
+            if (blocked) *blocked = RecordingBlock::partnerNotReady;
+            const auto reason = tr ("합방 상대의 원음이 아직 연결되지 않았습니다.");
+            if (onMessage) onMessage (reason);
+            return reason;
+        }
+    }
     const auto from = getPlayhead();
     const auto working = getWorkingFolder();
-    const auto reason = impl->engine.record (from, working.getChildFile ("Audio Files"), impl->historyFiles());
+    const auto reason = impl->engine.record (from, working.getChildFile ("Audio Files"), impl->historyFiles(), blocked);
     if (reason.isNotEmpty())
     {
         if (onMessage) onMessage (reason);
@@ -578,7 +737,18 @@ bool StudioController::deleteTrack (const juce::Uuid& id)
 {
     if (! canDeleteTrack (id)) return false;
     endGesture();
-    return impl->edit ([&] (Session& s) { return Edit::deleteTrack (s, id); });
+    const auto trackId = id;
+    if (! impl->session.findTrack (trackId)->partner)
+        return impl->edit ([&] (Session& s) { return Edit::deleteTrack (s, trackId); });
+    for (auto& link : impl->links)
+        if (link.trackId == trackId) link.deletedByUser = true;
+    if (auto it = impl->partners.find (trackId); it != impl->partners.end())
+        impl->cancel (it->second);
+    impl->history.push (impl->session);
+    Edit::deleteTrack (impl->session, trackId);
+    if (impl->open) impl->refreshPartners();
+    impl->publish();
+    return true;
 }
 bool StudioController::beginGesture()
 {
@@ -612,12 +782,31 @@ bool StudioController::setFades (const juce::Uuid& id, Frames in, Frames out)
 }
 bool StudioController::hasRecordingInput (const Track& track) const noexcept
 {
+    if (track.partner)
+    {
+        const auto state = getPartnerState (track.id);
+        return state.canArm || state.armRequested;
+    }
     return track.hasRecordingInput (impl->engine.activeDeviceInputs());
 }
 void StudioController::setRecArm (const juce::Uuid& id, bool on)
 {
     // the transport's, not an edit (a session opens with all ● off): no undo step, no unsaved change
     auto* track = impl->session.findTrack (id);
+    if (track && track->partner)
+    {
+        const auto state = getPartnerState (id);
+        if (! impl->directory || (on ? ! state.canArm : ! state.canDisarm)) return;
+        auto& p = impl->partners.at (id);
+        impl->cancel (p);
+        if (on)
+        {
+            p.state.armRequested = true;
+            p.requestId = impl->directory->request (state.participantId);
+        }
+        syncPartners();
+        return;
+    }
     if (! track || track->recArm == on || (on && ! hasRecordingInput (*track))) return;
     track->recArm = on;
     if (impl->gesture)
@@ -655,12 +844,50 @@ float StudioController::readInputLevel (const juce::Uuid& id, int side)
 {
     const auto* track = impl->session.findTrack (id);
     if (! track || ! hasRecordingInput (*track)) return 0;
+    if (track->partner) return std::min (1.0f, impl->engine.readPartnerLevel (id, side));
     if (track->kind() == TrackKind::deviceInput)
         return juce::isPositiveAndBelow (side, track->stereo ? 2 : 1)
             ? std::min (1.0f, impl->engine.readDeviceInputLevel (track->deviceInputFirst + side)) : 0.0f;
     if (auto* c = impl->doc.getEngine().findChannel (track->channelId))
         return std::min (1.0f, (side == 0 ? c->rawInputMeter.left : c->rawInputMeter.right).exchange (0));
     return 0;
+}
+void StudioController::setPartnerDirectory (PartnerDirectory* directory)
+{
+    if (impl->directory == directory) return;
+    impl->attach (directory);
+    syncPartners();
+}
+void StudioController::syncPartners()
+{
+    if (! impl->open) return;
+    if (impl->refreshPartners()) impl->publish();
+    else impl->changed();
+}
+PartnerTrackState StudioController::getPartnerState (const juce::Uuid& id) const noexcept
+{
+    const auto* t = impl->session.findTrack (id);
+    if (! t || ! t->partner) return {};
+    PartnerTrackState state;
+    if (const auto it = impl->partners.find (id); impl->open && it != impl->partners.end())
+        state = it->second.state;
+    state.isWeb = t->partner->web;
+    state.canArm = ! isRecording() && (state.status == PartnerStatus::readyToArm || state.status == PartnerStatus::requestFailed);
+    state.canDisarm = ! isRecording() && state.armRequested;
+    return state;
+}
+bool StudioController::partnerTrackLimitReached() const noexcept
+{
+    return impl->open && std::any_of (impl->links.begin(), impl->links.end(), [] (const auto& l) { return l.trackId.isNull(); });
+}
+PartnerTakeQuality StudioController::getTakeQuality (const juce::Uuid& id) const
+{
+    return impl->engine.getTakeQuality (id);
+}
+void StudioController::cancelPartnerRequests()
+{
+    impl->cancelAll();
+    if (impl->open && impl->directory) syncPartners();
 }
 StudioEngine::CollabSource StudioController::getCollabSource() const noexcept
 {
@@ -700,6 +927,7 @@ void StudioController::windowOpened()
     impl->open = true;
     impl->startTimer (backupIntervalMs);
     syncChannels();
+    if (impl->directory) syncPartners();
     impl->engine.setCollabSource (getCollabSource());
     impl->doc.getEngine().setPlaybackOutput (getPlaybackOutput());
 }
@@ -708,6 +936,7 @@ void StudioController::windowClosed()
     impl->stopTimer();
     cancelImport();
     stop();
+    impl->cancelAll();
     impl->open = false;
     impl->engine.setCollabSource (std::nullopt);
     impl->doc.getEngine().setPlaybackOutput (-1);

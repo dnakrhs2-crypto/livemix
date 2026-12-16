@@ -1,8 +1,10 @@
 #pragma once
 
 #include "../MixModel.h"
+#include "StudioPartners.h"
 #include <juce_core/juce_core.h>
 
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -31,7 +33,19 @@ struct Clip
     Frames end() const noexcept { return position + length; }
 };
 
-enum class TrackKind { channel, channelDuplicate, deviceInput };
+enum class TrackKind { channel, channelDuplicate, deviceInput, partnerRaw };
+
+struct PartnerSource
+{
+    juce::String nickname;
+    int ordinal = 1;
+    bool web = false;
+
+    bool operator== (const PartnerSource& other) const noexcept
+    {
+        return nickname == other.nickname && ordinal == other.ordinal && web == other.web;
+    }
+};
 
 struct Track
 {
@@ -39,8 +53,8 @@ struct Track
     // 가능하게 해" - 트랙 크기 is the region's height, not the time zoom); older versions clamp it to their 368 on open
     static constexpr int defaultHeight = 92, minHeight = 56, maxHeight = 800;
     juce::Uuid id;
-    juce::Uuid channelId = id;  // null on a device input track
-    int deviceInputFirst = -1;  // physical input number, zero-based; -1 for a mixer channel
+    juce::Uuid channelId = id;  // null for device and partner inputs
+    int deviceInputFirst = -1;  // physical input number, zero-based; -1 otherwise
     int duplicateNumber = 0;    // 0 for the unsuffixed name, 2 and up for siblings on the same source
     juce::String name;
     bool stereo = false;        // width of the recording input
@@ -50,9 +64,11 @@ struct Track
     bool recArm = false, solo = false, mute = false;
     std::vector<Clip> clips;    // sorted by position, never overlapping
     int height = defaultHeight;
+    std::optional<PartnerSource> partner;
 
     TrackKind kind() const noexcept
     {
+        if (partner) return TrackKind::partnerRaw;
         if (deviceInputFirst >= 0) return TrackKind::deviceInput;
         return id == channelId ? TrackKind::channel : TrackKind::channelDuplicate;
     }
@@ -62,10 +78,11 @@ struct Track
 
 struct Session
 {
-    static constexpr int version = 2;
+    static constexpr int version = 3;
     static constexpr const char* fileExtension = ".lmrec";
     static constexpr int maxAddedTracks = 24;   // channel duplicates (including orphans) and device input tracks
-    static constexpr int maxRecordingTracks = MixSession::maxChannels + maxAddedTracks;
+    static constexpr int maxPartnerTracks = 64; // includes departed partners
+    static constexpr int maxRecordingTracks = MixSession::maxChannels + maxAddedTracks + maxConnectedPartners;
 
     double sampleRate = 48000.0;
     std::vector<Track> tracks;
@@ -151,7 +168,7 @@ private:
     std::vector<Session> undoStack, redoStack;
 };
 
-/** The session file: JSON (UTF-8), reads versions 1 and 2. A clip file inside the session file's folder is stored relative to it,
+/** The session file: JSON (UTF-8), reads versions 1, 2 and 3. A clip file inside the session file's folder is stored relative to it,
     any other one absolute. Atomic save (temporary file, then replace). */
 namespace SessionFile
 {
@@ -173,5 +190,18 @@ struct ChannelInfo
 /** Orders live mic groups by mixer order and updates their names and widths. Device input tracks follow in
     creation order, then disconnected mic groups. A new mic starts unarmed. True when anything changed. */
 bool syncTracks (Session&, const std::vector<ChannelInfo>& channels);
+
+// Runtime only. An explicit deletion reserves its row for undo/redo until the
+// connection leaves. A null id means the session ran out of rows.
+struct PartnerLink
+{
+    PartnerPeer peer;
+    juce::Uuid trackId = juce::Uuid::null();
+    bool deletedByUser = false;
+};
+
+/** Keeps existing connections first, then matches unambiguous names or appends unarmed
+    tracks. Returns true only for a change to the session, not a support or epoch update. */
+bool syncPartnerTracks (Session&, const std::vector<PartnerPeer>&, std::vector<PartnerLink>& live);
 
 } // namespace gocue::livemix::studio

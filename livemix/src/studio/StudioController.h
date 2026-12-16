@@ -68,9 +68,11 @@ public:
     //==============================================================================
     // Transport
     void togglePlay();                         // Space
+    RecordingBlock recordingBlock() const;
+    bool canStartRecording() const { return recordingBlock() == RecordingBlock::none; }
     /** The record button / the '레코딩 녹음 시작' hotkey: a take on the armed tracks from the playhead. "" or why not
-        (also sent to onMessage). Already recording: nothing. */
-    juce::String record();
+        (also sent to onMessage). Already recording: nothing. Optional typed reason for this attempt. */
+    juce::String record (RecordingBlock* blocked = nullptr);
     void stop();
     bool getReturnToStart() const;             // playback stops at its origin by default
     void setReturnToStart (bool);
@@ -137,6 +139,14 @@ public:
 
     /** Raw input peak on this side since the last read (0..1), shared by tracks using the same input. */
     float readInputLevel (const juce::Uuid& trackId, int side);
+
+    // Message thread. Detach with nullptr before destroying a shorter-lived directory.
+    void setPartnerDirectory (PartnerDirectory*);
+    void syncPartners();
+    PartnerTrackState getPartnerState (const juce::Uuid& trackId) const noexcept;
+    bool partnerTrackLimitReached() const noexcept;
+    PartnerTakeQuality getTakeQuality (const juce::Uuid& trackId) const;
+    void cancelPartnerRequests();             // also before a close / quit save prompt
 
     //==============================================================================
     // 합방으로 보낼 소리 (remembered in the settings; applies only while the window is open)
