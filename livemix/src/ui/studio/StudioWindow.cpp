@@ -3,6 +3,7 @@
 #include "MixDocument.h"
 #include "MixEngine.h"
 #include "StudioExportWindow.h"
+#include "StudioKeys.h"
 #include "StudioMenuItem.h"
 #include "LiveMixSettings.h"
 #include "GlobalHotkeys.h"
@@ -66,6 +67,9 @@ public:
             addAndMakeVisible (child);
 
         addAndMakeVisible (importMenu);
+        addAndMakeVisible (markerMenu);
+        timeline.finishMarkerNameOnClicksIn (*this);   // a click on any part of the window keeps a name being typed
+        markerMenu.onClick = [this] { exportMarkers(); };
         importMenu.onClick = [this] { importAudio(); };
         controller.onImportProgress = [this] (int percent, const juce::String& warnings)
         {
@@ -125,6 +129,9 @@ public:
         grabKeyboardFocus();
     }
 
+    /** What is being typed into the session (a marker's name) kept, before the session is saved, closed or replaced. */
+    void finishEdits() { timeline.finishMarkerName(); }
+
     void closed()
     {
         stopTimer();
@@ -153,6 +160,7 @@ public:
         without saving drops the changes - a new session; the recorded files stay in their folder. */
     void withSessionSecured (std::function<void()> action, std::function<void()> cancelled = {})
     {
+        finishEdits();
         if (! controller.isDirty())
         {
             action();
@@ -243,6 +251,11 @@ public:
         auto r = getLocalBounds();
         menuBar.setBounds (r.removeFromTop (look::menuHeight));
         importMenu.placeAfter (getMenuBarNames());
+        {
+            auto names = getMenuBarNames();
+            names.add (importMenu.getTitle());
+            markerMenu.placeAfter (names);
+        }
         toolbar.setBounds (r.removeFromTop (look::toolbarHeight));
         bottom.setBounds (r.removeFromBottom (look::bottomHeight));
         headers.setBounds (r.removeFromLeft (look::headerWidth));
@@ -271,6 +284,13 @@ public:
         if (recordKey.isValid() && GlobalHotkeys::withNumberPad (pressed) == recordKey)
         {
             if (! controller.isRecording()) record();
+            return true;
+        }
+        // the number pad's Enter: a marker at the playhead (Pro Tools' key, gom 2026-12-17 마커), named at once while
+        // it plays or records; JUCE reports both Enters alike, the hook tells them apart
+        if (key == Key (Key::returnKey) && returnKeys.lastReturnWasNumberPad())
+        {
+            timeline.addMarker();
             return true;
         }
         // Enter: to the start of the timeline (gom 2026-12-14). Playback stops there; a take runs on.
@@ -504,6 +524,47 @@ public:
     }
 
 private:
+    /** 마커 추출 (gom 2026-12-17 "마커 추출하면 타임라인으로 이쁘게 정리돼서 txt 파일로"): the markers as the company's
+        timeline, one 'MM:SS : name' line each, into the txt the save dialog names - offered beside the exports. */
+    void exportMarkers()
+    {
+        timeline.finishMarkerName();   // a name being typed goes into the txt too
+        if (controller.getSession().markers.empty())
+        {
+            showWarning (tr ("추출할 마커가 없습니다."));
+            return;
+        }
+        chooser = std::make_unique<juce::FileChooser> (tr ("마커 추출"), controller.getMarkerTimelineFile(), "*.txt");
+        juce::Component::SafePointer<Content> safe (this);
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                                  | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [safe] (const juce::FileChooser& fc)
+        {
+            if (safe == nullptr)
+                return;
+            auto file = fc.getResult();
+            if (file == juce::File())
+                return;
+            if (! file.hasFileExtension (".txt"))
+            {
+                file = file.withFileExtension (".txt");
+                // the chooser warned about the name typed, not this one: never overwrite it unseen
+                if (file.existsAsFile())
+                {
+                    safe->showWarning (trf ("같은 이름의 파일이 이미 있습니다 (확장자를 붙인 이름): {0}", file.getFullPathName()));
+                    return;
+                }
+            }
+            const auto result = safe->controller.writeMarkerTimeline (file);
+            if (result.failed())
+                safe->showWarning (result.getErrorMessage());
+            else
+                safe->toolbar.showMessage (trf ("마커 {0}개를 추출했습니다: {1}",
+                                                juce::String ((int) safe->controller.getSession().markers.size()),
+                                                file.getFullPathName()), false);   // where it went: the path's own line
+        });
+    }
+
     void importAudio()
     {
         if (controller.isRecording() || controller.isImporting()) return;
@@ -585,6 +646,7 @@ public:
 
     void save (std::function<void (bool)> then = {})
     {
+        finishEdits();
         if (controller.isRecording())
         {
             if (then)
@@ -607,6 +669,7 @@ public:
 
     void saveAs (std::function<void (bool)> then)
     {
+        finishEdits();
         if (controller.isRecording())
         {
             if (then)
@@ -666,12 +729,15 @@ private:
     LiveMixSettings& settings;
     juce::MenuBarComponent menuBar;
     StudioMenuItem importMenu { menuBar, tr ("오디오 불러오기"), "studio-menu-import" };
+    // gom 2026-12-17: "2번으로 상단메뉴에박아" - the markers as a timeline txt, right after 오디오 불러오기
+    StudioMenuItem markerMenu { menuBar, tr ("마커 추출"), "studio-menu-marker-export" };
     StudioToolbar toolbar;
     StudioTimeline timeline;
     StudioTrackHeaders headers;
     StudioVScroll vscroll;
     StudioBottomBar bottom;
     std::unique_ptr<juce::FileChooser> chooser;
+    StudioReturnKeyHook returnKeys;   // the number pad's Enter (a marker) apart from the main one (to the start)
     bool spaceHeld = false, peaksChanged = false;
     juce::TooltipWindow tooltips { this, 700 };   // LiveMix has no app-wide one: this window's tips
 
@@ -738,6 +804,12 @@ void StudioWindow::open (juce::Component* over)
         controller->windowOpened();
         content->opened();
     }
+}
+
+void StudioWindow::focusGained (FocusChangeType)
+{
+    if (content != nullptr && content->isShowing())
+        content->grabKeyboardFocus();
 }
 
 void StudioWindow::closeButtonPressed()
@@ -859,6 +931,7 @@ void StudioWindow::mixChannelsChanged()
 
 void StudioWindow::secureSession (std::function<void (bool)> then)
 {
+    content->finishEdits();   // a name being typed counts as a change to secure
     controller->cancelImport();
     controller->stop();   // a take running becomes a region first
     controller->cancelPartnerRequests();

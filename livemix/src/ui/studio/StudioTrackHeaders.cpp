@@ -95,6 +95,12 @@ void drawButton (juce::Graphics& g, juce::Rectangle<int> r, const look::ButtonLi
 //==============================================================================
 StudioTrackHeaders::StudioTrackHeaders (StudioController& c, StudioTimeline& t) : controller (c), timeline (t)
 {
+    addAndMakeVisible (addMarker);
+    addMarker.setComponentID ("studio-marker-add");
+    addMarker.setTitle (tr ("마커 추가"));
+    addMarker.setTooltip (addMarker.getTitle());
+    addMarker.onClick = [this] { timeline.addMarker(); };
+
     timeline.onHeightHandleChanged = [this] { repaint(); };
     timeline.onEmptyAreaMenu = [this] (juce::Point<int> at) { showTrackMenu (-1, at); };
     setOpaque (true);
@@ -246,13 +252,13 @@ void StudioTrackHeaders::paint (juce::Graphics& g)
     using namespace look;
     const int width = getWidth() - 1;   // the column's right edge line
     g.setColour (headerFace);
-    g.fillRect (0, rulerHeight, width, getHeight() - rulerHeight);
+    g.fillRect (0, topHeight, width, getHeight() - topHeight);
     g.setColour (columnEdge);
     g.fillRect (width, 0, 1, getHeight());
 
     {
         juce::Graphics::ScopedSaveState state (g);
-        g.reduceClipRegion (0, rulerHeight, width, getHeight() - rulerHeight);
+        g.reduceClipRegion (0, topHeight, width, getHeight() - topHeight);
         const auto area = g.getClipBounds();
         const auto& tracks = controller.getSession().tracks;
         const auto& chosen = controller.getSelection().tracks;
@@ -267,11 +273,21 @@ void StudioTrackHeaders::paint (juce::Graphics& g)
         }
     }
 
-    // the corner above the headers, beside the ruler
+    // the corner beside the ruler, then the marker lane's head: its name, + (a marker at the playhead)
     g.setColour (cornerFace);
-    g.fillRect (0, 0, width, rulerHeight - 1);
+    g.fillRect (0, 0, width, topHeight - 1);
     g.setColour (cornerBottom);
     g.fillRect (0, rulerHeight - 1, width, 1);
+    g.fillRect (0, topHeight - 1, width, 1);
+    g.setColour (captionText);
+    g.setFont (words (11.0f));
+    g.drawText (tr ("마커"), 10, rulerHeight, 80, markerHeight - 1, juce::Justification::centredLeft, false);
+}
+
+void StudioTrackHeaders::resized()
+{
+    const int right = getWidth() - 1 - 6;
+    addMarker.setBounds (right - 19, look::rulerHeight + 1, 19, 15);
 }
 
 void StudioTrackHeaders::paintTrack (juce::Graphics& g, const Track& track, int row, int top, bool chosen)
@@ -410,7 +426,7 @@ void StudioTrackHeaders::mouseDown (const juce::MouseEvent& e)
     heightTrack = juce::Uuid::null();
     if (e.mods.isPopupMenu())
     {
-        if (e.y >= look::rulerHeight)   // the corner beside the ruler has no menu
+        if (e.y >= look::topHeight)   // the corner beside the ruler has no menu
             showTrackMenu (timeline.rowAt (e.y), e.getScreenPosition());
         return;
     }
@@ -528,7 +544,7 @@ void StudioTrackHeaders::selectAndReveal (const juce::Uuid& id)
 
     // into sight below the ruler; a track taller than the lanes shows its top
     const int top = timeline.laneTop (row), bottom = timeline.laneTop (row + 1);
-    const int viewTop = look::rulerHeight, viewBottom = viewTop + timeline.lanesHeight();
+    const int viewTop = look::topHeight, viewBottom = viewTop + timeline.lanesHeight();
     if (bottom > viewBottom)
         timeline.setScrollY (timeline.getScrollY() + juce::jmin (bottom - viewBottom, top - viewTop));
     else if (top < viewTop)

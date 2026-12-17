@@ -76,9 +76,21 @@ struct Track
     bool hasRecordingInput (juce::uint64 activeDeviceInputs) const noexcept;
 };
 
+struct Marker
+{
+    juce::Uuid id;
+    Frames position = 0;
+    juce::String name;
+
+    bool operator== (const Marker& other) const noexcept
+    {
+        return id == other.id && position == other.position && name == other.name;
+    }
+};
+
 struct Session
 {
-    static constexpr int version = 3;
+    static constexpr int version = 4;
     static constexpr const char* fileExtension = ".lmrec";
     static constexpr int maxAddedTracks = 24;   // channel duplicates (including orphans) and device input tracks
     static constexpr int maxPartnerTracks = 64; // includes departed partners
@@ -86,6 +98,7 @@ struct Session
 
     double sampleRate = 48000.0;
     std::vector<Track> tracks;
+    std::vector<Marker> markers;  // stable timeline order, independent of clips
     Frames playhead = 0;          // the edit cursor / insertion point, saved with the session
     bool rateEstablished = false; // the first take fixes the rate, even if all its clips are later deleted
 
@@ -120,6 +133,14 @@ struct Clipboard
     paste covers what it lands on, and only the grabber moves clips - DVW's slip mode, with no shuffle / slip switch. */
 namespace Edit
 {
+    /** The name a new marker gets when none is given: 마커 N, N the count of markers plus one, or the next one free. */
+    juce::String defaultMarkerName (const Session&);
+    /** Returns a null UUID for a negative position. A blank name gets the next available default. */
+    juce::Uuid addMarker (Session&, Frames at, const juce::String& name = {});
+    bool renameMarker (Session&, const juce::Uuid&, const juce::String& name);
+    bool moveMarker (Session&, const juce::Uuid&, Frames at);
+    bool removeMarker (Session&, const juce::Uuid&);
+
     /** Ctrl+E: splits the clips under the insertion point, or at both ends of a range, on the selection's tracks. */
     bool split (Session&, const Selection&);
     /** Ctrl+X: copy, then clear the range (a gap stays; the later clips do not move). */
@@ -168,7 +189,12 @@ private:
     std::vector<Session> undoStack, redoStack;
 };
 
-/** The session file: JSON (UTF-8), reads versions 1, 2 and 3. A clip file inside the session file's folder is stored relative to it,
+/** CRLF-terminated lines relative to the earliest clip across all tracks, or zero without clips. 'takeFrom': where a take
+    still being recorded begins (its region, once stopped, counts as the others do). */
+juce::String getMarkerTimeline (const Session&, std::optional<Frames> takeFrom = {});
+juce::Result writeMarkerTimeline (const Session&, const juce::File&, std::optional<Frames> takeFrom = {});
+
+/** The session file: JSON (UTF-8), reads versions 1 through 4. A clip file inside the session file's folder is stored relative to it,
     any other one absolute. Atomic save (temporary file, then replace). */
 namespace SessionFile
 {

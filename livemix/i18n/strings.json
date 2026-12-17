@@ -132,6 +132,60 @@
     "where": "livemix/src/studio/StudioEngine.cpp"
   },
   {
+    "ko": "마커 {0}",
+    "en": "Marker {0}",
+    "ja": "マーカー {0}",
+    "where": "livemix/src/studio/StudioModel.cpp"
+  },
+  {
+    "ko": "{0} 타임라인",
+    "en": "{0} Timeline",
+    "ja": "{0} タイムライン",
+    "where": "livemix/src/studio/StudioController.cpp"
+  },
+  {
+    "ko": "추출할 마커가 없습니다.",
+    "en": "There are no markers to export.",
+    "ja": "書き出すマーカーがありません。",
+    "where": "livemix/src/studio/StudioModel.cpp"
+  },
+  {
+    "ko": "타임라인을 저장할 수 없습니다. {0}",
+    "en": "Could not save the timeline. {0}",
+    "ja": "タイムラインを保存できません。{0}",
+    "where": "livemix/src/studio/StudioModel.cpp"
+  },
+  {
+    "ko": "마커",
+    "en": "Markers",
+    "ja": "マーカー",
+    "where": "livemix/src/ui/studio/StudioTrackHeaders.cpp"
+  },
+  {
+    "ko": "마커 추가",
+    "en": "Add marker",
+    "ja": "マーカーを追加",
+    "where": "livemix/src/ui/studio/StudioTrackHeaders.cpp"
+  },
+  {
+    "ko": "마커 이름",
+    "en": "Marker name",
+    "ja": "マーカー名",
+    "where": "livemix/src/ui/studio/StudioTimeline.cpp"
+  },
+  {
+    "ko": "마커 추출",
+    "en": "Export markers",
+    "ja": "マーカー書き出し",
+    "where": "livemix/src/ui/studio/StudioWindow.cpp"
+  },
+  {
+    "ko": "마커 {0}개를 추출했습니다: {1}",
+    "en": "Markers exported ({0}): {1}",
+    "ja": "マーカーを{0}個書き出しました: {1}",
+    "where": "livemix/src/ui/studio/StudioWindow.cpp"
+  },
+  {
     "ko": "레코딩 세션을 저장할 수 없습니다. {0}",
     "en": "Could not save the recording session. {0}",
     "ja": "レコーディングセッションを保存できません。{0}",

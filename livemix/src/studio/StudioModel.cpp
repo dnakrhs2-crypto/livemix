@@ -13,10 +13,24 @@ namespace
 {
 constexpr auto maxFrame = std::numeric_limits<Frames>::max();
 
-template <typename Tracks>
-auto trackAt (Tracks& tracks, const juce::Uuid& id)
+template <typename Items>
+auto findById (Items& items, const juce::Uuid& id)
 {
-    return std::find_if (tracks.begin(), tracks.end(), [&] (const auto& t) { return t.id == id; });
+    return std::find_if (items.begin(), items.end(), [&] (const auto& item) { return item.id == id; });
+}
+
+juce::String markerName (const juce::String& name)
+{
+    juce::String line;
+    for (auto c : name.replace ("\r\n", "\n"))
+        line += (c >= '\t' && c <= '\r') || c == 0x85 || c == 0x2028 || c == 0x2029 ? ' ' : c;
+    return line.trim().substring (0, 100).trimEnd();
+}
+
+void sortMarkers (Session& s)
+{
+    std::stable_sort (s.markers.begin(), s.markers.end(),
+                      [] (const Marker& a, const Marker& b) { return a.position < b.position; });
 }
 
 juce::String trackName (const juce::String& channelName, int duplicateNumber)
@@ -135,12 +149,12 @@ bool Track::hasRecordingInput (juce::uint64 activeDeviceInputs) const noexcept
 
 Track* Session::findTrack (const juce::Uuid& id) noexcept
 {
-    const auto it = trackAt (tracks, id);
+    const auto it = findById (tracks, id);
     return it == tracks.end() ? nullptr : &*it;
 }
 const Track* Session::findTrack (const juce::Uuid& id) const noexcept
 {
-    const auto it = trackAt (tracks, id);
+    const auto it = findById (tracks, id);
     return it == tracks.end() ? nullptr : &*it;
 }
 std::pair<Track*, Clip*> Session::findClip (const juce::Uuid& id) noexcept { return locateClip (*this, id); }
@@ -155,6 +169,55 @@ Frames Session::length() const noexcept
 
 namespace Edit
 {
+juce::String defaultMarkerName (const Session& s)
+{
+    auto n = s.markers.size() + 1;
+    juce::String label;
+    do { label = trf ("마커 {0}", n++); }
+    while (std::any_of (s.markers.begin(), s.markers.end(), [&] (const Marker& m) { return m.name == label; }));
+    return label;
+}
+
+juce::Uuid addMarker (Session& s, Frames at, const juce::String& name)
+{
+    if (at < 0) return juce::Uuid::null();
+    auto label = markerName (name);
+    if (label.isEmpty())
+        label = defaultMarkerName (s);
+    const juce::Uuid id;
+    s.markers.push_back ({ id, at, label });
+    sortMarkers (s);
+    return id;
+}
+
+bool renameMarker (Session& s, const juce::Uuid& id, const juce::String& name)
+{
+    const auto it = findById (s.markers, id);
+    if (it == s.markers.end()) return false;
+    const auto label = markerName (name);
+    if (label.isEmpty() || label == it->name) return false;
+    it->name = label;
+    return true;
+}
+
+bool moveMarker (Session& s, const juce::Uuid& id, Frames at)
+{
+    const auto it = findById (s.markers, id);
+    at = std::max<Frames> (0, at);
+    if (it == s.markers.end() || it->position == at) return false;
+    it->position = at;
+    sortMarkers (s);
+    return true;
+}
+
+bool removeMarker (Session& s, const juce::Uuid& id)
+{
+    const auto it = findById (s.markers, id);
+    if (it == s.markers.end()) return false;
+    s.markers.erase (it);
+    return true;
+}
+
 bool split (Session& s, const Selection& sel)
 {
     bool changed = false;
@@ -206,7 +269,7 @@ bool cut (Session& s, const Selection& sel, Clipboard& out)
 bool paste (Session& s, const Clipboard& board, const Selection& at)
 {
     if (board.isEmpty() || at.tracks.empty() || at.start < 0 || board.length > maxFrame - at.start) return false;
-    auto next = trackAt (s.tracks, at.tracks.front());
+    auto next = findById (s.tracks, at.tracks.front());
     bool changed = false;
     for (size_t i = 0; i < board.tracks.size(); ++i)
     {
@@ -214,7 +277,7 @@ bool paste (Session& s, const Clipboard& board, const Selection& at)
         if (at.tracks.size() > 1)
         {
             if (i >= at.tracks.size()) break;
-            dest = trackAt (s.tracks, at.tracks[i]);
+            dest = findById (s.tracks, at.tracks[i]);
             if (dest == s.tracks.end()) continue;
         }
         else
@@ -365,7 +428,7 @@ juce::Uuid duplicateTrack (Session& s, const juce::Uuid& id)
 
 bool deleteTrack (Session& s, const juce::Uuid& id)
 {
-    const auto it = trackAt (s.tracks, id);
+    const auto it = findById (s.tracks, id);
     if (it == s.tracks.end() || it->kind() == TrackKind::channel) return false;
     s.tracks.erase (it);
     return true;
@@ -410,7 +473,7 @@ bool syncTracks (Session& s, const std::vector<ChannelInfo>& channels)
     for (size_t i = 0; i < live; ++i)
     {
         const auto& ch = channels[i];
-        auto own = trackAt (s.tracks, ch.id);
+        auto own = findById (s.tracks, ch.id);
         if (own != s.tracks.end() && own->partner) continue;
         if (own == s.tracks.end())
         {
@@ -534,6 +597,49 @@ bool syncPartnerTracks (Session& s, const std::vector<PartnerPeer>& peers, std::
     return changed;
 }
 
+namespace
+{
+bool writeUtf8Atomically (const juce::File& file, const juce::String& text)
+{
+    if (file == juce::File() || file.getParentDirectory().createDirectory().failed()) return false;
+    juce::TemporaryFile temp (file);
+    {
+        auto out = temp.getFile().createOutputStream();
+        if (! out || ! out->write (text.toRawUTF8(), text.getNumBytesAsUTF8())) return false;
+        out->flush();
+        if (out->getStatus().failed()) return false;
+    }
+    return temp.overwriteTargetFileWithTemporary();
+}
+}
+
+juce::String getMarkerTimeline (const Session& s, std::optional<Frames> takeFrom)
+{
+    Frames first = takeFrom.value_or (maxFrame);
+    for (const auto& track : s.tracks)
+        if (! track.clips.empty()) first = std::min (first, track.clips.front().position);
+    if (first == maxFrame) first = 0;
+
+    juce::String text;
+    for (const auto& m : s.markers)
+    {
+        const auto frames = std::max<Frames> (0, m.position - first);
+        const auto seconds = static_cast<Frames> (static_cast<double> (frames) / s.sampleRate);
+        if (seconds >= 3600) text << seconds / 3600 << ":";
+        text << juce::String (seconds / 60 % 60).paddedLeft ('0', 2) << ":"
+             << juce::String (seconds % 60).paddedLeft ('0', 2) << " : " << m.name << "\r\n";
+    }
+    return text;
+}
+
+juce::Result writeMarkerTimeline (const Session& s, const juce::File& file, std::optional<Frames> takeFrom)
+{
+    if (s.markers.empty()) return juce::Result::fail (tr ("추출할 마커가 없습니다."));
+    if (! writeUtf8Atomically (file, getMarkerTimeline (s, takeFrom)))
+        return juce::Result::fail (trf ("타임라인을 저장할 수 없습니다. {0}", file.getFullPathName()));
+    return juce::Result::ok();
+}
+
 namespace SessionFile
 {
 namespace
@@ -544,7 +650,7 @@ var encode (const Session& s, const juce::File& folder)
 {
     auto root = object();
     const bool partners = std::any_of (s.tracks.begin(), s.tracks.end(), [] (const auto& t) { return t.partner.has_value(); });
-    root.getDynamicObject()->setProperty ("version", partners ? Session::version : 2);
+    root.getDynamicObject()->setProperty ("version", ! s.markers.empty() ? Session::version : (partners ? 3 : 2));
     root.getDynamicObject()->setProperty ("sampleRate", s.sampleRate);
     root.getDynamicObject()->setProperty ("rateEstablished", s.rateEstablished || s.length() > 0);
     root.getDynamicObject()->setProperty ("playhead", s.playhead);
@@ -598,6 +704,19 @@ var encode (const Session& s, const juce::File& folder)
         tracks.add (row);
     }
     root.getDynamicObject()->setProperty ("tracks", tracks);
+    if (! s.markers.empty())
+    {
+        juce::Array<var> markers;
+        for (const auto& m : s.markers)
+        {
+            auto item = object();
+            item.getDynamicObject()->setProperty ("id", m.id.toString());
+            item.getDynamicObject()->setProperty ("position", m.position);
+            item.getDynamicObject()->setProperty ("name", m.name);
+            markers.add (item);
+        }
+        root.getDynamicObject()->setProperty ("markers", markers);
+    }
     return root;
 }
 
@@ -609,12 +728,30 @@ bool readId (const var& value, juce::Uuid& id)
     id = juce::Uuid (str);
     return ! id.isNull();
 }
+bool readMarkers (const var& root, int version, Session& s)
+{
+    if (version < 4) return ! root.hasProperty ("markers");
+    const auto* markers = root["markers"].getArray();
+    if (! markers) return false;
+    std::set<juce::Uuid> ids;
+    for (const auto& item : *markers)
+    {
+        auto& m = s.markers.emplace_back();
+        if (! readId (item["id"], m.id) || ! ids.insert (m.id).second
+            || ! integer (item["position"]) || ! item["name"].isString()) return false;
+        m.position = item["position"];
+        if (m.position < 0) return false;
+        m.name = markerName (item["name"].toString());
+    }
+    sortMarkers (s);
+    return true;
+}
 bool readTrackInput (const var& row, int version, Track& t)
 {
     if (row.hasProperty ("partner"))
     {
         const auto& source = row["partner"];
-        if (version != 3 || row.hasProperty ("channelId") || row.hasProperty ("hasChannel")
+        if (version < 3 || row.hasProperty ("channelId") || row.hasProperty ("hasChannel")
             || row.hasProperty ("deviceInputFirst") || row.hasProperty ("duplicateNumber")
             || ! readId (row["id"], t.id) || ! source["nickname"].isString()
             || ! source["kind"].isString() || ! integer (source["ordinal"])) return false;
@@ -665,6 +802,7 @@ bool decode (const var& root, const juce::File& folder, Session& s)
     if (root.hasProperty ("rateEstablished") && ! root["rateEstablished"].isBool()) return false;
     s.rateEstablished = root["rateEstablished"];
     const int version = root["version"];
+    if (! readMarkers (root, version, s)) return false;
     std::set<juce::Uuid> trackIds, clipIds;
     std::set<std::pair<juce::String, int>> partnerNumbers;
     std::set<std::pair<juce::Uuid, int>> channelNumbers;
@@ -746,19 +884,7 @@ bool isBackupStamp (const juce::String& stamp)
 
 juce::Result write (const var& root, const juce::File& file)
 {
-    if (file != juce::File() && file.getParentDirectory().createDirectory().wasOk())
-    {
-        juce::TemporaryFile temp (file);
-        const auto json = juce::JSON::toString (root);
-        auto out = temp.getFile().createOutputStream();
-        if (out && out->write (json.toRawUTF8(), json.getNumBytesAsUTF8()))
-        {
-            out->flush();
-            const bool complete = out->getStatus().wasOk();
-            out.reset();
-            if (complete && temp.overwriteTargetFileWithTemporary()) return juce::Result::ok();
-        }
-    }
+    if (writeUtf8Atomically (file, juce::JSON::toString (root))) return juce::Result::ok();
     return juce::Result::fail (trf ("레코딩 세션을 저장할 수 없습니다. {0}", file.getFullPathName()));
 }
 }

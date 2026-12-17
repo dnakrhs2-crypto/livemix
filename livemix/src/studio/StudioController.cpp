@@ -23,14 +23,18 @@ auto fields (const Track& t)
     return std::tie (t.id, t.channelId, t.deviceInputFirst, t.duplicateNumber, t.partner, t.name, t.stereo, t.hasChannel,
                      t.solo, t.mute, t.height);
 }
-bool sameContents (const Session& a, const Session& b)
+bool sameTracks (const Session& a, const Session& b)
 {
-    if (a.rateEstablished != b.rateEstablished || (a.rateEstablished && a.sampleRate != b.sampleRate)) return false;
     return std::equal (a.tracks.begin(), a.tracks.end(), b.tracks.begin(), b.tracks.end(), [] (const Track& x, const Track& y)
     {
         return fields (x) == fields (y) && std::equal (x.clips.begin(), x.clips.end(), y.clips.begin(), y.clips.end(),
             [] (const Clip& l, const Clip& r) { return fields (l) == fields (r); });
     });
+}
+bool sameContents (const Session& a, const Session& b)
+{
+    if (a.rateEstablished != b.rateEstablished || (a.rateEstablished && a.sampleRate != b.sampleRate)) return false;
+    return a.markers == b.markers && sameTracks (a, b);
 }
 
 using TakePaths = std::map<juce::File, juce::File>;
@@ -100,6 +104,11 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
         engine.deviceChanges.removeChangeListener (this);
     }
     void changed() { if (owner.onChanged) owner.onChanged(); }
+    void setCursor (Frames at)
+    {
+        session.playhead = selection.start = selection.end = std::max<Frames> (0, at);
+        changed();
+    }
     void timerCallback() override { owner.backupIfChanged (juce::Time::getCurrentTime()); }
     void publish()
     {
@@ -125,11 +134,22 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
             return scaled >= static_cast<double> (std::numeric_limits<Frames>::max())
                 ? std::numeric_limits<Frames>::max() : static_cast<Frames> (std::llround (scaled));
         };
-        session.playhead = convert (session.playhead);
+        // Keep the saved state and undo/redo in the same units. Restoring an old rate during
+        // playback would otherwise convert the live transport origin a second time.
+        const auto convertPositions = [&, oldRate = session.sampleRate] (Session& s)
+        {
+            if (s.rateEstablished || s.sampleRate != oldRate) return;
+            s.playhead = convert (s.playhead);
+            for (auto& marker : s.markers) marker.position = convert (marker.position);
+            s.sampleRate = rate;
+        };
+        convertPositions (session);
+        convertPositions (saved);
+        for (auto* stack : { &history.undoStack, &history.redoStack })
+            for (auto& snapshot : *stack) convertPositions (snapshot);
         selection.start = convert (selection.start);
         selection.end = convert (selection.end);
         if (transportStarted) origin = convert (origin);
-        session.sampleRate = rate;
         return true;
     }
     void changeListenerCallback (juce::ChangeBroadcaster* source) override
@@ -338,6 +358,17 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
         publish();
         return true;
     }
+    template <typename F> bool editMarkers (F&& operation)
+    {
+        Session next;
+        next.markers = session.markers;
+        if (! operation (next)) return false;
+        owner.endGesture();
+        history.push (session);
+        session.markers = std::move (next.markers);
+        changed();  // publishing would rebuild the running playback readers
+        return true;
+    }
     template <typename F> bool drag (F&& operation)
     {
         if (! gesture) return edit (operation);
@@ -366,7 +397,11 @@ struct StudioController::Impl : private juce::ChangeListener, juce::Timer
         if (open) refreshPartners();
         selection.start = selection.end = session.playhead;
         followDeviceRate();
-        publish();
+        const auto& previous = (undo ? history.redoStack : history.undoStack).back();
+        if (session.markers != previous.markers && session.sampleRate == previous.sampleRate && sameTracks (session, previous))
+            changed();
+        else
+            publish();
         return true;
     }
     void button (const juce::Uuid& id, bool Track::* member, bool on)
@@ -445,8 +480,62 @@ void StudioController::setPlayhead (Frames at)
 {
     if (impl->finishing) stop();
     if (isPlaying()) return;
-    impl->session.playhead = impl->selection.start = impl->selection.end = std::max<Frames> (0, at);
-    impl->changed();
+    impl->setCursor (at);
+}
+bool StudioController::locate (Frames at)
+{
+    if (isRecording() || impl->finishing) return false;
+    if (isPlaying())
+    {
+        at = std::max<Frames> (0, at);
+        if (! impl->engine.play (at)) return false;
+        impl->origin = at;
+    }
+    impl->setCursor (at);
+    return true;
+}
+juce::Uuid StudioController::addMarker (Frames at, const juce::String& name)
+{
+    auto id = juce::Uuid::null();
+    impl->editMarkers ([&] (Session& s) { id = Edit::addMarker (s, at, name); return ! id.isNull(); });
+    return id;
+}
+juce::Uuid StudioController::addMarkerAtPlayhead()
+{
+    return addMarker (getPlayhead());
+}
+bool StudioController::renameMarker (const juce::Uuid& id, const juce::String& name)
+{
+    return impl->editMarkers ([&] (Session& s) { return Edit::renameMarker (s, id, name); });
+}
+bool StudioController::moveMarker (const juce::Uuid& id, Frames at)
+{
+    return impl->editMarkers ([&] (Session& s) { return Edit::moveMarker (s, id, at); });
+}
+bool StudioController::removeMarker (const juce::Uuid& id)
+{
+    return impl->editMarkers ([&] (Session& s) { return Edit::removeMarker (s, id); });
+}
+/** Where the take being recorded begins: 마커 추출 during a take gives the times it gives once 정지 makes it a region. */
+static std::optional<Frames> takeStart (const StudioEngine& engine)
+{
+    std::optional<Frames> first;
+    for (const auto& take : engine.takesInProgress())
+        if (! first || take.second.position < *first)
+            first = take.second.position;
+    return first;
+}
+juce::String StudioController::getMarkerTimeline() const
+{
+    return studio::getMarkerTimeline (impl->session, takeStart (impl->engine));
+}
+juce::Result StudioController::writeMarkerTimeline (const juce::File& file) const
+{
+    return studio::writeMarkerTimeline (impl->session, file, takeStart (impl->engine));
+}
+juce::File StudioController::getMarkerTimelineFile() const
+{
+    return getExportFolder().getChildFile (audio::fileStem (trf ("{0} 타임라인", getDisplayName())) + ".txt");
 }
 juce::File StudioController::getFile() const { return impl->file; }
 juce::File StudioController::getOpenedFile() const { return isFromBackup() ? impl->backupFile : impl->file; }

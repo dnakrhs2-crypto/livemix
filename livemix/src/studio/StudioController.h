@@ -37,6 +37,18 @@ public:
     void setSelection (const Selection&);
     Frames getPlayhead() const noexcept;      // the transport position while playing, the edit cursor otherwise
     void setPlayhead (Frames);                // a click on the ruler / an empty part of a track (stopped only)
+    /** Move the insertion point, continuing playback with a new stop origin. Refused during a take or its finalisation. */
+    bool locate (Frames at);
+
+    // Markers are independent of audio. Each change is one undo step, even during playback or recording.
+    juce::Uuid addMarker (Frames at, const juce::String& name = {});
+    juce::Uuid addMarkerAtPlayhead();
+    bool renameMarker (const juce::Uuid&, const juce::String& name);
+    bool moveMarker (const juce::Uuid&, Frames at);
+    bool removeMarker (const juce::Uuid&);
+    juce::String getMarkerTimeline() const;
+    juce::Result writeMarkerTimeline (const juce::File&) const;
+    juce::File getMarkerTimelineFile() const;
 
     //==============================================================================
     // 세션 menu (the window asks to save a dirty session first, and picks the files)

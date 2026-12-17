@@ -16,18 +16,23 @@ namespace gocue::livemix::studio
     them trim, the upper half selects a range and the lower half grabs the region and moves it along its track - free,
     nothing else moves (a cut leaves a gap; gom: "자동으로 붙이는 기능 넣지마"). An empty part of a lane selects; a click
     on the ruler moves the playhead. It also holds the view (zoom, scroll) that the headers and the scroll bars follow. */
-class StudioTimeline : public juce::Component
+class StudioTimeline : public juce::Component, public juce::TooltipClient
 {
 public:
     StudioTimeline (StudioController&, StudioEngine&);
     ~StudioTimeline() override;
+
+    /** A marker's whole name under the mouse (markers close together show only the start of theirs). */
+    juce::String getTooltip() override;
+    juce::String markerTipAt (juce::Point<int>) const;
 
     //==============================================================================
     double getPixelsPerSecond() const noexcept { return pps; }
     double getStart() const noexcept { return start; }       // seconds at the lanes' left edge
     int getScrollY() const noexcept { return scrollY; }
     double visibleSeconds() const;
-    /** What the horizontal bar scrolls over: the session, the playhead (a take as it runs) and one more screen. */
+    /** What the horizontal bar scrolls over: the session, the playhead (a take as it runs), the markers and one more
+        screen. */
     double contentSeconds() const;
     int lanesHeight() const;                                   // the height below the ruler
     int contentHeight() const;                                 // the tracks' lanes
@@ -59,6 +64,20 @@ public:
     /** A right-click below the last lane, at this screen position: the headers' 트랙 추가 menu. */
     std::function<void (juce::Point<int>)> onEmptyAreaMenu;
 
+    /** Markers (gom 2026-12-17 "마커 기능 넣어줘 마커 클릭하면 해당 구간으로 이동"), in their lane under the ruler as
+        DVW draws them. + in the headers and the number pad's Enter put one at the playhead: named at once while it
+        plays or records (마커 N), else named in place first - Enter keeps it, Esc drops it. A click on a marker (its
+        diamond or its band) goes there, dragging moves it, dragged off the lane up or down it goes, a double click
+        renames it in place, a right-click offers both. */
+    void addMarker();
+    void renameMarker (const juce::Uuid&);
+    bool isNamingMarker() const noexcept { return naming; }
+    /** The name being typed kept, as Enter does (nothing when none is): before anything reads the markers - 저장,
+        closing, another session, 마커 추출 - and, through finishMarkerNameOnClicksIn(), on a click anywhere else in the
+        window (no other part of it takes the keyboard, so JUCE leaves the focus in the field). */
+    void finishMarkerName();
+    void finishMarkerNameOnClicksIn (juce::Component& window);
+
     /** The window's timer: the playhead (a page on when it runs off the right while playing), a take growing, peaks
         read since the last tick. */
     void tick (bool peaksChanged);
@@ -80,12 +99,12 @@ public:
     void mouseMagnify (const juce::MouseEvent&, float scaleFactor) override;
 
 private:
-    enum class Zone { none, ruler, lane, select, grab, trimStart, trimEnd, fadeIn, fadeOut, height };
+    enum class Zone { none, ruler, markerLane, marker, lane, select, grab, trimStart, trimEnd, fadeIn, fadeOut, height };
     struct Hit
     {
         Zone zone = Zone::none;
         int row = -1;
-        juce::Uuid clip;
+        juce::Uuid clip, marker = juce::Uuid::null();   // a Uuid made by default is a new random one
     };
     struct Drag
     {
@@ -97,6 +116,10 @@ private:
         bool gesture = false;
         int height = 0;
         float fromY = 0.0f;
+        juce::Uuid marker = juce::Uuid::null();   // a marker pressed: a click goes there, a drag moves it
+        Frames markerFrom = 0;
+        juce::Point<float> from;
+        bool markerMoved = false;
     };
 
     double rate() const noexcept;
@@ -117,7 +140,28 @@ private:
     int playheadX() const;
     void repaintPlayhead (int x);
 
+    /** The markers as drawn: the one dragged at its new place, a new one being named at the playhead. */
+    struct ShownMarker
+    {
+        juce::Uuid id;
+        Frames position = 0;
+        juce::String name;
+        bool off = false;   // dragged off the lane: it goes when the mouse comes up
+    };
+    std::vector<ShownMarker> shownMarkers() const;
+    /** The marker under p in the marker lane: a diamond first (the later where two overlap), then a band. */
+    juce::Uuid markerAt (juce::Point<int>) const;
+    bool markerDraggedOff (juce::Point<float>) const;
+    void showMarkerMenu (const juce::Uuid&, juce::Point<int> screenPosition);
+    void beginMarkerName (const juce::Uuid&, Frames at, const juce::String& text);
+    void endMarkerName (bool keep);
+    void placeNameEditor();
+    juce::Rectangle<int> nameField() const;   // the editor and its 1 px frame
+    void repaintMarkers();
+
     void paintRuler (juce::Graphics&, juce::Rectangle<int> area);
+    void paintMarkers (juce::Graphics&, juce::Rectangle<int> area);
+    void paintMarkerLines (juce::Graphics&, juce::Rectangle<int> area);
     void paintLane (juce::Graphics&, const Track&, int row, juce::Rectangle<int> area, const Clip* take);
     void paintRegion (juce::Graphics&, const Clip&, Frames from, Frames to, int laneY, int clipHeight, const look::RegionLook&, bool named,
                       juce::Rectangle<int> area);
@@ -142,6 +186,19 @@ private:
     Frames lastTakeEnd = -1;
     juce::uint32 lastFullRepaint = 0;
     std::vector<float> mins, maxs, samples;
+    juce::TextEditor nameEditor;                   // a marker's name in place
+    juce::Uuid namedMarker = juce::Uuid::null();   // ...null for a new marker, at 'namedAt'
+    Frames namedAt = 0;
+    bool naming = false;
+    struct ClickAway final : juce::MouseListener   // finishMarkerNameOnClicksIn(): a press outside the field keeps it
+    {
+        explicit ClickAway (StudioTimeline& t) : timeline (t) {}
+        void mouseDown (const juce::MouseEvent&) override;
+        StudioTimeline& timeline;
+    } clickAway { *this };
+    juce::Component::SafePointer<juce::Component> clickWindow;
+    std::optional<Frames> markerPreview;           // the dragged marker's place until the mouse comes up
+    bool markerOff = false;                        // ...off the lane: removed when let go
     juce::Path caret;
     juce::MouseCursor selectCursor, grabCursor, trimStartCursor, trimEndCursor, fadeInCursor, fadeOutCursor, heightCursor;
 

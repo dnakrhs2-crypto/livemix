@@ -130,6 +130,16 @@ const C rangeCap       { 0xff97afba };
 const C playhead       { 0xffa34337 };
 const C playheadCaret  { 0xffb35d4d };
 
+// markers (gom 2026-12-17): DVW's marker ruler as it is (MarkerPaint.h, its tokens from PT's first Marker ruler) -
+// a diamond at the exact time, a band to the next marker with the name, a 1 px line down the lanes
+const C markerLane     { 0xff262626 };
+const C markerHead     { 0xff3e45ff };
+const C markerHeadEdge { 0xff111111 };
+const C markerBand     { 0xff41506e };
+const C markerText     { 0xffececec };
+const C markerLaneEdge { 0xff242424 };
+const C markerField    { 0xff1b2030 };   // a name being typed: the band darkened, framed in markerHead
+
 // the bottom bar
 const C bottomFace     { 0xff1e1e1e };
 const C bottomButton   { 0xff333333 };
@@ -146,6 +156,7 @@ const C thumbGrip      { 0xff777777 };
 // sizes
 constexpr int menuHeight = 30, toolbarHeight = 82, bottomHeight = 26;
 constexpr int headerWidth = 190, scrollWidth = 11, rulerHeight = 18;
+constexpr int markerHeight = 18, topHeight = rulerHeight + markerHeight;   // the marker lane; the lanes start below both
 
 //==============================================================================
 /** Arial, the DVW edit window's face (names, the ruler, the I S M buttons); other letters from the app's typeface. */

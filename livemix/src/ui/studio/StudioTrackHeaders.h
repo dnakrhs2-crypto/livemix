@@ -34,6 +34,7 @@ public:
     juce::String getTooltip() override;
 
     void paint (juce::Graphics&) override;
+    void resized() override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -70,6 +71,7 @@ private:
 
     StudioController& controller;
     StudioTimeline& timeline;
+    BarIconButton addMarker { look::icon::plus, false };   // the marker lane's +: a marker at the playhead
     std::vector<Meter> meters;
     std::map<juce::Uuid, bool> partnerFailed;   // a partner's request already reported as failed
     double lastTick = 0.0;

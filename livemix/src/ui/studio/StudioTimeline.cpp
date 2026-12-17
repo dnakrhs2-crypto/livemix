@@ -121,9 +121,37 @@ StudioTimeline::StudioTimeline (StudioController& c, StudioEngine& e)
 {
     setOpaque (true);
     setComponentID ("studio-timeline");
+
+    // a marker's name in place: the band's font on a dark field, framed by the timeline in the markers' blue
+    nameEditor.setComponentID ("studio-marker-name");
+    nameEditor.setTitle (tr ("마커 이름"));
+    nameEditor.setFont (look::words (11.0f));
+    nameEditor.setJustification (juce::Justification::centredLeft);
+    nameEditor.setIndents (4, 0);
+    nameEditor.setBorder ({});
+    nameEditor.setInputRestrictions (100);   // the model's longest name
+    nameEditor.setColour (juce::TextEditor::backgroundColourId, look::markerField);
+    nameEditor.setColour (juce::TextEditor::textColourId, look::markerText);
+    nameEditor.setColour (juce::TextEditor::highlightColourId, look::markerHead.withAlpha (0.6f));
+    nameEditor.setColour (juce::TextEditor::highlightedTextColourId, look::markerText);
+    nameEditor.setColour (juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
+    nameEditor.setColour (juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
+    nameEditor.setColour (juce::CaretComponent::caretColourId, look::markerText);
+    nameEditor.onReturnKey = [this] { endMarkerName (true); };
+    nameEditor.onEscapeKey = [this] { endMarkerName (false); };
+    nameEditor.onFocusLost = [this]   // a click elsewhere keeps what was typed (a late word of a loss is not one)
+    {
+        if (! nameEditor.hasKeyboardFocus (true))
+            endMarkerName (true);
+    };
+    addChildComponent (nameEditor);
 }
 
-StudioTimeline::~StudioTimeline() = default;
+StudioTimeline::~StudioTimeline()
+{
+    if (clickWindow != nullptr)
+        clickWindow->removeMouseListener (&clickAway);
+}
 
 //==============================================================================
 double StudioTimeline::rate() const noexcept
@@ -153,7 +181,7 @@ Frames StudioTimeline::framesPerPixel() const noexcept
 
 int StudioTimeline::laneTop (int row) const noexcept
 {
-    int y = look::rulerHeight - scrollY;
+    int y = look::topHeight - scrollY;
     const auto& tracks = controller.getSession().tracks;
     for (int i = 0; i < row && i < static_cast<int> (tracks.size()); ++i)
         y += tracks[static_cast<size_t> (i)].height;
@@ -162,7 +190,7 @@ int StudioTimeline::laneTop (int row) const noexcept
 
 int StudioTimeline::rowAt (int y) const noexcept
 {
-    if (y < look::rulerHeight)
+    if (y < look::topHeight)
         return -1;
     const int row = rowFor (y);
     return y < laneTop (row + 1) ? row : -1;
@@ -171,7 +199,7 @@ int StudioTimeline::rowAt (int y) const noexcept
 int StudioTimeline::rowFor (int y) const noexcept
 {
     const auto& tracks = controller.getSession().tracks;
-    int top = look::rulerHeight - scrollY;
+    int top = look::topHeight - scrollY;
     for (int row = 0; row < static_cast<int> (tracks.size()); ++row)
     {
         top += tracks[static_cast<size_t> (row)].height;
@@ -202,14 +230,18 @@ double StudioTimeline::visibleSeconds() const
 
 double StudioTimeline::contentSeconds() const
 {
-    // the playhead runs with a take as it records
-    const auto end = juce::jmax (controller.getSession().length(), controller.getPlayhead());
+    // the playhead runs with a take as it records; a marker past the audio (its take undone, its region cut) stays in
+    // reach
+    const auto& session = controller.getSession();
+    auto end = juce::jmax (session.length(), controller.getPlayhead());
+    for (const auto& m : session.markers)
+        end = juce::jmax (end, m.position);
     return (double) end / rate() + visibleSeconds();
 }
 
 int StudioTimeline::lanesHeight() const
 {
-    return juce::jmax (0, getHeight() - look::rulerHeight);
+    return juce::jmax (0, getHeight() - look::topHeight);
 }
 
 int StudioTimeline::contentHeight() const
@@ -229,6 +261,7 @@ bool StudioTimeline::clampView()
 
 void StudioTimeline::viewChanged()
 {
+    placeNameEditor();
     repaint();
     if (onViewChanged)
         onViewChanged();
@@ -278,6 +311,21 @@ void StudioTimeline::contentChanged()
     const auto& session = controller.getSession();
     if (! drag.track.isNull() && ! session.findTrack (drag.track)) drag = {};
     if (! heightHandle.isNull() && ! session.findTrack (heightHandle)) setHeightHandle (-1);
+
+    // a marker gone meanwhile (an undo, another session): its drag and its name in place go with it
+    const auto exists = [&session] (const juce::Uuid& id)
+    {
+        return std::any_of (session.markers.begin(), session.markers.end(), [&id] (const Marker& m) { return m.id == id; });
+    };
+    if (! drag.marker.isNull() && ! exists (drag.marker))
+    {
+        drag = {};
+        markerPreview.reset();
+        markerOff = false;
+    }
+    if (naming && ! namedMarker.isNull() && ! exists (namedMarker))
+        endMarkerName (false);
+
     clampView();
     viewChanged();
 }
@@ -301,10 +349,10 @@ void StudioTimeline::scaleWaves (bool bigger)
 int StudioTimeline::heightRowAt (int y) const noexcept
 {
     // the gap between two rows of regions: a region ends 4 px above its lane's bottom, the next starts 2 px below it
-    if (y < look::rulerHeight || y >= getHeight())
+    if (y < look::topHeight || y >= getHeight())
         return -1;
     const auto& tracks = controller.getSession().tracks;
-    int bottom = look::rulerHeight - scrollY;
+    int bottom = look::topHeight - scrollY;
     for (int row = 0; row < (int) tracks.size(); ++row)
     {
         bottom += tracks[(size_t) row].height;
@@ -343,8 +391,9 @@ void StudioTimeline::tick (bool peaksChanged)
     const bool playing = controller.isPlaying(), recording = controller.isRecording();
     const auto now = juce::Time::getMillisecondCounter();
 
-    // Keep the drag anchor in the same view. Dragging past an edge still scrolls in mouseDrag().
-    const bool editing = drag.gesture || drag.zone == Zone::lane || drag.zone == Zone::select;
+    // Keep the drag anchor in the same view (a region or a marker held). Dragging past an edge still scrolls in
+    // mouseDrag().
+    const bool editing = drag.gesture || drag.zone == Zone::lane || drag.zone == Zone::select || drag.zone == Zone::marker;
     if (playing && ! editing)
     {
         // Pro Tools' page scrolling: past the right edge (or out of sight when playing starts) the view jumps on
@@ -373,7 +422,7 @@ void StudioTimeline::tick (bool peaksChanged)
             const auto since = juce::jmax (from, (lastTakeEnd < 0 ? from : juce::jmin (lastTakeEnd, to)) - (Frames) (rate() * 0.5));
             const int x0 = xi (since) - 1, x1 = xi (to) + 2;
             if (x1 > 0 && x0 < getWidth())
-                repaint (juce::Rectangle<int> (x0, look::rulerHeight, x1 - x0, lanesHeight()));
+                repaint (juce::Rectangle<int> (x0, look::topHeight, x1 - x0, lanesHeight()));
             lastTakeEnd = to;
         }
 
@@ -426,8 +475,10 @@ void StudioTimeline::paint (juce::Graphics& g)
 
     if (area.getY() < rulerHeight)
         paintRuler (g, area);
+    if (area.getY() < topHeight && area.getBottom() > rulerHeight)
+        paintMarkers (g, area);
 
-    const juce::Rectangle<int> lanes (0, rulerHeight, getWidth(), lanesHeight());
+    const juce::Rectangle<int> lanes (0, topHeight, getWidth(), lanesHeight());
     if (const auto inLanes = area.getIntersection (lanes); ! inLanes.isEmpty())
     {
         juce::Graphics::ScopedSaveState state (g);
@@ -450,6 +501,7 @@ void StudioTimeline::paint (juce::Graphics& g)
         }
     }
 
+    paintMarkerLines (g, area);
     paintRange (g, area);
     paintPlayhead (g);
 }
@@ -490,6 +542,311 @@ void StudioTimeline::paintRuler (juce::Graphics& g, juce::Rectangle<int> area)
             g.fillRect (x, rulerHeight - 6, 1, 5);
         }
     }
+}
+
+/** One marker as DVW draws it (MarkerPaint.h): the diamond's middle on the marker's exact time, a band from just past
+    it to just before the next marker ('next', past the lane's end for the last), the name at the band's start - at the
+    lane's left edge while the band comes on from before the view, as a region's name does - cut with '…' at the band's
+    end or at 'textStop' (the view's end, the name field in front); none where not even its first letter and the '…'
+    fit. 'alpha' below 1: dragged off the lane, it goes when the mouse comes up. */
+static void paintMarkerFlag (juce::Graphics& g, float x, float next, int top, int height, const juce::String& name,
+                             const juce::Font& font, float alpha, float textStop = std::numeric_limits<float>::max())
+{
+    using namespace look;
+    const float y = (float) top + (float) height * 0.5f;
+    const float band = juce::jmax (0.0f, next - 5.0f - (x + 4.0f));
+    g.setColour (markerBand.withMultipliedAlpha (alpha));
+    g.fillRect (x + 4.0f, (float) top + 1.0f, band, (float) height - 2.0f);
+
+    juce::Path diamond;
+    diamond.startNewSubPath (x, y - 5.0f);
+    diamond.lineTo (x + 4.0f, y);
+    diamond.lineTo (x, y + 5.0f);
+    diamond.lineTo (x - 4.0f, y);
+    diamond.closeSubPath();
+    g.setColour (markerHeadEdge.withMultipliedAlpha (alpha));
+    g.strokePath (diamond, juce::PathStrokeType (1.5f));
+    g.setColour (markerHead.withMultipliedAlpha (alpha));
+    g.fillPath (diamond);
+
+    if (name.isEmpty())
+        return;
+    const float left = juce::jmax (x + 7.0f, 4.0f), room = juce::jmin (x + band - 1.0f, textStop) - left;
+    const float whole = std::ceil (juce::GlyphArrangement::getStringWidth (font, name)) + 2.0f;
+    const auto start = name.substring (0, 1) + juce::String::charToString ((juce::juce_wchar) 0x2026);   // '가…'
+    const float least = juce::jmin (whole, std::ceil (juce::GlyphArrangement::getStringWidth (font, start)) + 2.0f);
+    if (room < least)
+        return;
+    g.setColour (markerText.withMultipliedAlpha (alpha));
+    g.setFont (font);
+    g.drawText (name, juce::Rectangle<float> (left, (float) top, juce::jmin (room, whole), (float) height), juce::Justification::centredLeft, true);
+}
+
+std::vector<StudioTimeline::ShownMarker> StudioTimeline::shownMarkers() const
+{
+    std::vector<ShownMarker> shown;
+    for (const auto& m : controller.getSession().markers)
+    {
+        if (naming && m.id == namedMarker)
+            shown.push_back ({ m.id, m.position, {}, false });   // its name is in the editor over its band
+        else if (m.id == drag.marker && markerPreview)
+            shown.push_back ({ m.id, *markerPreview, m.name, markerOff });
+        else
+            shown.push_back ({ m.id, m.position, m.name, false });
+    }
+    if (naming && namedMarker.isNull())
+        shown.push_back ({ juce::Uuid::null(), namedAt, {}, false });   // a new one, named before it is made
+    std::stable_sort (shown.begin(), shown.end(), [] (const ShownMarker& a, const ShownMarker& b) { return a.position < b.position; });
+    return shown;
+}
+
+void StudioTimeline::paintMarkers (juce::Graphics& g, juce::Rectangle<int> area)
+{
+    using namespace look;
+    const int w = getWidth(), height = markerHeight - 1;
+    g.setColour (markerLane);
+    g.fillRect (0, rulerHeight, w, height);
+    g.setColour (markerLaneEdge);
+    g.fillRect (0, topHeight - 1, w, 1);
+
+    const auto shown = shownMarkers();
+    // a name being typed covers its neighbours: one under the field shows no name (no end of it past the field), one
+    // before it has its name cut where the field begins
+    const auto field = naming ? nameField().toFloat() : juce::Rectangle<float>();
+    {
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (0, rulerHeight, w, height);
+        const auto font = words (11.0f);
+        for (size_t i = 0; i < shown.size(); ++i)
+        {
+            const auto& m = shown[i];
+            if (m.off)
+                continue;   // drawn last, over the others
+            const auto x = (float) xOf (m.position);
+            auto next = (float) w + 5.0f;
+            for (size_t j = i + 1; j < shown.size(); ++j)
+                if (! shown[j].off) { next = (float) xOf (shown[j].position); break; }
+            if (next < (float) area.getX() || x - 6.0f > (float) area.getRight())
+                continue;
+            auto textStop = (float) w - 2.0f;   // a name running on past the view ends in '…' at its edge
+            if (naming && x + 4.0f >= field.getX())
+                textStop = x <= field.getRight() ? 0.0f : textStop;
+            else if (naming)
+                textStop = juce::jmin (textStop, field.getX() - 4.0f);
+            paintMarkerFlag (g, x, next, rulerHeight, height, m.name, font, 1.0f, textStop);
+        }
+        for (const auto& m : shown)
+            if (m.off)
+                paintMarkerFlag (g, (float) xOf (m.position), (float) xOf (m.position) + 140.0f, rulerHeight, height, m.name, font, 0.35f);
+    }
+
+    if (naming)
+    {
+        g.setColour (markerHead);   // the name being typed: framed in the markers' blue
+        g.drawRect (nameField(), 1);
+    }
+}
+
+void StudioTimeline::paintMarkerLines (juce::Graphics& g, juce::Rectangle<int> area)
+{
+    using namespace look;
+    // DVW's paintMarkerLine: the marker's own colour, 1 px, down the lanes
+    for (const auto& m : shownMarkers())
+    {
+        const int x = xi (m.position);
+        if (x < area.getX() - 1 || x > area.getRight())
+            continue;
+        g.setColour (m.off ? markerHead.withAlpha (0.35f) : markerHead);
+        g.fillRect (x, topHeight, 1, juce::jmax (0, getHeight() - topHeight));
+    }
+}
+
+void StudioTimeline::repaintMarkers()
+{
+    repaint();   // the lane and the lines through every track
+}
+
+//==============================================================================
+juce::Uuid StudioTimeline::markerAt (juce::Point<int> p) const
+{
+    if (p.y < look::rulerHeight || p.y >= look::topHeight)
+        return juce::Uuid::null();
+    const auto& markers = controller.getSession().markers;
+    // the diamond nearest the press (the later, drawn on top, where two are as near); then the band to the next marker
+    const Marker* nearest = nullptr;
+    double best = 5.0;
+    for (const auto& m : markers)
+        if (const auto d = std::abs ((double) p.x - xOf (m.position)); d <= best)
+        {
+            best = d;
+            nearest = &m;
+        }
+    if (nearest != nullptr)
+        return nearest->id;
+    for (size_t i = 0; i < markers.size(); ++i)
+    {
+        const auto x = xOf (markers[i].position);
+        const auto next = i + 1 < markers.size() ? xOf (markers[i + 1].position) : (double) getWidth() + 5.0;
+        if ((double) p.x >= x + 4.0 && (double) p.x < next - 5.0)
+            return markers[i].id;
+    }
+    return juce::Uuid::null();
+}
+
+bool StudioTimeline::markerDraggedOff (juce::Point<float> p) const
+{
+    // DVW's rule: dragged up or down off the marker lane, past a little slack, the marker goes when let go
+    constexpr float slack = 12.0f;
+    return p.y < (float) look::rulerHeight - slack || p.y >= (float) look::topHeight + slack;
+}
+
+void StudioTimeline::addMarker()
+{
+    finishMarkerName();
+    if (controller.isPlaying() || controller.isRecording())
+    {
+        controller.addMarkerAtPlayhead();   // 마커 N where it is heard, at once: the take or the playback goes on
+        return;
+    }
+    revealPlayhead();
+    // one already where the playhead stands (+ pressed twice): that one is named, not a second one hidden under it
+    const auto at = controller.getPlayhead();
+    for (const auto& m : controller.getSession().markers)
+        if (m.position == at)
+        {
+            beginMarkerName (m.id, m.position, m.name);
+            return;
+        }
+    beginMarkerName (juce::Uuid::null(), at, Edit::defaultMarkerName (controller.getSession()));
+}
+
+juce::String StudioTimeline::getTooltip()
+{
+    return markerTipAt (getMouseXYRelative());
+}
+
+juce::String StudioTimeline::markerTipAt (juce::Point<int> p) const
+{
+    if (naming || ! drag.marker.isNull())
+        return {};
+    const auto id = markerAt (p);
+    for (const auto& m : controller.getSession().markers)
+        if (m.id == id)
+            return m.name;
+    return {};
+}
+
+void StudioTimeline::renameMarker (const juce::Uuid& id)
+{
+    finishMarkerName();   // first: keeping a name puts new markers in place of the ones read below
+    for (const auto& m : controller.getSession().markers)
+        if (m.id == id)
+        {
+            beginMarkerName (id, m.position, m.name);
+            return;
+        }
+}
+
+void StudioTimeline::finishMarkerName()
+{
+    if (naming)
+        endMarkerName (true);
+}
+
+void StudioTimeline::finishMarkerNameOnClicksIn (juce::Component& window)
+{
+    if (clickWindow != nullptr)
+        clickWindow->removeMouseListener (&clickAway);
+    clickWindow = &window;
+    window.addMouseListener (&clickAway, true);
+}
+
+void StudioTimeline::ClickAway::mouseDown (const juce::MouseEvent& e)
+{
+    // a press in the field is the field's; anywhere else (a button, the headers, the menu bar) keeps the name first
+    auto& field = timeline.nameEditor;
+    if (e.eventComponent != &field && ! field.isParentOf (e.eventComponent))
+        timeline.finishMarkerName();
+}
+
+void StudioTimeline::showMarkerMenu (const juce::Uuid& id, juce::Point<int> screenPosition)
+{
+    juce::PopupMenu menu;
+    menu.addItem (1, tr ("이름 바꾸기"));
+    menu.addItem (2, tr ("삭제"));
+    juce::Component::SafePointer<StudioTimeline> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea ({ screenPosition.x, screenPosition.y, 1, 1 })
+                                                .withDeletionCheck (*this),
+                        [safe, id] (int chosen)
+    {
+        if (safe == nullptr)
+            return;
+        if (chosen == 1)
+            safe->renameMarker (id);
+        else if (chosen == 2)
+            safe->controller.removeMarker (id);
+    });
+}
+
+juce::Rectangle<int> StudioTimeline::nameField() const
+{
+    // over the band from the diamond's right tip, as wide as the name up to half the lane (a longer one scrolls inside
+    // it); with no room for it before the view's end, up to the diamond's left tip instead. Either way the diamond
+    // stays in sight, and the field keeps its side while the name grows.
+    constexpr int least = 160;
+    const int w = getWidth(), x = xi (namedAt), top = look::rulerHeight, height = look::markerHeight - 1;
+    const int textWidth = juce::GlyphArrangement::getStringWidthInt (look::words (11.0f), nameEditor.getText());
+    const int wanted = juce::jlimit (least, juce::jmax (least, w / 2), textWidth + 28);
+    if (x + 4 >= 0 && x + 4 + least <= w)
+        return { x + 4, top, juce::jmin (wanted, w - (x + 4)), height };
+    if (x - 4 - least >= 0 && x - 4 <= w)
+    {
+        const int width = juce::jmin (wanted, x - 4);
+        return { x - 4 - width, top, width, height };
+    }
+    // the diamond out of the view (playback paged on while it was named), or a lane too narrow: inside the view
+    const int width = juce::jmin (wanted, w);
+    return { juce::jlimit (0, juce::jmax (0, w - width), x + 4), top, width, height };
+}
+
+void StudioTimeline::placeNameEditor()
+{
+    if (naming)
+        nameEditor.setBounds (nameField().reduced (1));
+}
+
+void StudioTimeline::beginMarkerName (const juce::Uuid& id, Frames at, const juce::String& text)
+{
+    naming = true;
+    namedMarker = id;
+    namedAt = juce::jmax<Frames> (0, at);
+    nameEditor.setText (text, false);
+    placeNameEditor();
+    nameEditor.setVisible (true);
+    nameEditor.grabKeyboardFocus();
+    nameEditor.selectAll();
+    nameEditor.onTextChange = [this] { placeNameEditor(); repaintMarkers(); };   // the field grows with the name
+    repaintMarkers();
+}
+
+void StudioTimeline::endMarkerName (bool keep)
+{
+    if (! naming)
+        return;
+    naming = false;   // first: hiding the editor loses its focus, which comes back here
+    nameEditor.onTextChange = nullptr;
+    const auto text = nameEditor.getText();
+    const auto id = namedMarker;
+    const auto at = namedAt;
+    nameEditor.setVisible (false);   // with the focus: it goes back to the window (its keys, its IME off)
+    repaintMarkers();
+
+    if (! keep)
+        return;
+    if (id.isNull())
+        controller.addMarker (at, text);   // an empty name: 마커 N
+    else if (text.trim().isNotEmpty())
+        controller.renameMarker (id, text);
 }
 
 void StudioTimeline::paintLane (juce::Graphics& g, const Track& track, int row, juce::Rectangle<int> area, const Clip* take)
@@ -806,7 +1163,7 @@ void StudioTimeline::paintRange (juce::Graphics& g, juce::Rectangle<int> area)
 
     // the selected tracks' lanes
     juce::Graphics::ScopedSaveState state (g);
-    g.reduceClipRegion (0, rulerHeight, getWidth(), lanesHeight());
+    g.reduceClipRegion (0, topHeight, getWidth(), lanesHeight());
     const auto& tracks = controller.getSession().tracks;
     for (int row = 0; row < (int) tracks.size(); ++row)
     {
@@ -840,6 +1197,12 @@ StudioTimeline::Hit StudioTimeline::zoneAt (juce::Point<int> p) const
     if (p.y < look::rulerHeight)
     {
         hit.zone = Zone::ruler;
+        return hit;
+    }
+    if (p.y < look::topHeight)
+    {
+        hit.marker = markerAt (p);
+        hit.zone = hit.marker.isNull() ? Zone::markerLane : Zone::marker;
         return hit;
     }
 
@@ -905,7 +1268,9 @@ juce::MouseCursor StudioTimeline::cursorFor (Zone zone) const
         case Zone::fadeIn:    return fadeInCursor;
         case Zone::fadeOut:   return fadeOutCursor;
         case Zone::height:    return heightCursor;
+        case Zone::marker:    return juce::MouseCursor::PointingHandCursor;   // a click goes there
         case Zone::ruler:
+        case Zone::markerLane:
         case Zone::none:      break;
     }
     return juce::MouseCursor::NormalCursor;
@@ -957,11 +1322,19 @@ void StudioTimeline::mouseExit (const juce::MouseEvent&)
 
 void StudioTimeline::mouseDown (const juce::MouseEvent& e)
 {
+    finishMarkerName();   // a press here keeps the name being typed before it does anything else
     drag = {};
+    markerPreview.reset();
+    markerOff = false;
     if (e.mods.isPopupMenu())
     {
+        if (const auto id = markerAt (e.getPosition()); ! id.isNull())
+        {
+            showMarkerMenu (id, e.getScreenPosition());   // 이름 바꾸기 / 삭제
+            return;
+        }
         // gom 2026-12-11 A안: "트랙 아래 빈 곳 우클릭도 트랙 추가"
-        if (e.y >= look::rulerHeight && rowAt (e.y) < 0 && onEmptyAreaMenu)
+        if (e.y >= look::topHeight && rowAt (e.y) < 0 && onEmptyAreaMenu)
             onEmptyAreaMenu (e.getScreenPosition());
         return;
     }
@@ -977,7 +1350,17 @@ void StudioTimeline::mouseDown (const juce::MouseEvent& e)
     switch (hit.zone)
     {
         case Zone::ruler:
+        case Zone::markerLane:   // the lane's empty part: as the ruler
             controller.setPlayhead (juce::jmax<Frames> (0, drag.anchor));
+            break;
+
+        case Zone::marker:
+            // nothing yet: let go where it went down, it goes there; dragged, it moves (or goes, off the lane)
+            for (const auto& m : controller.getSession().markers)
+                if (m.id == hit.marker)
+                    drag.markerFrom = m.position;
+            drag.marker = hit.marker;
+            drag.from = e.position;
             break;
 
         case Zone::height:
@@ -1061,7 +1444,7 @@ void StudioTimeline::autoScroll (juce::Point<int> p)
 
     if (drag.zone == Zone::lane || drag.zone == Zone::select)
     {
-        const int overY = p.y < look::rulerHeight ? p.y - look::rulerHeight : (p.y >= getHeight() ? p.y - getHeight() + 1 : 0);
+        const int overY = p.y < look::topHeight ? p.y - look::topHeight : (p.y >= getHeight() ? p.y - getHeight() + 1 : 0);
         if (overY != 0)
             setScrollY (scrollY + juce::jlimit (-30, 30, overY) / 2);
     }
@@ -1075,7 +1458,19 @@ void StudioTimeline::dragTo (juce::Point<float> p)
     switch (drag.zone)
     {
         case Zone::ruler:
+        case Zone::markerLane:
             controller.setPlayhead (juce::jmax<Frames> (0, at));
+            break;
+
+        case Zone::marker:
+            // a few pixels on it is a drag: the marker is drawn where it goes, faded off the lane (removed when let go)
+            if (! drag.markerMoved && p.getDistanceFrom (drag.from) < 4.0f)
+                break;
+            drag.markerMoved = true;
+            markerPreview = juce::jmax<Frames> (0, drag.markerFrom + moved);
+            markerOff = markerDraggedOff (p);
+            setMouseCursor (grabCursor);
+            repaintMarkers();
             break;
 
         case Zone::height:
@@ -1118,6 +1513,26 @@ void StudioTimeline::dragTo (juce::Point<float> p)
 
 void StudioTimeline::mouseUp (const juce::MouseEvent& e)
 {
+    if (! drag.marker.isNull())
+    {
+        // a click goes to the marker (a double click then names it); a drag moves it, off the lane removes it
+        const auto id = drag.marker;
+        const auto from = drag.markerFrom;
+        const auto to = markerPreview;
+        const bool moved = drag.markerMoved, off = markerOff;
+        drag = {};
+        markerPreview.reset();
+        markerOff = false;
+        if (! moved)
+        {
+            if (e.getNumberOfClicks() < 2)   // a double click's second press names it: playing, no second start
+                controller.locate (from);
+        }
+        else if (off) controller.removeMarker (id);
+        else if (to) controller.moveMarker (id, *to);
+        repaintMarkers();
+    }
+
     if (drag.gesture)
     {
         controller.endGesture();
@@ -1132,8 +1547,13 @@ void StudioTimeline::mouseUp (const juce::MouseEvent& e)
 
 void StudioTimeline::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    // the selector's double click takes the whole region
+    // a marker's double click names it in place (DVW); the selector's takes the whole region
     const auto hit = zoneAt (e.getPosition());
+    if (hit.zone == Zone::marker)
+    {
+        renameMarker (hit.marker);
+        return;
+    }
     if ((hit.zone == Zone::select || hit.zone == Zone::grab) && ! hit.clip.isNull())
         selectClip (hit.clip);
 }
@@ -1184,7 +1604,7 @@ juce::Rectangle<int> StudioVScroll::thumbBounds() const
         return {};
     const int height = juce::jmin (room, juce::jmax (24, juce::roundToInt ((double) room * view / need)));
     const int top = 14 + juce::roundToInt ((double) (room - height) * timeline.getScrollY() / (need - view));
-    return { 2, look::rulerHeight + top, 8, height };
+    return { 2, look::topHeight + top, 8, height };
 }
 
 void StudioVScroll::paint (juce::Graphics& g)
@@ -1194,9 +1614,10 @@ void StudioVScroll::paint (juce::Graphics& g)
     g.setColour (scrollEdge);
     g.fillRect (0, 0, 1, getHeight());
     g.setColour (rulerEdge);
-    g.fillRect (1, rulerHeight - 1, getWidth() - 1, 1);   // the corner beside the ruler
+    g.fillRect (1, rulerHeight - 1, getWidth() - 1, 1);   // the corner beside the ruler and the marker lane
+    g.fillRect (1, topHeight - 1, getWidth() - 1, 1);
 
-    icon::draw (g, up, { 1.5f, (float) rulerHeight + 2.0f, 9.0f, 10.0f }, scrollIcon, true);
+    icon::draw (g, up, { 1.5f, (float) topHeight + 2.0f, 9.0f, 10.0f }, scrollIcon, true);
     icon::draw (g, down, { 1.5f, (float) getHeight() - 12.0f, 9.0f, 10.0f }, scrollIcon, true);
 
     if (const auto thumb = thumbBounds(); ! thumb.isEmpty())
@@ -1210,11 +1631,11 @@ void StudioVScroll::mouseDown (const juce::MouseEvent& e)
 {
     dragFrom = -1;
     const int y = e.y;
-    if (y < look::rulerHeight)
+    if (y < look::topHeight)
         return;
 
     const auto thumb = thumbBounds();
-    if (y < look::rulerHeight + 14)
+    if (y < look::topHeight + 14)
         timeline.setScrollY (timeline.getScrollY() - Track::defaultHeight);
     else if (y >= getHeight() - 14)
         timeline.setScrollY (timeline.getScrollY() + Track::defaultHeight);

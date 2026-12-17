@@ -279,7 +279,7 @@ public:
         const auto point = [&] (double seconds, int row, int y)
         {
             return Point (static_cast<float> ((seconds - timeline->getStart()) * timeline->getPixelsPerSecond()),
-                          static_cast<float> (look::rulerHeight + row * Track::defaultHeight - timeline->getScrollY() + y));
+                          static_cast<float> (look::topHeight + row * Track::defaultHeight - timeline->getScrollY() + y));
         };
         const auto key = [&] (int code, int mods = ctrl) { expect (content.keyPressed (juce::KeyPress (code, mods, 0))); };
         const auto click = [&] (int seconds, int row = 0) { gesture (*timeline, point (seconds, row, 32)); };
@@ -322,7 +322,7 @@ public:
         beginTest ("Ctrl-click track names, cut and paste to non-adjacent tracks without touching the middle track");
         reset();
         range (4, 9);
-        gesture (*headers, { 60, static_cast<float> (look::rulerHeight + 2 * Track::defaultHeight + 12) }, {}, ctrl);
+        gesture (*headers, { 60, static_cast<float> (look::topHeight + 2 * Track::defaultHeight + 12) }, {}, ctrl);
         expect (c.getSelection().tracks == std::vector<juce::Uuid> { tracks[0].id, tracks[2].id });
         key ('x');
         expect (spans (0, { { 0, 4 }, { 9, 20 }, { 28, 31 } }) && spans (2, { { 0, 4 }, { 9, 20 } }));
@@ -410,11 +410,11 @@ public:
         c.setTrackHeight (tracks[2].id, 189);
         timeline->setSize (timeline->getWidth(), 230);
         timeline->setScrollY (42);
-        const int secondTop = look::rulerHeight + 56 - 42, thirdTop = secondTop + 367;
+        const int secondTop = look::topHeight + 56 - 42, thirdTop = secondTop + 367;
         expectEquals (timeline->contentHeight(), 56 + 367 + 189);
         expectEquals (timeline->laneTop (1), secondTop);
         expectEquals (timeline->laneTop (2), thirdTop);
-        expectEquals (timeline->rowAt (look::rulerHeight - 1), -1);
+        expectEquals (timeline->rowAt (look::topHeight - 1), -1);
         expectEquals (timeline->rowAt (secondTop - 1), 0);
         expectEquals (timeline->rowAt (secondTop), 1);
         expectEquals (timeline->rowAt (thirdTop + 188), 2);
@@ -435,7 +435,7 @@ public:
         content.resized();
         timeline->setScrollY (0);
         const auto edgeOf = [&] (int row) { return static_cast<float> (timeline->laneTop (row + 1) - 1); };
-        const int bottom0 = look::rulerHeight + Track::defaultHeight;
+        const int bottom0 = look::topHeight + Track::defaultHeight;
         expectEquals (timeline->heightRowAt (bottom0 - 5), -1);   // the region's last row
         expectEquals (timeline->heightRowAt (bottom0 - 4), 0);
         expectEquals (timeline->heightRowAt (bottom0 + 1), 0);
@@ -454,7 +454,7 @@ public:
         gesture (*timeline, { 700, edgeOf (0) }, { { 700, edgeOf (0) + 20 }, { 700, edgeOf (0) + 40 } });
         expectEquals (tracks[0].height, Track::defaultHeight + 40);
         expect (! c.canUndo() && c.isDirty() && tracks[0].clips.size() == 2);   // not an edit; saved with the session
-        expectEquals (timeline->laneTop (1), look::rulerHeight + Track::defaultHeight + 40);
+        expectEquals (timeline->laneTop (1), look::topHeight + Track::defaultHeight + 40);
         gesture (*headers, { 100, edgeOf (1) }, { { 100, edgeOf (1) - 300 } });
         expectEquals (tracks[1].height, Track::minHeight);
         gesture (*headers, { 100, edgeOf (1) }, { { 100, edgeOf (1) + 2000 } });
@@ -488,13 +488,13 @@ public:
                 taller->onClick();
                 expect (heights() == std::vector<int> { 138, 300, 138 }, "each region 1.5 times its own height");
                 expect (c.isDirty() && c.canUndo() == couldUndo, "saved with the session, not an edit");
-                expectEquals (timeline->laneTop (1), look::rulerHeight + 138);
+                expectEquals (timeline->laneTop (1), look::topHeight + 138);
                 shorter->onClick();
                 expect (heights() == std::vector<int> { Track::defaultHeight, 200, Track::defaultHeight });
                 for (int i = 0; i < 12; ++i)
                     taller->onClick();
                 expect (heights() == std::vector<int> (3, Track::maxHeight));
-                expectEquals (timeline->laneTop (1), look::rulerHeight + Track::maxHeight);
+                expectEquals (timeline->laneTop (1), look::topHeight + Track::maxHeight);
                 for (int i = 0; i < 12; ++i)
                     shorter->onClick();
                 expect (heights() == std::vector<int> (3, Track::minHeight));

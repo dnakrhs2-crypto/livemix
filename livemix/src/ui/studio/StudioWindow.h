@@ -59,6 +59,10 @@ public:
         (the recorded files stay in their folder) and the next opening shows a new session. */
     void closeButtonPressed() override;
 
+    /** Back to the window (Alt+Tab, its title bar) with nothing inside to take the keys - a marker name kept as it
+        lost them: the shortcuts go on working, not only after a click. */
+    void focusGained (FocusChangeType) override;
+
     StudioController& getController() noexcept;
 
     /** The LiveMix session's mic channels changed (added, removed, renamed, stereo): the tracks follow. */

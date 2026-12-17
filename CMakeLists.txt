@@ -391,6 +391,7 @@ target_sources(LiveMixUI INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/ui/CollabWindow.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/ui/PluginGroupsWindow.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/ui/BackupDialog.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/ui/studio/StudioKeys.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/ui/studio/StudioTimeline.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/ui/studio/StudioTrackHeaders.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/livemix/src/ui/studio/StudioToolbar.cpp

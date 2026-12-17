@@ -8,6 +8,19 @@
 namespace gocue::livemix::studio
 {
 
+/** Keep on the window's message thread. JUCE reports both Enter keys as returnKey. */
+class StudioReturnKeyHook
+{
+public:
+    StudioReturnKeyHook();
+    ~StudioReturnKeyHook();
+    bool lastReturnWasNumberPad() const noexcept;
+
+private:
+    void* hook = nullptr;
+    JUCE_DECLARE_NON_COPYABLE (StudioReturnKeyHook)
+};
+
 /** The keys the 레코딩 window keeps for itself (StudioWindow's keyPressed: Space, Enter, the edits, the session, the view).
     The settings refuse them for 레코딩 녹음 시작, the window's own record key: it is checked before them.
     Enter (to the start, 0.32.0) came after the record key: one stored as Enter reads back as R (LiveMixSettings). */
