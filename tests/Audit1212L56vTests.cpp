@@ -621,7 +621,13 @@ void newMicNames (rc::Result& r)
     Mixer m (r);
     m.addMic();
     const auto second = m.mic (1);
-    click (byTip (m.card(), tr ("채널 메뉴")));
+    // On gom's desktop (the release gate) this process is not the foreground one, and a JUCE menu then closes itself at
+    // the first event or timer tick it hears more than 10 ms after it opened: the menu is opened by the button's own
+    // callback, not a posted click, and answered before any message is dispatched.
+    auto& menuButton = byTip (m.card(), tr ("채널 메뉴"));
+    r.require (menuButton.isEnabled() && menuButton.onClick != nullptr, "Channel menu button");
+    i18nshots::dispatch();
+    menuButton.onClick();
     auto* menu = juce::Component::getCurrentlyModalComponent();
     r.require (menu != nullptr, "Channel menu");
     menu->exitModalState (3);   // ChannelCard::showMenu, 이 채널 삭제
