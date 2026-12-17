@@ -460,11 +460,14 @@ public:
         timeline->setStart (0.0);
 
         beginTest ("a right-click offers 이름 바꾸기 and 삭제");
+        // The menu opens inside the mouse-down. On gom's desktop (the release gate) this process is not the foreground
+        // one, and a JUCE menu then closes itself at the first event or timer tick it hears more than 10 ms after it
+        // opened (PopupMenu checkButtonState): it is looked for, and its item picked, before any message is dispatched.
         const auto rightClick = [&] (Spot spot)
         {
             timeline->mouseDown (mouse (*timeline, spot, spot, juce::ModifierKeys::rightButtonModifier, false));
             timeline->mouseUp (mouse (*timeline, spot, spot, 0, false));
-            return pumpUntil ([] { return juce::Component::getCurrentlyModalComponent() != nullptr; });
+            return juce::Component::getCurrentlyModalComponent() != nullptr;
         };
         expect (rightClick (onAd) && pickFromMenu (2));
         expect (pumpUntil ([&] { return find (ad) == nullptr; }));

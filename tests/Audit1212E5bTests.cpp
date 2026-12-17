@@ -820,17 +820,17 @@ private:
         expect (doc.cues.get (0).fade.curve.points[1].x > 0.5 && doc.undo() && doc.cues.get (0).fade.curve == fade.fade.curve);
     }
 
+    // On gom's desktop (the release gate) this process is not the foreground one, and a JUCE menu then closes itself at
+    // the first event or timer tick it hears more than 10 ms after it opened (PopupMenu checkButtonState). The menu is
+    // opened by the button's own callback, not a posted click, and its items (a submenu opens at once) are pressed
+    // before any message is dispatched; the caller dispatches once the choice is made.
     static bool menuItem (const juce::String& title)
     {
         auto* menu = Component::getCurrentlyModalComponent();
         if (menu == nullptr) return false;
         for (auto* item : menu->getChildren())
             if (auto* h = item->getAccessibilityHandler(); h != nullptr && h->getTitle().startsWith (title))
-            {
-                const bool pressed = h->getActions().invoke (juce::AccessibilityActionType::press);
-                dispatch();
-                return pressed;
-            }
+                return h->getActions().invoke (juce::AccessibilityActionType::press);
         return false;
     }
 
@@ -845,10 +845,13 @@ private:
                        && ! descriptions.isEmpty(), "scan the test VST3 shell")) return;
         auto* page = f.tab (ko ("플러그인"));
         auto* strip = page != nullptr ? child<PluginChainComponent> (*page) : nullptr;
-        if (! require (strip != nullptr && click (child<juce::TextButton> (*page, [] (auto& b)
-            { return b.getButtonText() == ko ("+ 플러그인"); })), "open add menu")) return;
-        if (! require (menuItem (descriptions[0]->manufacturerName) && menuItem (descriptions[0]->name),
-                       "select the fixture effect from the menu")) return;
+        auto* add = strip != nullptr ? child<juce::TextButton> (*page, [] (auto& b) { return b.getButtonText() == ko ("+ 플러그인"); })
+                                     : nullptr;
+        if (! require (add != nullptr && add->isEnabled() && add->onClick != nullptr, "open add menu")) return;
+        add->onClick();
+        const bool chosen = menuItem (descriptions[0]->manufacturerName) && menuItem (descriptions[0]->name);
+        dispatch();
+        if (! require (chosen, "select the fixture effect from the menu")) return;
         auto* chain = strip->getChain();
         if (! require (chain != nullptr && chain->getNumSlots() == 1 && ! chain->getSlot (0).isMissing(), "live slot")) return;
         auto* plugin = chain->getSlot (0).plugin.get();
