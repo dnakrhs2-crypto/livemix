@@ -1074,6 +1074,130 @@ public:
 };
 static LiveMixCollabAcceptedWebHeartbeatTests liveMixCollabAcceptedWebHeartbeatTests;
 
+class LiveMixCollabTimeLimitTests : public juce::UnitTest
+{
+public:
+    LiveMixCollabTimeLimitTests() : UnitTest ("LiveMix Collab time limit", "LiveMix") {}
+    void runTest() override
+    {
+        using Limit = CollabSession::Snapshot::TimeLimit::State;
+        using Wire = c::TimeLimit::State;
+        beginTest ("the first connection starts an armed limit and the clock keeps running after the last guest leaves");
+        {
+            V2Service service; V2Fixture host (service), guest (service);
+            const auto current = [&] { return host.session->getSnapshot().timeLimit; };
+            expectEquals (host.settings.getCollabTimeLimitSeconds(), 300);
+            host.settings.setCollabTimeLimitSeconds (0);
+            expectEquals (host.settings.getCollabTimeLimitSeconds(), 1);
+            host.settings.setCollabTimeLimitSeconds (36000);
+            expectEquals (host.settings.getCollabTimeLimitSeconds(), 35999);
+            host.session->setTimeLimit (1);
+            expect (! current().canEdit && current().state == Limit::none);
+            host.session->createRoom ("Host");
+            expect (until ([&] { return current().canEdit; }));
+            host.session->setTimeLimit (3);
+            expect (current().state == Limit::armed && current().remainingMs == 3000);
+            guest.session->joinRoom ("0842", "Guest");
+            expect (until ([&] { return current().state == Limit::running; }));
+            guest.session->leave();
+            expect (until ([&] { return host.session->getSnapshot().state == State::hostWaiting; }));
+            const auto left = current().remainingMs;
+            expect (until ([&] { return current().remainingMs < left - 250; }));
+            expect (current().state == Limit::running && current().canEdit);
+            host.session->clearTimeLimit();
+            expect (current().state == Limit::none && current().remainingMs == 0);
+            LiveMixSettings reloaded (host.directory.file);
+            expectEquals (reloaded.getCollabTimeLimitSeconds(), 3);
+            host.session->setTimeLimit (1);
+            host.session->leave();
+            expect (! current().canEdit && current().state == Limit::none);
+        }
+
+        beginTest ("native and web guests follow the host clock, clear, and get time up before the room closes");
+        {
+            V2Service service; V2Fixture host (service), guest (service);
+            host.session->createRoom ("Host");
+            expect (until ([&] { return host.session->getSnapshot().canCreateWebInvite; }));
+            guest.session->joinRoom ("0842", "Guest");
+            expect (until ([&] { return CollabSessionTestAccess::transport (*host.session).getStats (2).v2; }));
+            host.session->setTimeLimit (3);
+            const auto remote = [&] { return guest.session->getSnapshot().timeLimit; };
+            expect (until ([&] { return remote().state == Limit::running; }));
+            guest.session->clearTimeLimit(); guest.session->setTimeLimit (1);
+            expect (! remote().canEdit && remote().totalSeconds == 3);
+            expect (std::abs (remote().remainingMs - host.session->getSnapshot().timeLimit.remainingMs) < 500);
+            const auto request = service.pending ("Browser");
+            expect (until ([&] { return host.session->getSnapshot().webRequestCount == 1; }));
+            host.session->acceptWebRequest (request);
+            expect (until ([&] { return host.web->timeLimits().size() >= 2; }));
+            const auto updates = host.web->timeLimits();
+            expect (updates.size() >= 2 && updates.front().state == Wire::running && updates.front().totalMs == 3000
+                    && updates.back().revision == 1 && updates.back().remainingMs < updates.front().remainingMs);
+            expect (std::abs (remote().remainingMs - host.session->getSnapshot().timeLimit.remainingMs) < 500);
+            host.session->clearTimeLimit();
+            expect (until ([&]
+            {
+                const auto limits = host.web->timeLimits();
+                return remote().state == Limit::none && ! limits.empty() && limits.back().state == Wire::none
+                    && limits.back().revision == 2;
+            }));
+            host.session->setTimeLimit (1);
+            expect (until ([&] { return remote().state == Limit::running; }));
+            expect (until ([&] { return host.session->getSnapshot().state == State::off && guest.session->getSnapshot().state == State::off; }));
+            expect (until ([&] { return service.count ("/close") == 1; }));
+            const auto finalLimits = host.web->timeLimits();
+            expect (! finalLimits.empty() && finalLimits.back().state == Wire::ended && finalLimits.back().revision == 3
+                    && finalLimits.back().remainingMs == 0 && host.web->byeAfterEnded);
+            expectEquals (host.session->getSnapshot().message, ko ("시간이 끝났습니다"));
+            expectEquals (guest.session->getSnapshot().message, ko ("시간이 끝났습니다"));
+            expect (host.session->getSnapshot().timeLimit.state == Limit::none && remote().state == Limit::none);
+        }
+
+        beginTest ("a guest keeps the earliest end of one setting: a resend slower on the way does not wind the countdown back");
+        {
+            V2Service service; V2Fixture host (service), guest (service);
+            host.session->createRoom ("Host");
+            expect (until ([&] { return host.session->getSnapshot().canCreateWebInvite; }));
+            guest.session->joinRoom ("0842", "Guest");
+            expect (until ([&] { return CollabSessionTestAccess::transport (*host.session).getStats (2).v2; }));
+            const auto remote = [&] { return guest.session->getSnapshot().timeLimit; };
+            const auto now = juce::Time::getMillisecondCounterHiRes();
+            c::TimeLimit limit { Wire::running, 7, 60000, 30000 };
+            CollabSessionTestAccess::receiveTimeLimit (*guest.session, limit, now + 30000);
+            expect (remote().state == Limit::running && remote().totalSeconds == 60 && remote().remainingMs <= 30000);
+            limit.remainingMs = 29000;   // the next second's resend, 400 ms slower on the way
+            CollabSessionTestAccess::receiveTimeLimit (*guest.session, limit, now + 1400 + 29000);
+            expect (remote().remainingMs <= 30000, "a slower resend must not move the end later");
+            limit.remainingMs = 28000;   // and the one after, quicker: the end moves earlier
+            CollabSessionTestAccess::receiveTimeLimit (*guest.session, limit, now + 2000 + 28000 - 600);
+            expect (remote().remainingMs <= 29400);
+            limit = { Wire::running, 8, 120000, 90000 };   // the host set another time
+            CollabSessionTestAccess::receiveTimeLimit (*guest.session, limit, juce::Time::getMillisecondCounterHiRes() + 90000);
+            expect (remote().remainingMs > 89000 && remote().totalSeconds == 120, "a new setting replaces the end");
+            limit = { Wire::none, 9, 0, 0 };
+            CollabSessionTestAccess::receiveTimeLimit (*guest.session, limit, 0);
+            expect (remote().state == Limit::none);
+            guest.session->leave();
+            expect (remote().state == Limit::none && guest.session->getSnapshot().state == State::off);
+        }
+
+        beginTest ("a legacy room still times out locally and disconnects its v1 guest");
+        {
+            auto service = std::make_shared<FakeService>(); Fixture host (service), guest (service);
+            host.session->createRoom ("Host"); expect (host.reaches (State::hostWaiting));
+            host.session->setTimeLimit (1);
+            guest.session->joinRoom ("0842", "Guest"); expect (guest.reaches (State::connected));
+            expect (host.reaches (State::connected));
+            expect (host.session->getSnapshot().timeLimit.state == Limit::running);
+            expect (guest.session->getSnapshot().timeLimit.state == Limit::none);
+            expect (host.reaches (State::off) && guest.reaches (State::off));
+            expectEquals (host.session->getSnapshot().message, ko ("시간이 끝났습니다"));
+            expectEquals (guest.session->getSnapshot().message, ko ("방장이 방을 닫았습니다"));
+        }
+    }
+};
+static LiveMixCollabTimeLimitTests liveMixCollabTimeLimitTests;
+
 class LiveMixCollabR8SessionTests : public juce::UnitTest
 {
 public:

@@ -14,6 +14,14 @@ using namespace livemix::collab;
 namespace c = livemix::collab::contracts;
 namespace
 {
+// Same host control datagram as tests/livemix017/r6/unit.mjs.
+juce::MemoryBlock timeLimitPacket()
+{
+    juce::MemoryBlock packet;
+    packet.loadFromHexString ("4c4d4342 02110000 8070605040302010 01000000 2a000000 0000000000000000 "
+                              "00001000 01000000 00000000 01000000 01000000 04030201 e0930400 40e20100");
+    return packet;
+}
 uint64_t stamp()
 {
     return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds> (std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -47,6 +55,8 @@ struct Trace
     std::array<std::atomic<unsigned>, 16> origins {};
     std::array<std::atomic<int>, 16> states {};
     std::atomic<unsigned> errors { 0 }, rosterCalls { 0 }, revision { 0 }, members { 0 };
+    std::atomic<unsigned> timeLimitCalls { 0 };
+    std::atomic<c::TimeLimit::State> limitState { c::TimeLimit::State::none };
     std::array<Record, 512> records;
     std::array<Record, 512> rawRecords {};
     bool comparePairedPcm = false;
@@ -86,7 +96,8 @@ struct Trace
                     rawRecords[n].h = h; std::copy_n (v.pcm, 720, rawRecords[n].payload.data());
                     rawSize.store (n + 1);
                 }
-            }
+            },
+            [this] (const c::TimeLimit& limit) { limitState = limit.state; ++timeLimitCalls; }
         };
     }
     // The paired tests feed the raw input with L/R exchanged. This compares
@@ -636,6 +647,74 @@ public:
             expect (host.trace->rawSize == 3 && host.trace->rawRecords[0].h.seq == 2
                     && host.trace->rawRecords[1].h.rosterRevision == r.revision
                     && host.trace->rawRecords[2].h.seq == 4 && ! host.trace->errors);
+        }
+
+        beginTest ("time limit matches the web guest's little-endian packet");
+        {
+            const auto expected = timeLimitPacket();
+            std::array<uint8_t, 16> payload {};
+            std::array<uint8_t, 64> packet {};
+            auto h = control (c::Kind::timeLimit, room ({ 1, 2 }), 1); h.seq = 42;
+            h.payloadBytes = (uint16_t) writeTimeLimit (payload.data(), payload.size(),
+                { c::TimeLimit::State::running, 0x01020304, 300000, 123456 });
+            expect (writePacketV2 (packet.data(), packet.size(), h, payload.data()) == packet.size());
+            expect (expected == juce::MemoryBlock (packet.data(), packet.size()));
+            const uint8_t* p = nullptr;
+            c::TimeLimit limit;
+            expect (readPacketV2 (expected.getData(), expected.getSize(), h, p) && readTimeLimit (p, h.payloadBytes, limit));
+            expect (h.kind == c::Kind::timeLimit && h.seq == 42 && limit.state == c::TimeLimit::State::running);
+            expect (limit.revision == 0x01020304 && limit.totalMs == 300000 && limit.remainingMs == 123456);
+            h.origin = h.linkSender = 2;
+            expect (! validHeaderV2 (h));
+        }
+
+        beginTest ("an unknown host control between audio packets leaves the guest connected with the same roster");
+        {
+            Node guest (2);
+            expect (guest.transport.open (0, true).isEmpty());
+            Raw host;
+            const auto r = room ({ 1, 2 });
+            const int port = guest.transport.getLocalPort();
+            guest.start (r, { { 1, 22, { { "127.0.0.1", host.port } } } });
+            std::array<uint8_t, 674> data {};
+            Header welcome; welcome.kind = Kind::welcome; welcome.session = r.session; welcome.sender = 1;
+            welcome.payloadBytes = (uint16_t) writePeerInfo (data.data(), { "host" });
+            host.send (port, welcome, data.data());
+            auto h = control (c::Kind::offer, r, 1); h.seq = 1;
+            h.payloadBytes = (uint16_t) writeOfferV2 (data.data(), data.size(), { 31, 48000, 2, 22 });
+            host.send (port, h, data.data());
+            c::HeaderV2 ack;
+            expect (host.v2 (c::Kind::offerAck, ack));
+            h.kind = c::Kind::roster; h.seq = 2;
+            h.payloadBytes = (uint16_t) writeRoster (data.data(), data.size(), r);
+            host.send (port, h, data.data());
+            expect (host.v2 (c::Kind::rosterAck, ack));
+            const auto pcm = samples (1);
+            host.send (port, audioHeader (r, 1, 0), pcm.data());
+            expect (until ([&] { return guest.trace->origins[1] == 1; }));
+            auto unknown = timeLimitPacket();
+            unknown[5] = 18; // next unknown kind, as 17 was on 0.34.0
+            host.send (port, (const uint8_t*) unknown.getData(), unknown.getSize());
+            host.send (port, audioHeader (r, 1, 1), pcm.data());
+            expect (until ([&] { return guest.trace->origins[1] == 2; }));
+            expect (guest.transport.getState() == CollabTransport::State::connected && guest.transport.getStats (1).v2);
+            expect (guest.trace->rosterCalls == 1 && guest.trace->revision == 1 && guest.trace->members == 2);
+            expectEquals (guest.trace->errors.load(), 0u);
+            expectEquals (guest.trace->timeLimitCalls.load(), 0u);
+
+            beginTest ("a duplicate and a late running update cannot restore a cleared limit");
+            const auto running = timeLimitPacket();
+            host.send (port, (const uint8_t*) running.getData(), running.getSize());
+            host.send (port, (const uint8_t*) running.getData(), running.getSize());
+            expect (until ([&] { return guest.trace->limitState == c::TimeLimit::State::running; }));
+            h.kind = c::Kind::timeLimit; h.seq = 43;
+            h.payloadBytes = (uint16_t) writeTimeLimit (data.data(), data.size(), { c::TimeLimit::State::none, 0x01020305 });
+            host.send (port, h, data.data());
+            host.send (port, (const uint8_t*) running.getData(), running.getSize());
+            host.send (port, audioHeader (r, 1, 2), pcm.data());
+            expect (until ([&] { return guest.trace->origins[1] == 3; }));
+            expectEquals (guest.trace->timeLimitCalls.load(), 2u);
+            expect (guest.trace->limitState == c::TimeLimit::State::none);
         }
 
         beginTest ("native handshake retries, address/origin/revision validation, restart ACK and independent disconnect");

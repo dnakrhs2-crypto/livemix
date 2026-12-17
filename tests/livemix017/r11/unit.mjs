@@ -116,6 +116,7 @@ await test("error codes map to the few approved sentences", () => {
       "microphone_constraints", "microphone", "microphone_ended", "microphone_required"]],
     ["방이 꽉 찼습니다.", ["full", "web_full"]],
     ["방장이 거절했습니다.", ["rejected"]],
+    ["시간이 끝났습니다.", ["time_up"]],
     ["연결하지 못했습니다.", ["ice", "ice_candidates", "connect_timeout", "channel", "channel_config", "webrtc",
       "sdp", "network", "timeout"]],
   ];

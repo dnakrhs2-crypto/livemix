@@ -183,6 +183,18 @@ bool readRawNack (const uint8_t* p, size_t bytes, contracts::RawNack& result) no
 }
 namespace
 {
+bool validTimeLimit (const contracts::TimeLimit& t) noexcept
+{
+    using State = contracts::TimeLimit::State;
+    if (t.totalMs > contracts::maxTimeLimitSeconds * 1000u || t.remainingMs > t.totalMs) return false;
+    switch (t.state)
+    {
+        case State::none: return t.totalMs == 0;
+        case State::running: return t.totalMs != 0;
+        case State::ended: return t.remainingMs == 0;
+        default: return false;
+    }
+}
 bool validKeys (const contracts::RawKeys& keys) noexcept
 {
     return keys[0].requesterId != 0 && keys[0].requestId != 0
@@ -190,6 +202,11 @@ bool validKeys (const contracts::RawKeys& keys) noexcept
 }
 bool validExtension (const contracts::HeaderV2& h, const uint8_t* p) noexcept
 {
+    if (h.kind == contracts::Kind::timeLimit)
+    {
+        contracts::TimeLimit t;
+        return readTimeLimit (p, h.payloadBytes, t);
+    }
     if (h.kind == contracts::Kind::rawAudio)
     {
         contracts::RawAudioView v;
@@ -249,6 +266,7 @@ bool validHeaderV2 (const contracts::HeaderV2& h) noexcept
         // A peer may cancel or ping before its first roster is installed (revision 0).
         case K::bye: case K::punch: return h.payloadBytes == 0;
         case K::rosterAck: return h.payloadBytes == 0 && h.rosterRevision != 0;
+        case K::timeLimit: return h.origin == contracts::hostParticipant && h.payloadBytes == contracts::timeLimitBytes;
         case K::rawControl: return h.payloadBytes == contracts::rawControlBytes && h.rosterRevision != 0;
         case K::rawNack: return h.payloadBytes == contracts::rawNackBytes && h.rosterRevision != 0;
         case K::offer: case K::offerAck: return h.payloadBytes == 16 && h.rosterRevision != 0;
@@ -286,6 +304,22 @@ bool readPacketV2 (const void* data, size_t bytes, contracts::HeaderV2& result, 
         || ! validExtension (h, p + contracts::v2HeaderBytes)) return false;
     result = h; payload = p + contracts::v2HeaderBytes;
     return true;
+}
+
+size_t writeTimeLimit (uint8_t* p, size_t capacity, const contracts::TimeLimit& t) noexcept
+{
+    if (! p || capacity < contracts::timeLimitBytes || ! validTimeLimit (t)) return 0;
+    put (p, (uint8_t) t.state, 4); // u8 state and three reserved zero bytes
+    put (p + 4, t.revision, 4); put (p + 8, t.totalMs, 4); put (p + 12, t.remainingMs, 4);
+    return contracts::timeLimitBytes;
+}
+bool readTimeLimit (const uint8_t* p, size_t bytes, contracts::TimeLimit& result) noexcept
+{
+    if (! p || bytes != contracts::timeLimitBytes || get (p + 1, 3) != 0) return false;
+    contracts::TimeLimit t { (contracts::TimeLimit::State) p[0], (uint32_t) get (p + 4, 4),
+                             (uint32_t) get (p + 8, 4), (uint32_t) get (p + 12, 4) };
+    if (! validTimeLimit (t)) return false;
+    result = t; return true;
 }
 
 void packPcm16 (uint8_t* p, const float* mono, int frames) noexcept

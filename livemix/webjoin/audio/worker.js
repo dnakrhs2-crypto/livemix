@@ -1,5 +1,5 @@
 import { Signaling, iceServersFor } from "../signaling.js";
-import { CAPABILITIES, Kind, readPacket, readRoster, rosterAck, controlPacket, validDownlink,
+import { CAPABILITIES, Kind, readPacket, readRoster, readTimeLimit, rosterAck, controlPacket, validDownlink,
   decodeAudio, encodeAudio, sessionValue, validRate } from "./packet.js";
 import { TransferPool, audioPackets, audioBudget, expired, validChannel, channelInfo, normalChannelClose } from "./buffers.js";
 
@@ -37,6 +37,7 @@ export class GuestWorker {
         !d.room.members.some(m => m.participantId === d.participantId && m.kind === "web")) throw new Error("incompatible");
     this.generation = d.connectionGeneration; this.selfId = d.participantId; this.epoch = d.streamEpoch;
     this.room = d.room; this.wireRate = d.room.wireRate; this.session = sessionValue(d.room.session);
+    this.timeLimitSeq = 0; this.timeLimitRevision = 0;
     this.captureTransport = new TransferPool(audioPackets(this.wireRate), 288, "packet", this.generation);
     // A stall up to the playout's 600 ms ring arrives as one burst of leases before any is recycled.
     this.playbackPool = new TransferPool(2 * Math.ceil(this.wireRate * 0.6 / 120), 960, "playback", this.generation);
@@ -162,6 +163,11 @@ export class GuestWorker {
         Object.assign(slot.message, { origin: h.origin, streamEpoch: h.streamEpoch, seq: h.seq,
           firstFrame: h.firstFrame, frames: 120, arrivalNs });
         this.audio.postMessage(slot.message, slot.transfer); this.metrics.received++;
+      } else if (h.kind === Kind.timeLimit && h.origin === 1) {
+        const limit = readTimeLimit(h);
+        if (h.seq <= this.timeLimitSeq || limit.revision < this.timeLimitRevision) return;
+        this.timeLimitSeq = h.seq; this.timeLimitRevision = limit.revision;
+        this.post("timeLimit", limit);
       } else if (h.kind === Kind.ping && h.origin === 1) {
         this.control(controlPacket({ ...h, origin: this.selfId, linkSender: this.selfId }, Kind.pong, h.bytes.subarray(48)));
       } else if (h.kind === Kind.bye && h.origin === 1) this.post("state", { state: "ended" });

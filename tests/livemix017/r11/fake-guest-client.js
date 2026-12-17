@@ -20,6 +20,7 @@ window.r11 = {
     callbacks.onRoster({ members, selfId });
   },
   state(state) { callbacks.onState({ state, generation: 1 }); },
+  timeLimit(state, remainingMs = 0, revision = 1) { callbacks.onTimeLimit({ state, revision, remainingMs }); },
   meter(peak) { callbacks.onMeter({ peak }); },
   microphoneEnded() { callbacks.onMicrophoneError({ code: "microphone_ended" }); this.meter(0); },
   error(code) { callbacks.onError({ code }); callbacks.onState({ state: "error", generation: 1 }); },

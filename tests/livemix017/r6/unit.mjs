@@ -17,6 +17,9 @@ async function test(name, fn) {
   catch (e) { results.push({ name, ok: false, error: e.stack }); console.error('FAIL', name, e); }
 }
 const session = 0x123456789abcdef0n;
+// Same host control datagram as LiveMixCollabV2Tests.cpp.
+const timeLimitPacket = Buffer.from(('4c4d4342 02110000 8070605040302010 01000000 2a000000 0000000000000000 ' +
+  '00001000 01000000 00000000 01000000 01000000 04030201 e0930400 40e20100').replaceAll(' ', ''), 'hex');
 const header = (seq = 0, origin = 1) => ({ session, origin, linkSender: origin, seq, firstFrame: BigInt(seq) * 120n, streamEpoch: 1, rosterRevision: 1 });
 const members = [
   { participantId: 1, streamEpoch: 1, nick: 'host', kind: 'native', state: 'connected' },
@@ -382,6 +385,97 @@ await test('worker validates roster before audio, duplicate ACK and generation',
     assert.ok(normalChannelClose({error:{name:'OperationError',message:'User-Initiated Abort'}}));
     assert.ok(!normalChannelClose({error:{name:'OperationError',message:'SCTP failure'}}));
   } finally {worker.close();}
+});
+await test('time limit matches the native little-endian packet and the worker only forwards newer host updates', () => {
+  const session = '1020304050607080';
+  const h = packet.readPacket(timeLimitPacket, session);
+  const running = {state:'running', revision:0x01020304, totalMs:300000, remainingMs:123456};
+  assert.equal(h.kind, packet.Kind.timeLimit);
+  assert.equal(h.seq, 42);
+  assert.deepEqual(packet.readTimeLimit(h), running);
+  const posts = [], worker = new GuestWorker(m => posts.push(m));
+  try {
+    worker.configureConnection({participantId:2, streamEpoch:1, connectionGeneration:1, room:{session, wireRate:48000, roomMode:'v2', members}});
+    worker.audio = {postMessage() {}, close() {}};
+    const update = (seq, state, revision, remainingMs, origin = 1) => {
+      const payload = new Uint8Array(16), v = new DataView(payload.buffer);
+      payload[0] = state;
+      v.setUint32(4, revision, true);
+      v.setUint32(8, state ? 300000 : 0, true);
+      v.setUint32(12, remainingMs, true);
+      worker.receive(packet.controlPacket({...header(seq, origin), session}, packet.Kind.timeLimit, payload), 0n);
+    };
+    worker.receive(timeLimitPacket, 0n);
+    update(43, 1, running.revision, 122456);
+    worker.receive(timeLimitPacket, 0n);
+    update(44, 0, running.revision + 1, 0);
+    update(44, 0, running.revision + 1, 0);
+    update(45, 1, running.revision + 2, 300000);
+    update(46, 2, running.revision + 2, 0, 3);
+    update(46, 2, running.revision + 2, 0);
+    assert.deepEqual(posts[0], {type:'timeLimit', generation:1, ...running});
+    assert.deepEqual(posts.map(m => [m.state, m.remainingMs]), [
+      ['running', 123456], ['running', 122456], ['none', 0], ['running', 300000], ['ended', 0]
+    ]);
+    assert.equal(worker.metrics.invalid, 1);
+  } finally { worker.close(); }
+});
+await test('an unknown host control leaves the web guest connected with unchanged roster and playback', () => {
+  const posts = [], playback = [];
+  const worker = new GuestWorker(m => posts.push(m));
+  try {
+    const session = '1020304050607080';
+    worker.configureConnection({participantId:2, streamEpoch:1, connectionGeneration:1, room:{session, wireRate:48000, roomMode:'v2', members}});
+    worker.audio = {postMessage(m) { if (m.type === 'playback') playback.push(m.seq); }, close() {}};
+    worker.channel = {readyState:'open', bufferedAmount:0, send() {}, close() {}};
+    worker.receive(packet.encodeRoster({...header(), session}, 48000, members), 0n);
+    worker.receive(packet.encodeAudio({...header(), session}, pcm, false), 0n);
+    const unknown = Uint8Array.from(timeLimitPacket);
+    unknown[5] = 18; // next unknown kind, as 17 was on 0.34.0
+    worker.receive(unknown, 0n);
+    worker.receive(packet.encodeAudio({...header(1), session}, pcm, false), 2500000n);
+    assert.equal(worker.metrics.invalid, 1);
+    assert.equal(worker.activeRevision, 1);
+    assert.deepEqual(posts.map(m => m.state ?? m.type), ['roster', 'connected']);
+    assert.deepEqual(worker.members.map(m => m.participantId), [1, 2, 3]);
+    assert.deepEqual(playback, [0, 1]);
+  } finally { worker.close(); }
+});
+await test('the main relay delivers time up to the client before the host closes the channel', async () => {
+  const previous = globalThis.Worker;
+  const limits = [];
+  let finished;
+  const done = new Promise(resolve => { finished = resolve; });
+  const client = createGuestClient({
+    onTimeLimit(limit) { limits.push(limit); if (limit.state === 'ended') void client.leave(); },
+    onState({state}) { if (state === 'ended') finished(); }
+  });
+  // Use the real relay MessageChannel, packet decoder and client dispatch.
+  globalThis.Worker = class {
+    constructor() {
+      this.engine = new GuestWorker(data => this.onmessage({data}));
+      this.engine.configureConnection({participantId:2, streamEpoch:1, connectionGeneration:1,
+        room:{session:'123456789abcdef0', wireRate:48000, roomMode:'v2', members}});
+      this.engine.audio = {postMessage() {}, close() {}};
+    }
+    postMessage(m) { this.engine.message(m); }
+    terminate() { this.engine.close(); }
+  };
+  try {
+    client.ensureWorker(); client.generation = 1; client.wireRate = 48000;
+    const channel = {label:'livemix-audio-v2', protocol:'livemix-pcm-v2', ordered:false, maxRetransmits:0,
+      maxPacketLifeTime:null, negotiated:false, readyState:'open', bufferedAmount:0, close() {}};
+    client.attachRelay(channel, 1);
+    const ended = Uint8Array.of(2,0,0,0, 1,0,0,0, 232,3,0,0, 0,0,0,0);
+    channel.onmessage({data:packet.controlPacket(header(42), packet.Kind.timeLimit, ended)});
+    channel.onmessage({data:packet.controlPacket(header(), packet.Kind.bye)});
+    channel.onclose();
+    await done;
+    assert.deepEqual(limits, [{state:'ended', revision:1, totalMs:1000, remainingMs:0}]);
+  } finally {
+    if (previous === undefined) delete globalThis.Worker; else globalThis.Worker = previous;
+    await client.dispose();
+  }
 });
 await test('main relay age/buffer limits recycle leases and normal abort ends cleanly', async () => {
   const realNow=Date.now;Date.now=()=>10000;

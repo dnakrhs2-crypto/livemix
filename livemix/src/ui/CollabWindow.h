@@ -64,6 +64,8 @@ public:
         std::function<void (const juce::String&)> acceptWebRequest, rejectWebRequest;
         std::function<void (collab::contracts::ParticipantId)> kickWebGuest;
         std::function<void (collab::contracts::ParticipantId, float)> personMonitorVolume;
+        std::function<void (int seconds)> setTimeLimit;
+        std::function<void()> clearTimeLimit;
     };
     CollabPanel (LiveMixSettings&, Actions);
     ~CollabPanel() override;
@@ -100,7 +102,21 @@ private:
     void updatePeople();
     void updateWeb();
     void layoutPerson (size_t index, juce::Rectangle<int>);
-    void layoutInvite (juce::Rectangle<int>);
+    void layoutInvite (juce::Rectangle<int>, int padding, int gap);
+    // 시간제한 (gom 2026-12-17): the room's top row - the host's [시간제한 추가], the minutes/seconds editor, or the
+    // countdown everyone in the call sees (the host's with [해제])
+    enum class LimitView { hidden, add, edit, shown };
+    void updateLimit();
+    void layoutLimit (juce::Rectangle<int>, int padding);
+    void openLimitEditor();
+    void submitLimit();
+    int enteredLimitSeconds() const;
+    LimitView limitView = LimitView::hidden;
+    bool editingLimit = false;
+    juce::Label limitCaption, limitValue, limitMinutesUnit, limitSecondsUnit;
+    CollabField limitMinutes, limitSeconds;
+    juce::TextButton limitAdd, limitSet, limitCancel, limitClear;
+    juce::Rectangle<int> limitCard;
     struct RequestCard;
     LiveMixSettings& settings;
     Actions actions;

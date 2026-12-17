@@ -35,6 +35,7 @@ namespace Keys
     constexpr const char* collabNick = "collabNick";
     constexpr const char* collabPort = "collabPort";
     constexpr const char* collabRate = "collabRate";
+    constexpr const char* collabTimeLimitSeconds = "collabTimeLimitSeconds";
     constexpr const char* collabMonitorVolume = "collabMonitorVolume";
     constexpr const char* collabMonitorOn = "collabMonitorOn";
     constexpr const char* collabRoute = "collabRoute";
@@ -200,6 +201,14 @@ int LiveMixSettings::getCollabRate() const
 void LiveMixSettings::setCollabRate (int rate)
 {
     if (collab::isValidWireRate (rate)) settings->setValue (Keys::collabRate, rate);
+}
+int LiveMixSettings::getCollabTimeLimitSeconds() const
+{
+    return juce::jlimit (1, collab::contracts::maxTimeLimitSeconds, settings->getIntValue (Keys::collabTimeLimitSeconds, 300));
+}
+void LiveMixSettings::setCollabTimeLimitSeconds (int seconds)
+{
+    settings->setValue (Keys::collabTimeLimitSeconds, juce::jlimit (1, collab::contracts::maxTimeLimitSeconds, seconds));
 }
 float LiveMixSettings::getCollabMonitorVolume() const { return (float) juce::jlimit (0.0, 1.0, settings->getDoubleValue (Keys::collabMonitorVolume, 1.0)); }
 void LiveMixSettings::setCollabMonitorVolume (float volume01) { settings->setValue (Keys::collabMonitorVolume, juce::jlimit (0.0f, 1.0f, volume01)); }

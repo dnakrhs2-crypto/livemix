@@ -72,6 +72,8 @@ public:
     void setCollabPort (int port);
     int getCollabRate() const;
     void setCollabRate (int rate);
+    int getCollabTimeLimitSeconds() const;
+    void setCollabTimeLimitSeconds (int seconds);
     float getCollabMonitorVolume() const;
     void setCollabMonitorVolume (float volume01);
     bool getCollabMonitorOn() const;

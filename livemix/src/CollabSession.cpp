@@ -17,6 +17,7 @@ namespace gocue::livemix::collab
 namespace c = contracts;
 namespace
 {
+using LimitState = CollabSession::Snapshot::TimeLimit::State;
 double nowMs() { return juce::Time::getMillisecondCounterHiRes(); }
 void messageThread() { jassert (juce::MessageManager::getInstance()->isThisTheMessageThread()); }
 uint32_t capabilities (const juce::StringArray& names)
@@ -105,9 +106,11 @@ struct CollabSession::Impl
     }
     void cleanup()
     {
-        signaling.stop();
-        web->close();
+        // The v2 sender queues the last controls (time limit, then bye) on the
+        // web endpoint as well as UDP. Keep the DataChannel alive until then.
         owner.transport.stop();
+        web->close();
+        signaling.stop();
         if (code.isNotEmpty()) { if (apiV2) room->closeV2 (code, token); else room->close (code, token); }
         code.clear(); token.clear();
         apiV2 = false;
@@ -354,6 +357,9 @@ void CollabSession::leave()
     webMapped = false;
     heartbeatConnected = heartbeatStopped = heartbeatDirty = false;
     heartbeatFailures = 0;
+    snapshot.timeLimit = {};
+    timeLimitRevision = receivedTimeLimitRevision = 0;
+    timeLimitDeadline = lastTimeLimitSent = 0;
     snapshot.isHost = false;
     snapshot.session = 0; snapshot.selfId = 0; snapshot.personCount = snapshot.webRequestCount = 0;
     snapshot.people = {}; snapshot.webRequests = {};
@@ -368,6 +374,78 @@ void CollabSession::leave()
     for (auto& item : metadata) item.clear();
     impl->enqueue ([this] { impl->cleanup(); });
     setState (State::off);
+}
+
+void CollabSession::setTimeLimit (int seconds)
+{
+    messageThread();
+    if (! started || ! snapshot.isHost || seconds < 1 || seconds > c::maxTimeLimitSeconds) return;
+    ++timeLimitRevision;
+    snapshot.timeLimit = { LimitState::armed, seconds };
+    if (transport.getState() == CollabTransport::State::connected) startTimeLimit();
+    settings.setCollabTimeLimitSeconds (seconds);
+    settings.saveIfNeeded();
+    sendChangeMessage();
+}
+
+void CollabSession::clearTimeLimit()
+{
+    messageThread();
+    if (! started || ! snapshot.isHost) return;
+    ++timeLimitRevision;
+    snapshot.timeLimit = {};
+    timeLimitDeadline = 0;
+    sendTimeLimit();
+    sendChangeMessage();
+}
+
+void CollabSession::startTimeLimit()
+{
+    snapshot.timeLimit.state = LimitState::running;
+    timeLimitDeadline = nowMs() + snapshot.timeLimit.totalSeconds * 1000;
+    sendTimeLimit();
+}
+
+int64_t CollabSession::remainingTimeLimitMs() const
+{
+    if (snapshot.timeLimit.state == LimitState::running)
+        return (int64_t) std::ceil (std::max (0.0, timeLimitDeadline - nowMs()));
+    return snapshot.timeLimit.totalSeconds * 1000;
+}
+
+void CollabSession::sendTimeLimit (bool ended)
+{
+    if (! transportV2 || timeLimitRevision == 0 || snapshot.timeLimit.state == LimitState::armed) return;
+    using WireState = c::TimeLimit::State;
+    const auto state = ended ? WireState::ended
+        : snapshot.timeLimit.state == LimitState::running ? WireState::running : WireState::none;
+    transport.sendTimeLimit ({ state, timeLimitRevision, (uint32_t) snapshot.timeLimit.totalSeconds * 1000u,
+                               (uint32_t) remainingTimeLimitMs() });
+    lastTimeLimitSent = nowMs();
+}
+
+void CollabSession::receiveTimeLimit (const c::TimeLimit& limit, double deadline)
+{
+    if (limit.state == c::TimeLimit::State::ended) { timeUp(); return; }
+    // the host resends the time every second: within one setting the earliest end wins, so a resend that took longer
+    // on the way does not wind the countdown back a second
+    const bool sameSetting = snapshot.timeLimit.state == LimitState::running && limit.revision == receivedTimeLimitRevision;
+    receivedTimeLimitRevision = limit.revision;
+    snapshot.timeLimit = {};
+    if (limit.state == c::TimeLimit::State::running)
+    {
+        snapshot.timeLimit.state = LimitState::running;
+        snapshot.timeLimit.totalSeconds = (int) (limit.totalMs / 1000);
+        timeLimitDeadline = sameSetting ? std::min (timeLimitDeadline, deadline) : deadline;
+    }
+    sendChangeMessage();
+}
+
+void CollabSession::timeUp()
+{
+    if (snapshot.isHost) sendTimeLimit (true);
+    leave();
+    setState (State::off, tr ("시간이 끝났습니다"));
 }
 
 void CollabSession::fail (const juce::String& message)
@@ -584,6 +662,14 @@ void CollabSession::startTransport (const PeerInfo& local, const std::vector<Col
         { return impl->generation.load() == id && audio.hasInstalledRoster (r.session, r.revision); };
         callbacks.onPeerState = [this, id, serial] (auto pid, auto state)
         { impl->complete (id, [this, serial, pid, state] { if (serial == transportSerial) peerChanged (pid, state); }); };
+        callbacks.onTimeLimit = [this, id, serial] (const c::TimeLimit& limit)
+        {
+            const auto deadline = nowMs() + limit.remainingMs;
+            impl->complete (id, [this, serial, limit, deadline]
+            {
+                if (serial == transportSerial && ! snapshot.isHost) receiveTimeLimit (limit, deadline);
+            });
+        };
         transport.configureV2 (snapshot.selfId, roster, nativePeers, std::move (callbacks));
     }
     if (snapshot.isHost) transport.startHost (snapshot.session, me);
@@ -637,6 +723,7 @@ void CollabSession::peerChanged (c::ParticipantId pid, CollabTransport::State st
     }
     else if (state == CollabTransport::State::connected && snapshot.isHost)
     {
+        sendTimeLimit(); // include a newly connected link without waiting for the next periodic update
         if (member->state != c::ConnectionState::connected)
         {
             auto next = roster; ++next.revision;
@@ -1010,6 +1097,8 @@ CollabSession::Snapshot CollabSession::getSnapshot() const
 {
     messageThread();
     auto result = snapshot;
+    result.timeLimit.canEdit = started && snapshot.isHost;
+    result.timeLimit.remainingMs = remainingTimeLimitMs();
     result.myNick = settings.getCollabNick();
     const auto local = localInfo (snapshot.myNick);
     for (auto& person : result.people)
@@ -1111,12 +1200,23 @@ void CollabSession::timerCallback()
     const auto utc = juce::Time::currentTimeMillis();
     for (size_t n = snapshot.webRequestCount; n > 0; --n)
         if (snapshot.webRequests[n - 1].expiresAtMs <= utc) removeWebRequest (snapshot.webRequests[n - 1].requestId);
-    if (! started || switchingTransport) return;
+    if (! started) return;
     const auto now = nowMs();
+    if (snapshot.isHost && snapshot.timeLimit.state == LimitState::running && now >= timeLimitDeadline)
+    {
+        timeUp();
+        return;
+    }
+    if (switchingTransport) return;
     const auto stats = transport.getStats();
     const auto previous = snapshot.state;
     if (stats.state == CollabTransport::State::connected)
     {
+        if (snapshot.isHost && timeLimitRevision != 0)
+        {
+            if (snapshot.timeLimit.state == LimitState::armed) startTimeLimit();
+            else if (transportV2 && now - lastTimeLimitSent >= 1000) sendTimeLimit();
+        }
         if (! snapshot.isHost) hostEverConnected = true;
         if (! audioAttached)
         {
@@ -1150,7 +1250,13 @@ void CollabSession::timerCallback()
     }
     else if (stats.state == CollabTransport::State::peerLeft)
     {
-        if (! snapshot.isHost) { finishGuestLink (stats.state); return; }
+        if (! snapshot.isHost)
+        {
+            // v2 delivers bye via peerChanged, in order with any preceding
+            // time-up callback. Polling the link here could overtake both.
+            if (! transportV2) finishGuestLink (stats.state);
+            return;
+        }
         if (snapshot.state != State::hostWaiting)
         {
             if (roomSnapshot.apiVersion == 2)

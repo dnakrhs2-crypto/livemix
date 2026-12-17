@@ -37,6 +37,7 @@ collab::CollabSession::Snapshot room (bool connected = true)
     s.isHost = true; s.code = "4827"; s.selfId = 11; s.myNick = ko ("하람");
     s.roomMode = c::RoomMode::v2; s.nativeAvailable = s.signalingConnected = true;
     s.routeFirst = 2;
+    s.timeLimit.canEdit = true;   // what getSnapshot gives a host in a room
     s.personCount = connected ? 3 : 1;
     auto& self = s.people[1]; self.participantId = 11; self.isSelf = self.isHost = true; self.nickname = ko ("하람");
     self.kind = c::ParticipantKind::native; self.state = c::ConnectionState::connected;
@@ -356,7 +357,7 @@ private:
         s.route = collab::CollabAudio::Route::obs; panel.setSnapshot (s);
         for (const auto* id : { "volume", "volume-2", "headphones" }) expect (! panel.findChildWithID (id)->isEnabled());
         capture (panel, "collab-obs");
-        s.route = collab::CollabAudio::Route::master; s.isHost = false; s.kickableWebId = 0; s.people[2].nickname = ko ("하람");
+        s.route = collab::CollabAudio::Route::master; s.isHost = false; s.timeLimit.canEdit = false; s.kickableWebId = 0; s.people[2].nickname = ko ("하람");
         s.people[0].estimatedOneWayMs = 61; panel.setSnapshot (s); capture (panel, "collab-participant");
         expect (! panel.findChildWithID ("kick-2")->isVisible() && ! panel.findChildWithID ("invite-caption")->isVisible());
         s.people[2].nickname = s.people[0].nickname = juce::String::repeatedString (ko ("긴닉네임"), 10);
@@ -371,6 +372,57 @@ private:
         s.kickableWebId = 0; panel.setSize (440, 430); panel.setSnapshot (s); capture (panel, "collab-legacy-two");
         expect (panel.findChildWithID ("volume")->isVisible() && ! panel.findChildWithID ("volume-2")->isVisible());
         control<juce::Slider> (panel, "volume").setValue (44, juce::sendNotificationSync); expectEquals (volumeId, (c::ParticipantId) 22);
+        // 시간제한 in the room's real sizes (v2 rooms grow to 640..800): counting in a room of three, its last ten seconds,
+        // the editor at the narrow width, a guest's view, set while waiting alone, and a call of two with the invite card
+        // at 1080p 150 % (633) that keeps 방 닫기 in view
+        {
+            using LimitState = collab::CollabSession::Snapshot::TimeLimit::State;
+            s = room(); s.timeLimit.state = LimitState::running; s.timeLimit.totalSeconds = 1800; s.timeLimit.remainingMs = 1499001;
+            panel.setSize (440, 800); panel.setSnapshot (s); capture (panel, "collab-limit-three");
+            expectEquals (control<juce::Label> (panel, "limit-value").getText(), juce::String ("25:00"));
+            expect (panel.findChildWithID ("limit-clear")->isVisible());
+            s.timeLimit.remainingMs = 7200; panel.setSize (400, 640); panel.setSnapshot (s); capture (panel, "collab-limit-three-last");
+            expectEquals (control<juce::Label> (panel, "limit-value").getText(), juce::String ("00:08"));
+            auto editing = room(); panel.setSnapshot (editing);
+            control<juce::TextButton> (panel, "limit-add").onClick(); capture (panel, "collab-limit-three-edit-400");
+            control<juce::TextButton> (panel, "limit-cancel").onClick();
+            s.isHost = false; s.timeLimit.canEdit = false; s.kickableWebId = 0; s.people[2].nickname = ko ("하람");
+            panel.setSize (440, 800); panel.setSnapshot (s); capture (panel, "collab-limit-three-guest");
+            expect (! panel.findChildWithID ("limit-clear")->isVisible() && ! panel.findChildWithID ("limit-add")->isVisible());
+            s = room (false); s.timeLimit.state = LimitState::armed; s.timeLimit.totalSeconds = 300; s.timeLimit.remainingMs = 300000;
+            panel.setSnapshot (s); capture (panel, "collab-limit-waiting");
+            expectEquals (control<juce::Label> (panel, "limit-value").getText(), juce::String ("05:00"));
+            s = room (false); s.state = State::connected; s.personCount = 2; s.people[1] = room().people[2];   // 하람 + 윤슬, the web seat free
+            CollabViewport view (settings, actions);
+            view.setVisible (true);
+            auto& inner = *dynamic_cast<CollabPanel*> (view.getViewedComponent());
+            // 1080p 150 % (633) keeps the roomy layout; 768p 125 % (537) the compact one, whose countdown and editor stay
+            // in the [시간제한 추가] row's 36 px
+            for (int height : { 633, 537 })
+                for (auto state : { LimitState::none, LimitState::armed, LimitState::running })
+                {
+                    s.timeLimit.state = state; s.timeLimit.totalSeconds = state == LimitState::none ? 0 : 600;
+                    s.timeLimit.remainingMs = state == LimitState::none ? 0 : 421000;
+                    view.setSize (440, height); view.setSnapshot (s); view.setViewPosition (0, 0);
+                    const auto tag = "collab-limit-two-invite-" + juce::String (height)
+                                   + (state == LimitState::none ? "" : state == LimitState::armed ? "-armed" : "-running");
+                    capture (view, tag);
+                    expect (inner.findChildWithID ("invite-caption")->isVisible(), tag);
+                    expect (inner.findChildWithID (state == LimitState::none ? "limit-add" : "limit-value")->isVisible(), tag);
+                    expect (! view.getVerticalScrollBar().isVisible(), tag + ": a call of two with the invite fits");
+                    expectEquals (inner.getHeight(), height, tag);
+                    expect (inner.findChildWithID ("leave")->getBottom() <= height - 6, tag);
+                    if (state != LimitState::none)
+                        expectEquals (inner.findChildWithID ("limit-clear")->getHeight(), height == 537 ? 28 : 36, tag);
+                }
+            s.timeLimit = {}; s.timeLimit.canEdit = true; view.setSnapshot (s);
+            control<juce::TextButton> (inner, "limit-add").onClick();
+            capture (view, "collab-limit-two-invite-537-edit");
+            expect (! view.getVerticalScrollBar().isVisible());
+            for (auto* id : { "limit-minutes", "limit-seconds", "limit-set", "limit-cancel" })
+                expectEquals (inner.findChildWithID (id)->getHeight(), 28, id);
+            control<juce::TextButton> (inner, "limit-cancel").onClick();
+        }
     }
     void checkShortCollab (LiveMixSettings& settings)
     {
@@ -383,8 +435,11 @@ private:
         request.webRequestCount = 1; request.webRequests[0] = { "request-a", ko ("하늘"), 0, true, true };
         const collab::CollabSession::Snapshot snapshots[] { waiting, call, request };
         const char* names[] { "waiting-invite", "call-invite", "call-request" };
-        // Original 440x800 layout: button coordinates and total height including the 16 px bottom margin.
-        const int buttonY[] { 446, 494, 437 };
+        // 440x800 layout of a host, who has the 시간제한 row on top ([시간제한 추가] 36 + 12): button coordinates; the total
+        // height adds 36 and the 16 px bottom margin. Lower than that total, the row's fallback takes the compact layout,
+        // whose buttons end at compactBottom; its bottom margin gives up to 10 px before the window scrolls.
+        const int buttonY[] { 494, 542, 485 };
+        const int compactBottom[] { 488, 524, 479 };
         CollabViewport viewport (settings, actions);
         viewport.setVisible (true); // hit testing only; no native window or desktop peer
         auto& panel = *dynamic_cast<CollabPanel*> (viewport.getViewedComponent());
@@ -404,8 +459,10 @@ private:
                 const auto tag = juce::String ("collab-low-") + names[state] + "-" + juce::String (height);
                 viewport.setSize (440, height);
                 viewport.setViewPosition (0, 0);
-                const bool scrolls = height < buttonY[state] + 36 + 16;
-                expectEquals (panel.getHeight(), juce::jmax (height, buttonY[state] + 36 + 16), tag);
+                const int roomy = buttonY[state] + 36 + 16;
+                const int natural = height < roomy ? compactBottom[state] + juce::jlimit (6, 16, height - compactBottom[state]) : roomy;
+                const bool scrolls = height < natural;
+                expectEquals (panel.getHeight(), juce::jmax (height, natural), tag);
                 expect (viewport.getVerticalScrollBar().isVisible() == scrolls, tag);
                 expect (! viewport.getHorizontalScrollBar().isVisible(), tag);
                 expectEquals (panel.getWidth(), 440 - (scrolls ? viewport.getScrollBarThickness() : 0), tag);
@@ -455,9 +512,9 @@ private:
         beginTest ("a short collab window updates its scroll range as requests arrive and keeps the request list's own scroll");
         viewport.setSize (440, 441); viewport.setSnapshot (call);
         viewport.setViewPosition (0, panel.getHeight());
-        expectEquals (panel.getHeight(), 546);
+        expectEquals (panel.getHeight(), compactBottom[1] + 6);
         viewport.setSnapshot (request);
-        expectEquals (panel.getHeight(), 489);
+        expectEquals (panel.getHeight(), compactBottom[2] + 6);
         expect (viewport.getViewArea().contains (panel.findChildWithID ("leave")->getBounds()));
         request.webRequestCount = 8;
         for (size_t i = 0; i < 8; ++i) request.webRequests[i] = { "request-" + juce::String ((int) i), ko ("하늘"), 0, true, true };
@@ -471,7 +528,7 @@ private:
         expect (requests.getViewArea().contains (requests.getViewedComponent()->getLocalArea (last, last->getLocalBounds())));
         expect (viewport.getViewArea().contains (panel.getLocalArea (last, last->getLocalBounds())));
         capture (viewport, "collab-low-requests-last-441");
-        viewport.setSnapshot (call); expectEquals (panel.getHeight(), 546);
+        viewport.setSnapshot (call); expectEquals (panel.getHeight(), compactBottom[1] + 6);
         viewport.setSnapshot ({});
         expectEquals (panel.getHeight(), 441); expect (! viewport.getVerticalScrollBar().isVisible());
         expectEquals (viewport.getViewPositionY(), 0);

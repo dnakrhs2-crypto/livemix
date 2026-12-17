@@ -407,6 +407,29 @@ public:
             }
         }
 
+        beginTest("closing immediately after time up sends the final controls through the DataChannel");
+        {
+            WebGuestTransport host;
+            Peers pair(host, 7);
+            const bool connected = pair.connect();
+            expect(connected);
+            if (connected)
+            {
+                auto bye = fixture::control(false, pair.context);
+                bye[5] = (uint8_t) contracts::Kind::bye;
+                auto ended = bye;
+                ended.resize(64);
+                ended[5] = (uint8_t) contracts::Kind::timeLimit;
+                ended[20] = 42; ended[34] = 16; ended[48] = 2; ended[52] = 1;
+                fixture::put(ended, 56, 1000, 4);
+                expect(host.sendControl(7, ended.data(), ended.size()));
+                expect(host.sendControl(7, bye.data(), bye.size()));
+                host.close();
+                expect(pair.packets(0, 2));
+                std::lock_guard<std::mutex> lock(pair.mutex);
+                expect(pair.atBrowser.size() == 2 && pair.atBrowser.front() == ended && pair.atBrowser.back() == bye);
+            }
+        }
         beginTest("20 accepted generations connect, exchange packets, close and replace cleanly");
         {
             WebGuestTransport host;

@@ -58,6 +58,8 @@ uint64_t readTimestamp (const uint8_t* source) noexcept;
 bool validHeaderV2 (const contracts::HeaderV2&) noexcept;
 size_t writePacketV2 (uint8_t*, size_t capacity, const contracts::HeaderV2&, const void* payload) noexcept;
 bool readPacketV2 (const void*, size_t bytes, contracts::HeaderV2&, const uint8_t*& payload) noexcept;
+size_t writeTimeLimit (uint8_t*, size_t capacity, const contracts::TimeLimit&) noexcept;
+bool readTimeLimit (const uint8_t*, size_t bytes, contracts::TimeLimit&) noexcept;
 bool validRawControl (const contracts::RawControl&) noexcept;
 size_t writeRawControl (uint8_t*, size_t capacity, const contracts::RawControl&) noexcept;
 bool readRawControl (const uint8_t*, size_t bytes, contracts::RawControl&) noexcept;

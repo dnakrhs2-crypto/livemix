@@ -37,6 +37,7 @@ const ERROR_GROUPS = [
     "microphone", "microphone_ended", "microphone_required"]],
   ["방이 꽉 찼습니다.", ["full", "web_full"]],
   ["방장이 거절했습니다.", ["rejected"]],
+  ["시간이 끝났습니다.", ["time_up"]],
   ["연결하지 못했습니다.", ["ice", "ice_candidates", "connect_timeout", "channel", "channel_config", "webrtc", "sdp",
     "network", "timeout"]],
 ];
@@ -51,11 +52,13 @@ export function startApp(doc = document, win = window) {
   const nickname = $("nickname"), join = $("join"), microphone = $("microphone");
   const micLabel = $("microphone-label"), micPicker = $("microphone-picker"), micName = $("microphone-name");
   const options = $("microphone-options"), people = $("people");
+  const timeLimit = $("time-limit"), timeLimitValue = $("time-limit-value");
   const micToggle = $("mic-toggle"), meter = $("mic-meter"), diag = $("diag"), micError = $("microphone-error");
   const rows = new Map();
   let client, invite, devices = [], deviceId = null, activeDevice = 0;
   let prepared = false, busy = false, micEnabled = true, localEnding = false, micProblem = false;
   let screen = "loading", diagTimer = null, deviceRequest = 0;
+  let timeLimitTimer = null, timeLimitDeadline = 0, timeLimitRevision = null;
   // Only the test copy (/next/) shows the playback counters, read off a phone during a network test.
   const showDiag = /\/next\//.test(win.location.pathname);
   diag.hidden = !showDiag;
@@ -137,7 +140,39 @@ export function startApp(doc = document, win = window) {
     diag.replaceChildren(...cells);
   }
 
+  function clearTimeLimit() {
+    clearInterval(timeLimitTimer);
+    timeLimitTimer = null;
+    timeLimitRevision = null;
+    timeLimit.hidden = true;
+    delete timeLimit.dataset.last;
+    timeLimitValue.textContent = "00:00";
+  }
+
+  function renderTimeLimit() {
+    const seconds = Math.max(0, Math.ceil((timeLimitDeadline - win.performance.now()) / 1000));
+    const hours = Math.floor(seconds / 3600);
+    const two = n => String(n).padStart(2, "0");
+    timeLimitValue.textContent = (hours ? hours + ":" : "") + two(Math.floor(seconds / 60) % 60) + ":" + two(seconds % 60);
+    timeLimit.dataset.last = String(seconds <= 10);
+  }
+
+  function onTimeLimit({ state, revision, remainingMs }) {
+    if (localEnding || !["waiting", "connected"].includes(screen)) return;
+    if (state === "ended") { void finish("leave", "time_up"); return; }
+    if (state === "none") { clearTimeLimit(); return; }
+    // The host resends the time every second: within one setting the earliest end wins, so a resend that took
+    // longer on the way does not wind the countdown back a second.
+    const deadline = win.performance.now() + remainingMs;
+    timeLimitDeadline = revision === timeLimitRevision ? Math.min(timeLimitDeadline, deadline) : deadline;
+    timeLimitRevision = revision;
+    renderTimeLimit();
+    timeLimit.hidden = false;
+    if (timeLimitTimer === null) timeLimitTimer = setInterval(renderTimeLimit, 250);
+  }
+
   function clearConnection() {
+    clearTimeLimit();
     rows.clear();
     people.replaceChildren();
     micEnabled = false;
@@ -351,7 +386,7 @@ export function startApp(doc = document, win = window) {
     setMicProblem(false);
     try {
       invite = parseInvite(win.location.hash);
-      client = createGuestClient({ onState, onRoster, onMeter: ({ peak }) => {
+      client = createGuestClient({ onState, onRoster, onTimeLimit, onMeter: ({ peak }) => {
         if (screen === "connected") setMeter(peak);
       }, onMicrophoneError: () => {
         if (screen === "connected" && !localEnding) {
@@ -378,17 +413,18 @@ export function startApp(doc = document, win = window) {
     await begin();
   }
 
-  async function finish(action) {
+  async function finish(action, code) {
     localEnding = true;
     $("cancel").disabled = $("leave").disabled = true;
     closeDevices();
+    if (code) fail({ code });
     try {
       await client[action]();
       await client.dispose();
       clearConnection();
       localEnding = false;
       if (action === "cancel") await begin();
-      else show("ended");
+      else if (!code) show("ended");
     } catch (error) { fail({ code: error.code }); }
     finally { localEnding = false; }
   }
@@ -438,7 +474,7 @@ export function startApp(doc = document, win = window) {
   });
   $("cancel").addEventListener("click", () => void finish("cancel"));
   $("leave").addEventListener("click", () => void finish("leave"));
-  win.addEventListener("pagehide", () => { localEnding = true; void client?.dispose().catch(() => {}); });
+  win.addEventListener("pagehide", () => { localEnding = true; clearTimeLimit(); void client?.dispose().catch(() => {}); });
   win.addEventListener("hashchange", () => void reopen());
   void begin();
 }

@@ -3,7 +3,7 @@ export const MONO_BYTES = 288;
 export const STEREO_BYTES = 768;
 export const CAPABILITIES = Object.freeze(["packet_v2", "roster_ack", "star_3", "pcm16_mono", "web_guest"]);
 export const Kind = Object.freeze({ audio: 1, ping: 4, pong: 5, bye: 6, punch: 8, offer: 9,
-  offerAck: 10, roster: 11, rosterAck: 12, streamRestart: 13 });
+  offerAck: 10, roster: 11, rosterAck: 12, streamRestart: 13, timeLimit: 17 });
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
 const bad = () => { throw new Error("packet"); };
@@ -34,10 +34,11 @@ export function readPacket(data, session = null) {
   } else {
     if (h.flags || h.frames || h.firstFrame || h.origin !== h.linkSender ||
         (h.kind === Kind.streamRestart ? !h.streamEpoch : h.streamEpoch !== 0)) return bad();
-    const sizes = { 4: 8, 5: 8, 6: 0, 8: 0, 9: 16, 10: 16, 12: 0, 13: 12 };
+    const sizes = { 4: 8, 5: 8, 6: 0, 8: 0, 9: 16, 10: 16, 12: 0, 13: 12, 17: 16 };
     if (h.kind === Kind.roster) {
       if (h.payloadBytes < 8 || h.payloadBytes > 674 || !h.rosterRevision) return bad();
     } else if (!(h.kind in sizes) || h.payloadBytes !== sizes[h.kind]) return bad();
+    if (h.kind === Kind.timeLimit && h.origin !== 1) return bad();
   }
   return h;
 }
@@ -91,6 +92,16 @@ export function controlPacket(h, kind, payload = new Uint8Array(0)) {
 }
 export function rosterAck(roster, selfId) {
   return controlPacket({ ...roster, origin: selfId, linkSender: selfId }, Kind.rosterAck);
+}
+export function readTimeLimit(h) {
+  if (h.kind !== Kind.timeLimit || h.origin !== 1 || h.linkSender !== 1) return bad();
+  const v = h.view;
+  // Reading all four bytes also requires the three reserved bytes to be zero.
+  const state = ["none", "running", "ended"][v.getUint32(48, true)];
+  const revision = v.getUint32(52, true), totalMs = v.getUint32(56, true), remainingMs = v.getUint32(60, true);
+  if (!state || totalMs > 35999000 || remainingMs > totalMs || (state === "none" && totalMs) ||
+      (state === "running" && !totalMs) || (state === "ended" && remainingMs)) return bad();
+  return { state, revision, totalMs, remainingMs };
 }
 export function readRoster(h, { selfId, wireRate, allowedIds = null, previous = [] } = {}) {
   if (h.kind !== Kind.roster || h.origin !== 1 || h.linkSender !== 1) return bad();

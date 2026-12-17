@@ -109,6 +109,8 @@ struct WebGuestTransport::Impl
         std::thread sender;
         mutable std::mutex queueMutex;
         std::condition_variable wake;
+        std::condition_variable drained;
+        bool closing = false;
         AudioQueue audio;
         std::array<Packet, 16> control {};
         size_t controlFirst = 0, controlCount = 0, controlBytes = 0;
@@ -156,6 +158,12 @@ struct WebGuestTransport::Impl
                                     havePacket = true;
                                 }
                             }
+                            else if (closing)
+                            {
+                                // Only the sender knows the last dequeued control
+                                // has actually gone through send() and left SCTP.
+                                if (amount == 0) break;
+                            }
                             else if (audio.count != 0)
                             {
                                 packet = audio.pop();
@@ -182,6 +190,8 @@ struct WebGuestTransport::Impl
             std::lock_guard<std::mutex> lock(queueMutex);
             dropped.fetch_add(audio.count + controlCount);
             audio.count = controlCount = controlBytes = 0;
+            closing = false;
+            drained.notify_one();
         }
     };
 
@@ -502,6 +512,17 @@ void WebGuestTransport::close()
 {
     auto connection = impl->get();
     if (!connection) return;
+    {
+        std::unique_lock<std::mutex> lock(connection->queueMutex);
+        if (connection->state.load() == State::open)
+        {
+            connection->closing = true;
+            connection->wake.notify_one();
+            // A congested or broken link must not block room cleanup indefinitely.
+            connection->drained.wait_for(lock, std::chrono::milliseconds(c::controlRetryMs),
+                                         [&] { return !connection->closing; });
+        }
+    }
     {
         std::lock_guard<std::recursive_mutex> lock(connection->callbackGate);
         if (!connection->active.exchange(false)) return;

@@ -198,6 +198,8 @@ struct CollabTransport::Impl
         PeerInfo info;
         uint64_t started = 0, lastReceived = 0, lastHello = 0, lastOffer = 0, lastRoster = 0, lastPing = 0;
         uint32_t offerSeq = 0, rosterSeq = 0;
+        uint32_t timeLimitSeq = 0;
+        c::Revision timeLimitRevision = 0;
         c::Revision offerRevision = 0;
         OfferV2 offer;
         RosterSnapshot acknowledged, pendingRoster;
@@ -835,6 +837,14 @@ struct CollabTransport::Impl
                 installHostRoster (next); sendRoster (l, nowNs());
             }
         }
+        else if (h.kind == c::Kind::timeLimit)
+        {
+            c::TimeLimit limit;
+            if (starHost || l.id != c::hostParticipant || h.seq <= l.timeLimitSeq
+                || ! readTimeLimit (payload, h.payloadBytes, limit) || limit.revision < l.timeLimitRevision) return;
+            l.timeLimitSeq = h.seq; l.timeLimitRevision = limit.revision;
+            if (callbacks.onTimeLimit) callbacks.onTimeLimit (limit);
+        }
         else if (h.kind == c::Kind::bye) { leaveLink (l, State::peerLeft); return; }
         else if (h.kind == c::Kind::ping)
         {
@@ -988,6 +998,9 @@ struct CollabTransport::Impl
     }
     void stopStar()
     {
+        // stop() can wake the sender between posting the final time limit and
+        // the next tick. Finish pending control sends before any link's bye.
+        runCommands();
         raw.close();
         rawHistory.reset();
         const AudioAccess access (*this);
@@ -1557,6 +1570,23 @@ void CollabTransport::updateRoster (const RosterSnapshot& roster)
 void CollabTransport::updatePeers (const std::vector<V2Peer>& peers)
 {
     if (impl->useV2.load()) impl->post ([i = impl.get(), peers] { i->setPeers (peers); });
+}
+void CollabTransport::sendTimeLimit (const c::TimeLimit& limit)
+{
+    if (! impl->useV2.load()) return;
+    impl->post ([i = impl.get(), limit, queued = nowNs()]
+    {
+        if (! i->starHost) return;
+        auto value = limit;
+        const auto elapsed = (nowNs() - queued) / 1000000;
+        value.remainingMs -= (uint32_t) std::min<uint64_t> (value.remainingMs, elapsed);
+        std::array<uint8_t, c::timeLimitBytes> bytes {};
+        auto h = i->controlHeader (c::Kind::timeLimit);
+        h.seq = ++i->controlSeq;
+        h.payloadBytes = (uint16_t) writeTimeLimit (bytes.data(), bytes.size(), value);
+        for (auto& l : i->links)
+            if (l.enabled && (l.bound || l.web)) i->sendV2Control (l, h, bytes.data());
+    });
 }
 void CollabTransport::receiveWebPacket (const c::HeaderV2& h, const uint8_t* payload, uint64_t arrivalNs)
 {

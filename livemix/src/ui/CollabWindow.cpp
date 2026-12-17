@@ -423,6 +423,38 @@ CollabPanel::CollabPanel (LiveMixSettings& prefs, Actions callbacks) : settings 
         auto& stat = stats[(size_t) i]; stat.caption = captions[i]; stat.unit = i == 3 ? "kHz" : i == 2 ? "%" : "ms";
         stat.setComponentID ("stat-" + juce::String (i)); addAndMakeVisible (stat);
     }
+    // 시간제한: the caption as the other cards', the countdown in the room code's weight, the editor's fields as the nickname's
+    label (limitCaption, "limit-caption", tr ("시간제한"), captionFont(), Palette::dimText);
+    label (limitValue, "limit-value", {}, titleFont (34.0f), Palette::text);
+    limitValue.setJustificationType (juce::Justification::centredRight);
+    label (limitMinutesUnit, "limit-minutes-unit", tr ("분"), bodyFont (14.0f), Palette::dimText);
+    label (limitSecondsUnit, "limit-seconds-unit", tr ("초"), bodyFont (14.0f), Palette::dimText);
+    const auto closeEditor = [this] { editingLimit = false; setSnapshot (snapshot); };
+    for (auto* field : { &limitMinutes, &limitSeconds })
+    {
+        field->setJustification (juce::Justification::centred);
+        field->setBorder (juce::BorderSize<int> (0, 4, 0, 4));
+        field->setSelectAllWhenFocused (true);
+        field->onTextChange = [this]
+        {
+            limitSet.setEnabled (enteredLimitSeconds() >= 1); limitSet.setAlpha (limitSet.isEnabled() ? 1.0f : 0.45f);
+        };
+        field->onReturnKey = [this] { submitLimit(); };
+        field->onEscapeKey = closeEditor;
+        addAndMakeVisible (*field);
+    }
+    limitMinutes.setComponentID ("limit-minutes"); limitMinutes.setInputRestrictions (3, "0123456789");
+    limitSeconds.setComponentID ("limit-seconds"); limitSeconds.setInputRestrictions (2, "0123456789");
+    limitMinutes.setTitle (tr ("분")); limitSeconds.setTitle (tr ("초"));   // what a screen reader names each field
+    button (limitAdd, "limit-add", tr ("시간제한 추가"), [this] { openLimitEditor(); });
+    // '설정' alone is the Settings menu ("Settings"): this key carries the same Korean so English reads "Set"
+    button (limitSet, "limit-set", trf ("{0}설정", juce::String()), [this] { submitLimit(); });
+    limitSet.setToggleState (true, juce::dontSendNotification);
+    button (limitCancel, "limit-cancel", tr ("취소"), closeEditor);
+    button (limitClear, "limit-clear", tr ("해제"), [this]
+    {
+        if (snapshot.timeLimit.canEdit && actions.clearTimeLimit) actions.clearTimeLimit();
+    });
     setSize (440, 430);
     setSnapshot ({});
 }
@@ -487,7 +519,7 @@ void CollabPanel::setSnapshot (const collab::CollabSession::Snapshot& value)
     stats[1].value = juce::String (juce::roundToInt (snapshot.bufferMs));   // whole ms, as the delay beside it
     stats[2].value = juce::String (snapshot.lossPercent, 1);
     stats[3].value = rateNumber (snapshot.wireRate);
-    updatePeople(); updateWeb();
+    updateLimit(); updatePeople(); updateWeb();
     updateEnabled(); resized(); repaint();
 }
 
@@ -576,6 +608,102 @@ void CollabPanel::updateWeb()
     inviteUrl.setTooltip (snapshot.webInviteUrl);
 }
 
+void CollabPanel::updateLimit()
+{
+    using LimitState = decltype (snapshot.timeLimit.state);
+    const auto& limit = snapshot.timeLimit;
+    const bool room = inCall (snapshot.state) || snapshot.state == State::hostWaiting;
+    if (! room || ! limit.canEdit) editingLimit = false;
+    limitView = ! room ? LimitView::hidden
+              : editingLimit ? LimitView::edit
+              : limit.state != LimitState::none ? LimitView::shown
+              : limit.canEdit ? LimitView::add : LimitView::hidden;
+    limitAdd.setVisible (limitView == LimitView::add);
+    for (auto* c : std::initializer_list<juce::Component*> { &limitMinutes, &limitMinutesUnit, &limitSeconds, &limitSecondsUnit,
+                                                           &limitSet, &limitCancel })
+        c->setVisible (limitView == LimitView::edit);
+    limitCaption.setVisible (limitView == LimitView::edit || limitView == LimitView::shown);   // a narrow editor drops it again
+    limitValue.setVisible (limitView == LimitView::shown);
+    limitClear.setVisible (limitView == LimitView::shown && limit.canEdit);
+    // whole seconds rounded up, so 00:00 shows only when the call is ending; set but not started yet: the whole time
+    const bool running = limit.state == LimitState::running;
+    const auto ms = running ? (int64_t) limit.remainingMs : (int64_t) limit.totalSeconds * 1000;
+    const int seconds = (int) ((juce::jmax ((int64_t) 0, ms) + 999) / 1000);
+    limitValue.setText (seconds >= 3600 ? juce::String::formatted ("%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+                                        : juce::String::formatted ("%02d:%02d", seconds / 60, seconds % 60),
+                        juce::dontSendNotification);
+    limitValue.setColour (juce::Label::textColourId, running && seconds <= 10 ? Palette::danger : Palette::text);
+    limitSet.setEnabled (enteredLimitSeconds() >= 1);
+    limitSet.setAlpha (limitSet.isEnabled() ? 1.0f : 0.45f);
+}
+
+int CollabPanel::enteredLimitSeconds() const
+{
+    return juce::jmin (35999, limitMinutes.getText().getIntValue() * 60 + limitSeconds.getText().getIntValue());
+}
+
+void CollabPanel::openLimitEditor()
+{
+    if (! snapshot.timeLimit.canEdit) return;
+    const int seconds = juce::jlimit (1, 35999, settings.getCollabTimeLimitSeconds());   // the last time set, 5 minutes at first
+    limitMinutes.setText (juce::String (seconds / 60), false);
+    limitSeconds.setText (juce::String (seconds % 60).paddedLeft ('0', 2), false);
+    editingLimit = true;
+    setSnapshot (snapshot);
+    if (limitMinutes.isShowing()) limitMinutes.grabKeyboardFocus();
+}
+
+void CollabPanel::submitLimit()
+{
+    const int seconds = enteredLimitSeconds();
+    if (! editingLimit || seconds < 1 || ! snapshot.timeLimit.canEdit) return;
+    settings.setCollabTimeLimitSeconds (seconds); settings.saveIfNeeded();
+    editingLimit = false;
+    if (actions.setTimeLimit) actions.setTimeLimit (seconds);
+    setSnapshot (snapshot);
+}
+
+void CollabPanel::layoutLimit (juce::Rectangle<int> bounds, int padding)
+{
+    limitCard = limitView == LimitView::edit || limitView == LimitView::shown ? bounds : juce::Rectangle<int>();
+    if (limitView == LimitView::add) limitAdd.setBounds (bounds);
+    if (limitCard.isEmpty()) return;
+    // the compact layout's card is the [시간제한 추가] row's 36 px: its controls take 28, the countdown 24 pt
+    const bool slim = bounds.getHeight() < 2 * padding + 40;
+    const int control = slim ? 28 : 36;
+    auto row = slim ? bounds.reduced (padding, (bounds.getHeight() - control) / 2) : bounds.reduced (padding);
+    limitValue.setFont (titleFont (slim ? 24.0f : 34.0f));
+    const auto middle = [] (juce::Rectangle<int> area, int height) { return area.withSizeKeepingCentre (area.getWidth(), height); };
+    if (limitView == LimitView::shown)
+    {
+        if (limitClear.isVisible())
+        {
+            limitClear.setBounds (middle (row.removeFromRight (textButtonWidth (limitClear, 64, control)), control));
+            row.removeFromRight (12);
+        }
+        limitCaption.setBounds (middle (row.removeFromLeft (labelWidthForText (limitCaption, limitCaption.getText())), 15));
+        row.removeFromLeft (12);
+        limitValue.setBounds (row);
+        return;
+    }
+    // [5] 분 [00] 초 [설정] [취소] at the right edge; the caption on the left when the window leaves room for it
+    const int minutesUnit = labelWidthForText (limitMinutesUnit, limitMinutesUnit.getText());
+    const int secondsUnit = labelWidthForText (limitSecondsUnit, limitSecondsUnit.getText());
+    // 52 keeps the caption in view down to the window's narrowest width (400)
+    const int setWidth = textButtonWidth (limitSet, 52, control), cancelWidth = textButtonWidth (limitCancel, 52, control);
+    const int group = 48 + 6 + minutesUnit + 10 + 48 + 6 + secondsUnit + 12 + setWidth + 8 + cancelWidth;
+    const int captionWidth = labelWidthForText (limitCaption, limitCaption.getText());
+    limitCaption.setVisible (row.getWidth() >= captionWidth + 12 + group);
+    if (limitCaption.isVisible()) limitCaption.setBounds (middle (row.removeFromLeft (captionWidth), 15));
+    row = row.removeFromRight (juce::jmin (group, row.getWidth()));
+    limitMinutes.setBounds (middle (row.removeFromLeft (48), control)); row.removeFromLeft (6);
+    limitMinutesUnit.setBounds (middle (row.removeFromLeft (minutesUnit), 18)); row.removeFromLeft (10);
+    limitSeconds.setBounds (middle (row.removeFromLeft (48), control)); row.removeFromLeft (6);
+    limitSecondsUnit.setBounds (middle (row.removeFromLeft (secondsUnit), 18)); row.removeFromLeft (12);
+    limitSet.setBounds (middle (row.removeFromLeft (setWidth), control)); row.removeFromLeft (8);
+    limitCancel.setBounds (middle (row.removeFromLeft (cancelWidth), control));
+}
+
 void CollabPanel::layoutPerson (size_t i, juce::Rectangle<int> bounds)
 {
     personBounds[i] = bounds;
@@ -602,11 +730,11 @@ void CollabPanel::layoutPerson (size_t i, juce::Rectangle<int> bounds)
     (i == 0 ? volume : secondVolume).setBounds (row);
 }
 
-void CollabPanel::layoutInvite (juce::Rectangle<int> bounds)
+void CollabPanel::layoutInvite (juce::Rectangle<int> bounds, int padding, int gap)
 {
     inviteCard = bounds;
-    auto inner = bounds.reduced (14);
-    inviteCaption.setBounds (inner.removeFromTop (15)); inner.removeFromTop (10);
+    auto inner = bounds.reduced (padding);
+    inviteCaption.setBounds (inner.removeFromTop (15)); inner.removeFromTop (gap);
     qrBounds = inner.removeFromLeft (116).withHeight (116); inner.removeFromLeft (12);
     inviteField = inner.removeFromTop (36);
     inviteUrl.setBounds (inviteField.reduced (10, 0));
@@ -648,7 +776,7 @@ struct CollabPanel::Layout
 {
     int padding = 14, gap = 10, outerGap = 12;
     int height = 0;
-    juce::Rectangle<int> nickCaption, nickname, requests, first, join, stats, invite, buttons;
+    juce::Rectangle<int> limit, nickCaption, nickname, requests, first, join, stats, invite, buttons;
 };
 
 CollabPanel::Layout CollabPanel::layoutForSize (int width, int height) const
@@ -671,13 +799,19 @@ CollabPanel::Layout CollabPanel::layoutForSize (int width, int height) const
             y += rowHeight;
             return row;
         };
+        if (limitView != LimitView::hidden)
+        {
+            // the compact layout keeps the countdown and the editor at the [시간제한 추가] row's 36 px
+            result.limit = take (limitView == LimitView::add || compact ? 36 : 2 * padding + 40); y += outerGap;
+        }
         if (! inCall (state))
         {
             result.nickCaption = take (15); y += outerGap;
             result.nickname = take (36); y += outerGap;
         }
         const int count = (int) personVisible[0] + (int) personVisible[1];
-        const int callHeight = 28 + 15 + 76 * count + juce::jmax (0, count - 1) * 8 + 32 + 40 + 46 + 4 * gap;
+        const int callHeight = 2 * padding + 15 + 76 * count + juce::jmax (0, count - 1) * 8 + 32 + 40 + 46 + 4 * gap;
+        const int inviteHeight = 2 * padding + 15 + gap + 3 * 36 + 2 * 8;   // caption, then the field and two buttons
         if (requestViewport.isVisible())
         {
             // Preserve the request list's own scrolling and let it use spare window height.
@@ -690,7 +824,7 @@ CollabPanel::Layout CollabPanel::layoutForSize (int width, int height) const
         {
             result.first = take (callHeight);
             if (stats[0].isVisible()) { y += outerGap; result.stats = take (58); }
-            if (inviteCaption.isVisible()) { y += outerGap; result.invite = take (177); }
+            if (inviteCaption.isVisible()) { y += outerGap; result.invite = take (inviteHeight); }
             y += outerGap; result.buttons = take (36);
         }
         else if (state == State::hostWaiting)
@@ -699,7 +833,7 @@ CollabPanel::Layout CollabPanel::layoutForSize (int width, int height) const
             result.first = take (webRoom ? 154 : 202);
             if (webRoom)
             {
-                if (inviteCaption.isVisible()) { y += outerGap; result.invite = take (177); }
+                if (inviteCaption.isVisible()) { y += outerGap; result.invite = take (inviteHeight); }
                 y += outerGap; result.buttons = take (36);
             }
         }
@@ -711,12 +845,15 @@ CollabPanel::Layout CollabPanel::layoutForSize (int width, int height) const
             y += outerGap;
             result.join = take (2 * padding + 15 + 58 + 44 + 2 * gap + (notice.isVisible() ? 18 + gap : 0));
         }
-        result.height = y + 16;
+        // a compact window a few pixels short gives up part of its bottom margin rather than scroll for it
+        result.height = y + (compact ? juce::jlimit (6, 16, height - y) : 16);
         return result;
     };
     const auto roomy = measure (false);
-    // Preserve the existing compact layout, using the visible height even when the panel scrolls.
-    return height < 430 || (notice.isVisible() && height < 458) || (failed && height < roomy.height) ? measure (true) : roomy;
+    // Preserve the existing compact layout, using the visible height even when the panel scrolls. The 시간제한 row also
+    // takes it when the roomy rows would not fit: a call with the invite card at 1080p 150 % (633) keeps 방 닫기 in view.
+    return height < 430 || (notice.isVisible() && height < 458) || ((failed || limitView != LimitView::hidden) && height < roomy.height)
+               ? measure (true) : roomy;
 }
 
 void CollabPanel::resized()
@@ -728,6 +865,7 @@ void CollabPanel::resized()
     personBounds = {};
     const auto state = snapshot.state;
     const bool failed = state == State::hostUnavailable;
+    layoutLimit (layout.limit, padding);
     const auto layoutRequests = [&]
     {
         if (! requestViewport.isVisible()) return;
@@ -743,7 +881,7 @@ void CollabPanel::resized()
         layoutRequests();
         // the 출력 row keeps every control at its size: the 400 px window only tightens the gaps
         const int callGap = gap;
-        auto inner = firstCard.reduced (14);
+        auto inner = firstCard.reduced (padding);
         auto row = inner.removeFromTop (15);
         connection.setBounds (row.removeFromRight (labelWidthForText (connection, connection.getText())));
         row.removeFromRight (10); roomCode.setBounds (row);
@@ -778,7 +916,7 @@ void CollabPanel::resized()
                 if (i < 3) row.removeFromLeft (8);
             }
         }
-        if (inviteCaption.isVisible()) layoutInvite (layout.invite);
+        if (inviteCaption.isVisible()) layoutInvite (layout.invite, padding, gap);
         row = layout.buttons;
         rebufferButton.setBounds (row.removeFromLeft ((row.getWidth() - 8) / 2));
         row.removeFromLeft (8); leaveButton.setBounds (row);
@@ -799,7 +937,7 @@ void CollabPanel::resized()
         inner.removeFromTop (10); waiting.setBounds (inner.removeFromTop (17));
         if (webRoom)
         {
-            if (inviteCaption.isVisible()) layoutInvite (layout.invite);
+            if (inviteCaption.isVisible()) layoutInvite (layout.invite, padding, gap);
             leaveButton.setBounds (layout.buttons);
         }
         else { inner.removeFromTop (10); leaveButton.setBounds (inner.removeFromTop (36)); }
@@ -837,6 +975,7 @@ void CollabPanel::paint (juce::Graphics& g)
     card (g, firstCard, snapshot.state == State::hostUnavailable ? Palette::danger : Palette::line);
     card (g, joinCard);
     card (g, inviteCard);
+    card (g, limitCard);
     for (size_t i = 0; i < personBounds.size(); ++i)
     {
         if (personBounds[i].isEmpty()) continue;
@@ -902,6 +1041,8 @@ CollabWindow::CollabWindow (collab::CollabSession& collab, LiveMixSettings& sett
     actions.create = [this] (const auto& nick) { session.createRoom (nick); timerCallback(); };
     actions.join = [this] (const auto& code, const auto& nick) { session.joinRoom (code, nick); timerCallback(); };
     actions.leave = [this] { session.leave(); timerCallback(); };
+    actions.setTimeLimit = [this] (int seconds) { session.setTimeLimit (seconds); timerCallback(); };
+    actions.clearTimeLimit = [this] { session.clearTimeLimit(); timerCallback(); };
     actions.rebuffer = [this] { session.rebuffer(); timerCallback(); };
     actions.monitor = [this] (float value, bool on) { session.setMonitor (value, on); timerCallback(); };
     actions.personMonitorVolume = [this] (auto id, float value) { session.setPersonMonitorVolume (id, value); timerCallback(); };

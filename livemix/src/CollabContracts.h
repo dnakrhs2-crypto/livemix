@@ -48,7 +48,7 @@ enum class Kind : std::uint8_t
 {
     audio = 1, ping = 4, pong = 5, bye = 6, punch = 8,
     offer = 9, offerAck = 10, roster = 11, rosterAck = 12, streamRestart = 13,
-    rawControl = 14, rawAudio = 15, rawNack = 16
+    rawControl = 14, rawAudio = 15, rawNack = 16, timeLimit = 17
 };
 // Exactly one audio format, or none for control packets; not combinable formats.
 enum class Flags : std::uint16_t { none = 0, stereoPcm24 = 1, monoPcm16 = 2 };
@@ -82,6 +82,18 @@ struct HeaderV2
     ParticipantId linkSender = noParticipant;
     StreamEpoch streamEpoch = 0;
     Revision rosterRevision = 0;
+};
+
+// Host control, independent of audio epochs and roster changes. An armed
+// limit stays local until the first connection starts the countdown.
+inline constexpr int maxTimeLimitSeconds = 35999;
+inline constexpr std::size_t timeLimitBytes = 16;
+struct TimeLimit
+{
+    enum class State : std::uint8_t { none, running, ended };
+    State state = State::none;
+    Revision revision = 0;
+    std::uint32_t totalMs = 0, remainingMs = 0;
 };
 
 // Native-only extension negotiated after rosterAck. Independent of Capability / HTTP.

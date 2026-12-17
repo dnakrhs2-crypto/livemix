@@ -35,6 +35,8 @@ struct CollabSessionTestAccess
         s.timerCallback();
     }
     static bool legacyReady (CollabSession& s) { return ! s.switchingTransport && ! s.transportV2 && s.transport.getState() == CollabTransport::State::waiting; }
+    /** A guest's time limit packet as its transport hands it over, with the end it works out on arrival. */
+    static void receiveTimeLimit (CollabSession& s, const contracts::TimeLimit& limit, double deadline) { s.receiveTimeLimit (limit, deadline); }
 };
 }
 
@@ -353,6 +355,14 @@ public:
         if (! readPacketV2 (data, bytes, h, payload)) return false;
         std::lock_guard<std::mutex> lock (mutex);
         if (generation != current.generation) return false;
+        if (h.kind == c::Kind::timeLimit)
+        {
+            c::TimeLimit limit;
+            if (! readTimeLimit (payload, h.payloadBytes, limit)) return false;
+            limits.push_back (limit);
+        }
+        if (h.kind == c::Kind::bye && ! limits.empty() && limits.back().state == c::TimeLimit::State::ended)
+            byeAfterEnded = true;
         if (h.kind == c::Kind::roster || h.kind == c::Kind::ping)
         {
             const bool ping = h.kind == c::Kind::ping;
@@ -371,6 +381,11 @@ public:
     }
     std::atomic<int> starts { 0 }, closes { 0 }, descriptions { 0 }, candidates { 0 }, ends { 0 }, audioPackets { 0 };
     std::atomic<int> rawPackets { 0 };
+    std::atomic<bool> byeAfterEnded { false };
+    std::vector<c::TimeLimit> timeLimits()
+    {
+        std::lock_guard<std::mutex> lock (mutex); return limits;
+    }
     WebGuestTransport::Options getOptions()
     {
         std::lock_guard<std::mutex> lock (mutex); return lastOptions;
@@ -393,6 +408,7 @@ private:
     std::mutex mutex;
     std::condition_variable wake;
     c::WebConnection current;
+    std::vector<c::TimeLimit> limits;
     uint32_t lastRoster = 0;
     WebGuestTransport::Callbacks callbacks;
     WebGuestTransport::Options lastOptions;

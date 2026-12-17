@@ -384,6 +384,48 @@
     "where": "livemix/src/CollabSession.cpp:641"
   },
   {
+    "ko": "시간이 끝났습니다",
+    "en": "Time is up",
+    "ja": "時間になりました",
+    "where": "livemix/src/CollabSession.cpp:431"
+  },
+  {
+    "ko": "시간제한",
+    "en": "Time limit",
+    "ja": "時間制限",
+    "where": "livemix/src/ui/CollabWindow.cpp:427"
+  },
+  {
+    "ko": "시간제한 추가",
+    "en": "Add time limit",
+    "ja": "時間制限を追加",
+    "where": "livemix/src/ui/CollabWindow.cpp:449"
+  },
+  {
+    "ko": "분",
+    "en": "min",
+    "ja": "分",
+    "where": "livemix/src/ui/CollabWindow.cpp:430"
+  },
+  {
+    "ko": "초",
+    "en": "sec",
+    "ja": "秒",
+    "where": "livemix/src/ui/CollabWindow.cpp:431"
+  },
+  {
+    "ko": "{0}설정",
+    "en": "{0}Set",
+    "ja": "{0}設定",
+    "where": "livemix/src/ui/CollabWindow.cpp:451"
+  },
+  {
+    "ko": "해제",
+    "en": "Clear",
+    "ja": "解除",
+    "where": "livemix/src/ui/CollabWindow.cpp:454"
+  },
+  {
     "ko": "방장이 방을 닫았습니다",
     "en": "The host closed the room",
     "ja": "ホストがルームを閉じました",

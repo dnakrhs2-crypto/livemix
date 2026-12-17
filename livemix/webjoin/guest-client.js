@@ -43,8 +43,8 @@ function connectionId() {
 // 'testing' is an explicit dependency injection seam. Nothing reads URL query
 // parameters, storage or globals to change the API, ICE servers or audio path.
 export function createGuestClient({ onState = () => {}, onRoster = () => {}, onMeter = () => {}, onError = () => {},
-  onMicrophoneError = () => {}, testing = null } = {}) {
-  return new GuestClient({ onState, onRoster, onMeter, onError, onMicrophoneError }, testing);
+  onMicrophoneError = () => {}, onTimeLimit = () => {}, testing = null } = {}) {
+  return new GuestClient({ onState, onRoster, onMeter, onError, onMicrophoneError, onTimeLimit }, testing);
 }
 class GuestClient {
   constructor(callbacks, testing) {
@@ -92,6 +92,9 @@ class GuestClient {
           else if (m.type === "remoteDescription") await this.remoteDescription(m);
           else if (m.type === "remoteCandidate") await this.remoteCandidate(m.signal);
           else if (m.type === "roster") this.callbacks.onRoster({ members: m.members, selfId: m.selfId });
+          else if (m.type === "timeLimit") this.callbacks.onTimeLimit({
+            state: m.state, revision: m.revision, totalMs: m.totalMs, remainingMs: m.remainingMs
+          });
           else if (m.type === "error") void this.fail(m.code);
           else if (m.type === "state") {
             if (m.state === "ended" || m.state === "rejected") void this.finish(m.state, false);
@@ -322,8 +325,14 @@ class GuestClient {
       Object.assign(slot.message, { bytes: e.data.byteLength, arrivalNs: BigInt(Math.round(performance.now() * 1e6)) });
       port.postMessage(slot.message, slot.transfer);
     };
-    channel.onclose = () => { if (current()) void this.finish("ended", false); };
-    channel.onerror = e => { if (current()) normalChannelClose(e) ? void this.finish("ended", false) : void this.fail("channel"); };
+    const end = () => {
+      if (!current()) return;
+      // Keep close behind any final host controls still in transit to the worker.
+      if (pool.borrowed()) port.postMessage({ type: "ended", generation });
+      else void this.finish("ended", false);
+    };
+    channel.onclose = end;
+    channel.onerror = e => { if (current()) normalChannelClose(e) ? end() : void this.fail("channel"); };
     port.onmessage = e => {
       const m = e.data;
       if (!current() || m.generation !== generation) return;

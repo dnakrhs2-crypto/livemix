@@ -63,6 +63,14 @@ public:
         uint32_t inviteGeneration = 0;
         bool canCreateWebInvite = false;
         contracts::ParticipantId kickableWebId = 0;
+        struct TimeLimit
+        {
+            enum class State : uint8_t { none, armed, running };
+            State state = State::none;
+            int totalSeconds = 0;
+            int64_t remainingMs = 0;
+            bool canEdit = false;
+        } timeLimit;
     };
     // R8-owned seam: production delegates directly to R1, tests supply a packet endpoint.
     struct WebEndpoint
@@ -102,6 +110,8 @@ public:
     void createRoom (const juce::String& nick);
     void joinRoom (const juce::String& code, const juce::String& nick);
     void leave(); // immediately off; network cleanup completes on the worker
+    void setTimeLimit (int seconds);
+    void clearTimeLimit();
     void rebuffer();
     void setMonitor (float volume01, bool on);
     void setRoute (CollabAudio::Route, int directFirst);
@@ -146,6 +156,11 @@ private:
     void switchHostTransport();
     void peerChanged (contracts::ParticipantId, CollabTransport::State);
     void finishGuestLink (CollabTransport::State);
+    void startTimeLimit();
+    int64_t remainingTimeLimitMs() const;
+    void sendTimeLimit (bool ended = false);
+    void receiveTimeLimit (const contracts::TimeLimit&, double deadline);
+    void timeUp();
     void startSignaling();
     void startWeb (contracts::WebConnection);
     void endWeb (bool notifyServer);
@@ -180,6 +195,8 @@ private:
     bool heartbeatConnected = false, heartbeatStopped = false;
     bool heartbeatDirty = false;
     int heartbeatFailures = 0;
+    contracts::Revision timeLimitRevision = 0, receivedTimeLimitRevision = 0;
+    double timeLimitDeadline = 0, lastTimeLimitSent = 0;
     double joinDeadline = 0, lastHeartbeat = 0, lastRenew = 0, lastNotification = 0;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CollabSession)
 };

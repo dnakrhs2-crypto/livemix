@@ -446,6 +446,118 @@ public:
             main.setSize (1100, 640);
             for (float scale : { 1.0f, 1.5f }) snapshot (main, "menu-collab", scale);
         }
+
+        beginTest ("time limit: the host adds, sets and clears it; everyone in the room sees the countdown, red for the last ten seconds");
+        {
+            using LimitState = collab::CollabSession::Snapshot::TimeLimit::State;
+            Folder limitFolder;
+            LiveMixSettings prefs (limitFolder.file);
+            prefs.setCollabNick (ko ("하람"));
+            expectEquals (prefs.getCollabTimeLimitSeconds(), 300);
+            int setTo = 0, clears = 0;
+            CollabPanel::Actions limits;
+            limits.setTimeLimit = [&] (int seconds) { setTo = seconds; };
+            limits.clearTimeLimit = [&] { ++clears; };
+            CollabPanel host (prefs, limits);
+            InputWindow window (host);
+            host.setSize (440, 800);
+            auto& add = child<juce::TextButton> (host, "limit-add");
+            auto& minutes = child<juce::TextEditor> (host, "limit-minutes");
+            auto& seconds = child<juce::TextEditor> (host, "limit-seconds");
+            auto& set = child<juce::TextButton> (host, "limit-set");
+            auto& cancel = child<juce::TextButton> (host, "limit-cancel");
+            auto& clear = child<juce::TextButton> (host, "limit-clear");
+            auto& value = child<juce::Label> (host, "limit-value");
+            const auto nothing = [&] { return ! add.isVisible() && ! minutes.isVisible() && ! value.isVisible() && ! clear.isVisible(); };
+
+            host.setSnapshot ({}); expect (nothing(), "no room, no time limit row");
+            auto waiting = snapshots[3]; waiting.timeLimit.canEdit = true;
+            host.setSnapshot (waiting);
+            expect (add.isVisible() && ! minutes.isVisible() && ! value.isVisible());
+            expectEquals (add.getButtonText(), ko ("시간제한 추가"));
+            expect (add.getBottom() <= host.findChildWithID ("nick-caption")->getY(), "the room's first row");
+            checkLayout (host, "limit-add");
+            snapshot (host, "collab-limit-add", 1.0f);
+
+            add.onClick();
+            expect (minutes.isVisible() && seconds.isVisible() && set.isVisible() && cancel.isVisible() && ! add.isVisible());
+            expectEquals (minutes.getText(), juce::String ("5")); expectEquals (seconds.getText(), juce::String ("00"));
+            expect (minutes.hasKeyboardFocus (false));
+            expectEquals (set.getButtonText(), ko ("설정"));
+            checkLayout (host, "limit-edit");
+            for (float scale : { 1.0f, 1.5f }) snapshot (host, "collab-limit-edit", scale);
+            host.setSize (400, 640); host.setSnapshot (waiting); checkLayout (host, "limit-edit 400");
+            snapshot (host, "collab-limit-edit-400", 1.0f);
+            host.setSize (440, 800); host.setSnapshot (waiting);
+
+            minutes.setText ("0"); seconds.setText ("0"); dispatch();
+            expect (! set.isEnabled()); set.onClick(); expectEquals (setTo, 0);
+            minutes.setText ("2"); seconds.setText ("30"); dispatch();
+            expect (set.isEnabled());
+            set.onClick();
+            expectEquals (setTo, 150); expectEquals (prefs.getCollabTimeLimitSeconds(), 150);
+            expect (! minutes.isVisible());
+            { LiveMixSettings reloaded (limitFolder.file); expectEquals (reloaded.getCollabTimeLimitSeconds(), 150); }
+
+            // set while the host waits alone: the whole time, not counting yet
+            waiting.timeLimit.state = LimitState::armed; waiting.timeLimit.totalSeconds = 150; waiting.timeLimit.remainingMs = 150000;
+            host.setSnapshot (waiting);
+            expect (value.isVisible() && clear.isVisible() && ! add.isVisible());
+            expectEquals (value.getText(), juce::String ("02:30"));
+            checkLayout (host, "limit-armed");
+            snapshot (host, "collab-limit-armed", 1.0f);
+
+            auto call = snapshots[4]; call.timeLimit = waiting.timeLimit;
+            call.timeLimit.state = LimitState::running; call.timeLimit.remainingMs = 149001;
+            host.setSnapshot (call);
+            expectEquals (value.getText(), juce::String ("02:30"));
+            expect (value.findColour (juce::Label::textColourId) == livemix::Palette::text);
+            expect (value.getBottom() < host.findChildWithID ("peer-nick")->getY(), "above the call card");
+            checkLayout (host, "limit-running");
+            for (float scale : { 1.0f, 1.5f }) snapshot (host, "collab-limit-running", scale);
+            call.timeLimit.remainingMs = 10001; host.setSnapshot (call);
+            expectEquals (value.getText(), juce::String ("00:11"));
+            expect (value.findColour (juce::Label::textColourId) == livemix::Palette::text);
+            call.timeLimit.remainingMs = 9500; host.setSnapshot (call);
+            expectEquals (value.getText(), juce::String ("00:10"));
+            expect (value.findColour (juce::Label::textColourId) == livemix::Palette::danger, "the last ten seconds");
+            snapshot (host, "collab-limit-last", 1.0f);
+            call.timeLimit.totalSeconds = 35999; call.timeLimit.remainingMs = 3600000; host.setSnapshot (call);
+            expectEquals (value.getText(), juce::String ("1:00:00"));
+            call.timeLimit.remainingMs = 35999000; host.setSnapshot (call);
+            expectEquals (value.getText(), juce::String ("9:59:59")); checkLayout (host, "limit-hours");
+            host.setSize (400, 640); host.setSnapshot (call); checkLayout (host, "limit-hours 400");
+            host.setSize (440, 800);
+
+            clear.onClick(); expectEquals (clears, 1);
+            call.timeLimit = {}; call.timeLimit.canEdit = true; host.setSnapshot (call);
+            expect (add.isVisible() && ! value.isVisible() && ! clear.isVisible());
+
+            // Enter sets, Escape and 취소 close without setting; the next editor starts from the last time set
+            add.onClick(); minutes.setText ("1"); seconds.setText ("05"); dispatch();
+            seconds.keyPressed (juce::KeyPress (juce::KeyPress::returnKey)); dispatch();
+            expectEquals (setTo, 65); expect (! minutes.isVisible());
+            add.onClick(); expectEquals (minutes.getText(), juce::String ("1")); expectEquals (seconds.getText(), juce::String ("05"));
+            minutes.keyPressed (juce::KeyPress (juce::KeyPress::escapeKey)); dispatch();
+            expect (add.isVisible() && ! minutes.isVisible()); expectEquals (setTo, 65);
+            add.onClick(); cancel.onClick(); expect (add.isVisible() && ! minutes.isVisible()); expectEquals (setTo, 65);
+
+            // a guest sees the countdown only, and the hidden 해제 does nothing for them
+            auto guest = call; guest.isHost = false; guest.timeLimit = {};
+            guest.timeLimit.state = LimitState::running; guest.timeLimit.totalSeconds = 150; guest.timeLimit.remainingMs = 61000;
+            host.setSnapshot (guest);
+            expect (value.isVisible() && ! clear.isVisible() && ! add.isVisible());
+            expectEquals (value.getText(), juce::String ("01:01"));
+            checkLayout (host, "limit-guest");
+            snapshot (host, "collab-limit-guest", 1.0f);
+            clear.onClick(); expectEquals (clears, 1);
+            guest.timeLimit = {}; host.setSnapshot (guest); expect (nothing(), "a guest in a room without a limit");
+
+            // the editor goes with the room
+            host.setSnapshot (call); add.onClick(); expect (minutes.isVisible());
+            host.setSnapshot ({}); expect (nothing());
+            host.setSnapshot (call); expect (add.isVisible() && ! minutes.isVisible(), "the next room starts without the editor");
+        }
     }
 
 private:

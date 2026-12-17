@@ -80,11 +80,13 @@ public:
         std::function<bool(const RosterSnapshot&)> isRosterInstalled;
         // Only the locally authorized key reaches this sink. The PCM is borrowed.
         std::function<void(const contracts::HeaderV2&, const contracts::RawAudioView&, uint64_t)> onRawAudio;
+        std::function<void(const contracts::TimeLimit&)> onTimeLimit;
     };
     void configureV2 (contracts::ParticipantId self, const RosterSnapshot&,
                       const std::vector<V2Peer>&, V2Callbacks); // before startHost/startGuest
     void updateRoster (const RosterSnapshot&); // host control thread
     void updatePeers (const std::vector<V2Peer>&); // control thread, complete native link list
+    void sendTimeLimit (const contracts::TimeLimit&); // host control thread
     // Single web producer. R8 checks the accepted PeerConnection/generation
     // before calling; the queued copy is also tagged with the current generation.
     void receiveWebPacket (const contracts::HeaderV2&, const uint8_t*, uint64_t arrivalNs);

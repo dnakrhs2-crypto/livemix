@@ -87,6 +87,11 @@ h2 { font-size: 22px; font-weight: 700; margin: 0; }
   gap: 10px;
 }
 .lab { font-size: 13px; font-weight: 700; color: var(--dimText); }
+/* 시간제한 (gom 12/17 "모든 사람이 타이머가 보여야돼"): the host's countdown, first on the call screen as in the app.
+   The last ten seconds turn --danger (5.2:1 on the card). */
+.tcard { flex-direction: row; align-items: center; justify-content: space-between; }
+.tdig { font-size: 34px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+.tcard[data-last="true"] .tdig { color: var(--danger); }
 .inp {
   width: 100%;
   min-width: 0;

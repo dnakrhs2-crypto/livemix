@@ -22,6 +22,7 @@ ERROR = "초대 주소가 바뀌었거나 방이 닫혔습니다."
 MIC_ERROR, FULL_ERROR, REJECTED_ERROR, CONNECTION_ERROR = ("마이크를 쓸 수 없습니다.", "방이 꽉 찼습니다.",
                                                            "방장이 거절했습니다.", "연결하지 못했습니다.")
 PERMISSION_ERROR = "마이크 권한이 없습니다."
+TIME_UP = "시간이 끝났습니다."
 MIC_SWITCH = "이 마이크를 쓸 수 없습니다. 다른 마이크를 고르세요."
 ERROR_FOR = {"network": CONNECTION_ERROR, "microphone_denied": PERMISSION_ERROR, "microphone_missing": MIC_ERROR,
              "microphone_busy": MIC_ERROR, "web_full": FULL_ERROR, "full": FULL_ERROR, "rejected": REJECTED_ERROR}
@@ -32,7 +33,7 @@ STATES = ("entry", "waiting", "connected", "error")
 SIZES = {"phone": (390, 760), "pc": (960, 600)}
 COPY = ["ON", "LiveMix", "닉네임", "마이크", "헤드폰을 쓰고 들어오세요.", "들어가기",
         "방장이 수락하면 연결됩니다", "취소", "연결됨", "마이크 ON", "마이크 OFF", "나가기", ERROR,
-        MIC_ERROR, FULL_ERROR, REJECTED_ERROR, CONNECTION_ERROR, PERMISSION_ERROR, MIC_SWITCH]
+        MIC_ERROR, FULL_ERROR, REJECTED_ERROR, CONNECTION_ERROR, PERMISSION_ERROR, MIC_SWITCH, "시간제한", TIME_UP]
 CALL_DEVICES = [{"deviceId": "phone", "kind": "audioinput", "label": "휴대폰 마이크"},
                 {"deviceId": "shure", "kind": "audioinput", "label": "마이크(Shure MV7)"}]
 
@@ -133,6 +134,7 @@ class Suite:
             while (walker.nextNode()) {
                 const node = walker.currentNode, text = node.textContent.trim().replace(/\\s+/g, ' ');
                 const parent = node.parentElement;
+                if (parent?.id === "time-limit-value" && /^([1-9]:)?[0-5][0-9]:[0-5][0-9]$/.test(text)) continue;
                 if (text && parent && parent.getClientRects().length && !parent.closest('[hidden]') && !permitted(text)) outside.push(text);
             }
             for (const element of document.querySelectorAll('[aria-label], [title], [placeholder], [alt]')) {
@@ -335,6 +337,52 @@ class Suite:
             await expect(page.locator("#connected")).to_be_hidden()
             await expect(page.locator("#mic-meter")).to_have_attribute("aria-valuetext", "0%")
             await self.copy(page)
+        finally:
+            await context.close()
+
+    async def time_limit(self):
+        from playwright.async_api import expect
+        context = await self.context()
+        try:
+            page = await self.page(context)
+            await self.connected(page)
+            card = page.locator("#time-limit")
+            value = page.locator("#time-limit-value")
+            await expect(card).to_be_hidden()
+            await page.evaluate("r11.timeLimit('running', 3661900, 1)")
+            await expect(card).to_be_visible()
+            await expect(value).to_have_text("1:01:02")
+            await self.copy(page)
+            # the host resends every second: the same setting's resend, 2 s slower on the way, must not wind it back
+            shown = await page.evaluate(
+                "r11.timeLimit('running', 3663900, 1), document.getElementById('time-limit-value').textContent")
+            assert shown in ("1:01:02", "1:01:01"), shown
+            await page.evaluate("r11.timeLimit('running', 10900, 2)")
+            await expect(value).to_have_text("00:11")
+            await expect(card).not_to_have_attribute("data-last", "true")
+            await expect(value).to_have_text("00:10")
+            await expect(card).to_have_attribute("data-last", "true")
+            await self.copy(page)
+            # a new setting with more time replaces the end, and leaves the last ten seconds' colour
+            shown = await page.evaluate(
+                "r11.timeLimit('running', 20900, 3), document.getElementById('time-limit-value').textContent")
+            assert shown == "00:21", shown
+            await expect(card).not_to_have_attribute("data-last", "true")
+            await page.evaluate("r11.timeLimit('none')")
+            await expect(card).to_be_hidden()
+            await page.evaluate("r11.timeLimit('running', 1000)")
+            await expect(value).to_have_text("00:01")
+            await page.evaluate("r11.timeLimit('ended')")
+            await expect(page.locator("#error-message")).to_have_text(TIME_UP)
+            await expect(page.locator("#app")).to_have_attribute("data-screen", "error")
+            assert await card.evaluate("el => el.hidden")
+            assert len(await self.calls(page, "leave")) == 1
+            assert len(await self.calls(page, "dispose")) == 1
+            await self.copy(page)
+            await page.evaluate("location.hash = location.hash.replace('4827', '5931')")
+            await expect(page.locator("#entry")).to_be_visible()
+            await self.connected(page)
+            await expect(card).to_be_hidden()
         finally:
             await context.close()
 
@@ -780,6 +828,7 @@ class Suite:
         await self.case("two/three-person roster, remembered gain and focus retention", self.roster_flow)
         await self.case("mic OFF/ON, meter and local leave", lambda: self.microphone_and_end(False))
         await self.case("host ended clears people, controls and meter", lambda: self.microphone_and_end(True))
+        await self.case("host time limit counts down, clears, ends the call and resets on reopen", self.time_limit)
         for stage, code in [("inspectError", "invite"), ("inspectError", "closed"), ("inspectError", "network"),
                             ("microphoneError", "microphone_denied"), ("microphoneError", "microphone_missing"),
                             ("microphoneError", "microphone_busy"), ("joinError", "web_full"),
